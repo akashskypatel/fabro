@@ -1,4 +1,9 @@
 lib/apps/fabro-spa/assets/** linguist-generated=true -diff
 lib/packages/fabro-api-client/src/** linguist-generated=true
+# Repo-wide EOL policy: the index is LF, so text=auto matches what is committed and
+# eol=lf only normalises the checkout side (no --renormalize churn).
+* text=auto eol=lf
 # Fork patch series must reach disk byte-exact: `git am` on an autocrlf-smudged .patch fails.
+# THIS LINE MUST STAY LAST: git attributes are last-match-wins, so the repo-wide
+# `* text=auto eol=lf` above would otherwise make the patches EOL-convertible again.
 upstream-patches/**/*.patch -text
