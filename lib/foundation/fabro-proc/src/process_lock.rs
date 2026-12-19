@@ -47,6 +47,11 @@ mod consts {
 #[derive(Debug)]
 pub struct ProcessLock {
     _file: File,
+    /// On Windows the lock path, so a failed voluntary release can name the lock
+    /// whose job could not be disarmed. Informational only; the lock itself is
+    /// the authority.
+    #[cfg(windows)]
+    path: PathBuf,
     /// On Windows the holder also owns a named job object holding its whole
     /// process tree; keeping this handle is what lets [`stop_lock_holder`] open
     /// the job by name and terminate it. Dropped with the lock.
@@ -121,7 +126,11 @@ impl ProcessLock {
         let job = crate::win32::Job::create_named(&lock_job_name(path))?;
         job.assign_self()?;
         job.set_kill_on_close()?;
-        Ok(Some(Self { _file: file, _job: job }))
+        Ok(Some(Self {
+            _file: file,
+            path: path.to_path_buf(),
+            _job: job,
+        }))
     }
 }
 
@@ -137,9 +146,16 @@ impl Drop for ProcessLock {
         // release() is best-effort and indivisible: it disarms then closes, and
         // if the disarm fails it leaves the job armed and the handle open (so the
         // tree is not killed) and returns an error. Drop cannot propagate that,
-        // and the lock is freed regardless when `_file` drops below, so the error
-        // is intentionally not acted on here. See `win32::Job::release`.
-        let _ = self._job.release();
+        // and the lock is freed regardless when `_file` drops below. Log it so an
+        // armed-job leak is observable in the field instead of invisible.
+        // See `win32::Job::release`.
+        if let Err(err) = self._job.release() {
+            tracing::warn!(
+                lock = %self.path.display(),
+                error = %err,
+                "process lock voluntary release failed; job left armed"
+            );
+        }
     }
 }
 
@@ -371,10 +387,37 @@ mod tests {
     /// them without the holder having to forward stdout through two process levels.
     const PID_FILE: &str = "FABRO_PROC_TEST_PID_FILE";
 
+    /// Set for the test binary started in a child mode: which mode function the
+    /// single `child_mode_dispatch` entry point runs. The holder/child modes are
+    /// plain async fns dispatched from here, so they are not counted as separate
+    /// tests — the run count reflects assertions, not harness plumbing.
+    const CHILD_MODE: &str = "FABRO_PROC_TEST_CHILD_MODE";
+
+    /// The single libtest-dispatchable entry point for the child modes. The other
+    /// tests start this test binary with `--exact
+    /// process_lock::tests::child_mode_dispatch` and `$FABRO_PROC_TEST_CHILD_MODE=<mode>`;
+    /// this runs the named mode function. In a normal test run the variable is
+    /// unset, so this does nothing and asserts nothing — it is harness plumbing,
+    /// not coverage.
+    #[tokio::test]
+    async fn child_mode_dispatch() {
+        let Some(mode) = std::env::var_os(CHILD_MODE) else {
+            return;
+        };
+        match mode.to_string_lossy().as_ref() {
+            "hold_the_lock_until_killed" => hold_the_lock_until_killed().await,
+            "hold_lock_and_spawn_tree" => hold_lock_and_spawn_tree().await,
+            "hold_lock_spawn_tree_release_then_wait" => {
+                hold_lock_spawn_tree_release_then_wait().await
+            }
+            "emit_pid_and_wait" => emit_pid_and_wait().await,
+            other => panic!("unknown child mode: {other}"),
+        }
+    }
+
     /// Not a test: the process the other tests start to hold a lock. It
     /// holds the lock at `$FABRO_PROC_TEST_HOLD_LOCK`, says so, and waits
     /// to be killed. Without the variable it does nothing.
-    #[tokio::test]
     async fn hold_the_lock_until_killed() {
         let Some(path) = std::env::var_os(HOLD) else {
             return;
@@ -394,7 +437,6 @@ mod tests {
     /// a grandchild and records both pids to `$FABRO_PROC_TEST_PID_FILE`, says it
     /// holds the lock, and waits to be killed. Without the variables it does
     /// nothing.
-    #[tokio::test]
     async fn hold_lock_and_spawn_tree() {
         let Some(path) = std::env::var_os(HOLD) else {
             return;
@@ -411,11 +453,8 @@ mod tests {
         // it (and the grandchild) in the holder's job.
         let mut command = Command::new(std::env::current_exe().expect("the test binary"));
         command
-            .args([
-                "--exact",
-                "process_lock::tests::emit_pid_and_wait",
-                "--nocapture",
-            ])
+            .args(["--exact", "process_lock::tests::child_mode_dispatch", "--nocapture"])
+            .env(CHILD_MODE, "emit_pid_and_wait")
             .env(PID_FILE, pid_file)
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -431,7 +470,6 @@ mod tests {
     /// says `released`, and waits to be killed. Without the variables it does
     /// nothing. This is the holder side of the "voluntary release" row: the lock
     /// is freed but the holder and its tree keep running.
-    #[tokio::test]
     async fn hold_lock_spawn_tree_release_then_wait() {
         let Some(path) = std::env::var_os(HOLD) else {
             return;
@@ -446,11 +484,8 @@ mod tests {
         // Spawn the child, which spawns a grandchild and records both pids.
         let mut command = Command::new(std::env::current_exe().expect("the test binary"));
         command
-            .args([
-                "--exact",
-                "process_lock::tests::emit_pid_and_wait",
-                "--nocapture",
-            ])
+            .args(["--exact", "process_lock::tests::child_mode_dispatch", "--nocapture"])
+            .env(CHILD_MODE, "emit_pid_and_wait")
             .env(PID_FILE, pid_file)
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -466,7 +501,6 @@ mod tests {
     /// grandchild, records its own pid and the grandchild's pid to
     /// `$FABRO_PROC_TEST_PID_FILE`, and waits to be killed. Without the variable
     /// it does nothing.
-    #[tokio::test]
     async fn emit_pid_and_wait() {
         let Some(pid_file) = std::env::var_os(PID_FILE) else {
             return;
@@ -497,11 +531,8 @@ mod tests {
     async fn holder_process(path: &Path) -> Child {
         let mut command = Command::new(std::env::current_exe().expect("the test binary"));
         command
-            .args([
-                "--exact",
-                "process_lock::tests::hold_the_lock_until_killed",
-                "--nocapture",
-            ])
+            .args(["--exact", "process_lock::tests::child_mode_dispatch", "--nocapture"])
+            .env(CHILD_MODE, "hold_the_lock_until_killed")
             .env(HOLD, path)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -524,9 +555,9 @@ mod tests {
     /// printing `ready_line`, then wait until the tree's child and grandchild pids
     /// are recorded to `pid_file`. Returns the holder child and the tree's pids.
     ///
-    /// `mode` names the child-mode entry point to run; `ready_line` is the marker
-    /// that child prints once it is ready (`"held"`, or `"released"` after a
-    /// voluntary release).
+    /// `mode` names the child mode function that `child_mode_dispatch` runs;
+    /// `ready_line` is the marker that child prints once it is ready (`"held"`, or
+    /// `"released"` after a voluntary release).
     #[cfg(windows)]
     async fn spawn_tree_holder(
         path: &Path,
@@ -536,7 +567,8 @@ mod tests {
     ) -> (Child, u32, u32) {
         let mut command = Command::new(std::env::current_exe().expect("the test binary"));
         command
-            .args(["--exact", mode, "--nocapture"])
+            .args(["--exact", "process_lock::tests::child_mode_dispatch", "--nocapture"])
+            .env(CHILD_MODE, mode)
             .env(HOLD, path.as_os_str())
             .env(PID_FILE, pid_file.as_os_str())
             .stdout(Stdio::piped())
@@ -720,11 +752,8 @@ mod tests {
         // Start the holder, which spawns a child that spawns a grandchild.
         let mut command = Command::new(std::env::current_exe().expect("the test binary"));
         command
-            .args([
-                "--exact",
-                "process_lock::tests::hold_lock_and_spawn_tree",
-                "--nocapture",
-            ])
+            .args(["--exact", "process_lock::tests::child_mode_dispatch", "--nocapture"])
+            .env(CHILD_MODE, "hold_lock_and_spawn_tree")
             .env(HOLD, path.as_os_str())
             .env(PID_FILE, pid_file.as_os_str())
             .stdout(Stdio::piped())
@@ -801,7 +830,7 @@ mod tests {
         let (mut holder, child_pid, grandchild_pid) = spawn_tree_holder(
             &path,
             &pid_file,
-            "process_lock::tests::hold_lock_spawn_tree_release_then_wait",
+            "hold_lock_spawn_tree_release_then_wait",
             "released",
         )
         .await;
@@ -849,7 +878,7 @@ mod tests {
         let (mut holder, child_pid, grandchild_pid) = spawn_tree_holder(
             &path,
             &pid_file,
-            "process_lock::tests::hold_lock_and_spawn_tree",
+            "hold_lock_and_spawn_tree",
             "held",
         )
         .await;
@@ -898,7 +927,7 @@ mod tests {
         let (mut holder, child_pid, grandchild_pid) = spawn_tree_holder(
             &path,
             &pid_file,
-            "process_lock::tests::hold_lock_and_spawn_tree",
+            "hold_lock_and_spawn_tree",
             "held",
         )
         .await;
