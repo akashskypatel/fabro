@@ -17,13 +17,19 @@
 //! 3. **Race-free cross-process stop.** A job can be *named*. A different
 //!    process opens it by name with [`Job::open_named`] and terminates it
 //!    without enumerating PIDs, so there is no PID-reuse race.
-//! 4. **Job nesting handled explicitly.** A process already inside a job cannot
-//!    be reassigned to a second one: `AssignProcessToJobObject` fails with
-//!    `ERROR_ACCESS_DENIED`. [`Job::assign_self`] reports that failure instead
-//!    of assuming it worked, and [`crate::process_lock::ProcessLock::try_hold`]
-//!    propagates it. The decision is **fail loudly**: a test harness or CI that
-//!    already placed a job on the process surfaces as a visible lock-holder
-//!    failure, never a lock that looks held but whose tree cannot be stopped.
+//! 4. **Job nesting is permitted, handled explicitly.** Measured on this OS:
+//!    a process that is already a member of one job **can** be assigned to a
+//!    second job — `AssignProcessToJobObject` succeeds for both assignments and
+//!    `GetLastError` is 0. So our fence job **nests inside** any enclosing
+//!    harness/CI job instead of being blocked by it. The earlier "one job max /
+//!    `ERROR_ACCESS_DENIED`" premise was wrong (that error was breakaway/limit
+//!    related, not "already in a job"). [`Job::assign_self`] still reports an
+//!    assignment failure instead of assuming it worked, and
+//!    [`crate::process_lock::ProcessLock::try_hold`] propagates it. The
+//!    guarantee to assert: terminating the **inner** job kills its members and
+//!    does not disturb the enclosing job; and the outer owner terminating must
+//!    not leave our tree running unbounded — the tree is a member of both jobs,
+//!    so either job's termination stops it.
 //! 5. **No shell-out.** Nothing here spawns `tasklist`/`taskkill`.
 //!
 //! # Safety
@@ -72,6 +78,11 @@ const STOP_EXIT_CODE: u32 = 1;
 /// A Windows job object: a kernel-enforced group of processes that die together.
 pub struct Job {
     handle: HANDLE,
+    /// Set once [`Job::release`] has taken ownership of the handle — either it
+    /// closed it (disarm succeeded) or deliberately left it open (disarm failed,
+    /// so closing would kill the tree with the flag still armed). `Drop` then
+    /// does not close it a second time.
+    released: bool,
     /// Whether this job was opened by name (stopper side) rather than created
     /// (owner side). Kept for diagnostics only.
     _named: bool,
@@ -88,6 +99,7 @@ impl Job {
         }
         Ok(Self {
             handle,
+            released: false,
             _named: false,
         })
     }
@@ -109,6 +121,7 @@ impl Job {
         }
         Ok(Self {
             handle,
+            released: false,
             _named: true,
         })
     }
@@ -135,14 +148,17 @@ impl Job {
         }
         Ok(Self {
             handle,
+            released: false,
             _named: true,
         })
     }
 
     /// Assign the current process to this job.
     ///
-    /// Returns `Err` if the process is already in another job (nesting) or the
-    /// assignment fails; callers must not assume this succeeds (contract 4).
+    /// Nesting is permitted on Win10+/11 (contract 4, measured): a process
+    /// already in another job can join this one, so being in a job is **not** a
+    /// failure. Returns `Err` only if the assignment itself fails; callers must
+    /// not assume this succeeds.
     pub fn assign_self(&self) -> io::Result<()> {
         // SAFETY: GetCurrentProcess returns a pseudo-handle valid for the
         // lifetime of the process; AssignProcessToJobObject only reads it.
@@ -199,11 +215,77 @@ impl Job {
         }
         Ok(())
     }
+
+    /// Voluntarily release this job: disarm `KILL_ON_JOB_CLOSE`, then close the
+    /// handle so the members survive.
+    ///
+    /// This is the voluntary-release path used by
+    /// [`crate::process_lock::ProcessLock::drop`]. Disarming first means that
+    /// when the handle closes below, the kernel does **not** terminate the
+    /// members — the holder's tree is detached and keeps running, and the lock
+    /// is freed. If the holder instead dies without calling this (crash,
+    /// `TerminateProcess`), the flag is still armed, so closing the last handle
+    /// (which the OS does when the process dies) kills the tree.
+    ///
+    /// The two steps are one indivisible-by-design operation: there is no
+    /// `await`, allocation, or fallible work between the disarm and the close.
+    /// If the disarm fails the handle is **not** closed — the job stays armed
+    /// and the error is returned — because closing with the flag still armed
+    /// would kill the tree we were trying to detach. In that failure branch the
+    /// handle is deliberately left open (a bounded, one-per-release leak) so
+    /// `Drop` does not close it either; a crash landing between the two calls
+    /// leaves a window a couple of instructions wide in which the flag is
+    /// disarmed but the handle is still open. That window is a known, bounded
+    /// gap, documented rather than pretended away: its only consequence is that
+    /// a tree survives a release that was about to complete.
+    pub fn release(&mut self) -> io::Result<()> {
+        // Step 1: disarm KILL_ON_JOB_CLOSE by clearing every limit flag.
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+            BasicLimitInformation: unsafe { std::mem::zeroed() },
+            IoInfo: unsafe { std::mem::zeroed() },
+            ProcessMemoryLimit: usize::MAX,
+            JobMemoryLimit: usize::MAX,
+            PeakProcessMemoryUsed: usize::MAX,
+            PeakJobMemoryUsed: usize::MAX,
+        };
+        info.BasicLimitInformation.LimitFlags = 0;
+        // SAFETY: SetInformationJobObject with a valid job handle, a valid info
+        // class, and a correctly sized struct pointer is safe.
+        if unsafe {
+            SetInformationJobObject(
+                self.handle,
+                JobObjectExtendedLimitInformation,
+                &raw const info as *const c_void,
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        } == 0
+        {
+            // Disarm failed. Do NOT close: with the flag still armed, closing
+            // the last handle would terminate the tree we mean to detach. Mark
+            // released so Drop leaves the handle alone, and report the error.
+            self.released = true;
+            return Err(last_error("SetInformationJobObject(disarm)"));
+        }
+        // Step 2: close the handle. Nothing fallible or awaitable sits between
+        // the disarm above and this close, so the pair is indivisible by
+        // construction. With the flag disarmed, closing detaches the members and
+        // they keep running.
+        // SAFETY: CloseHandle on a valid handle.
+        unsafe { CloseHandle(self.handle) };
+        self.released = true;
+        Ok(())
+    }
 }
 
 impl Drop for Job {
     fn drop(&mut self) {
-        // SAFETY: CloseHandle on a valid handle; see Job::close.
+        // If release() already took ownership of the handle — closed it, or
+        // deliberately left it open because the disarm failed — do not close it
+        // again. Closing a released job whose disarm failed would kill the tree.
+        if self.released {
+            return;
+        }
+        // SAFETY: CloseHandle on a valid handle that was never released.
         unsafe { CloseHandle(self.handle) };
     }
 }
@@ -221,6 +303,29 @@ fn last_error(context: &str) -> io::Error {
     // SAFETY: GetLastError is a read-only call returning the last error code.
     let code = unsafe { GetLastError() };
     io::Error::other(format!("{context} failed with Win32 error {code}"))
+}
+
+/// Test-only: terminate a process by pid, to reap a tree a test started that is
+/// no longer in any job (e.g. after a voluntary release detached it). This is a
+/// cleanup helper, **not** a correctness mechanism — no pid enumeration decides
+/// anything here; it only reaps processes a test spawned. Returns whether the
+/// process was terminated.
+#[cfg(test)]
+pub(crate) fn kill_process(pid: u32) -> bool {
+    // SAFETY: OpenProcess with the terminate right on a pid is safe; it either
+    // returns a handle or null. `PROCESS_TERMINATE` is 0x0001.
+    let handle = unsafe {
+        windows_sys::Win32::System::Threading::OpenProcess(0x0001, 0, pid)
+    };
+    if handle.is_null() {
+        return false;
+    }
+    // SAFETY: TerminateProcess on a valid handle carrying the terminate right is
+    // safe; the exit code is a plain u32.
+    unsafe { windows_sys::Win32::System::Threading::TerminateProcess(handle, 1) };
+    // SAFETY: CloseHandle on the valid handle OpenProcess returned.
+    unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
+    true
 }
 
 /// Native liveness probe for tests: is a process with this pid still present?
@@ -306,6 +411,74 @@ mod tests {
                     if Instant::now() >= deadline {
                         let _ = child.kill();
                         panic!("child survived job close; KILL_ON_JOB_CLOSE did not fire");
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(err) => {
+                    let _ = child.kill();
+                    panic!("child wait failed: {err}");
+                }
+            }
+        }
+    }
+
+    /// Contract clause 4, asserted from the measured behaviour: a process that is
+    /// already a member of one job **can** be assigned to a second job on
+    /// Win10+/11 — both assignments succeed. So our fence job nests inside any
+    /// enclosing harness/CI job instead of being blocked by it. The guarantee
+    /// under test: terminating the **inner** job kills its members. If a future
+    /// Windows build re-restricts nesting, the second assignment fails and this
+    /// test fails as a behaviour change, which is what we want.
+    #[test]
+    fn nested_job_assignment_is_permitted_and_inner_kill_stops_members() {
+        let mut child = Command::new("cmd")
+            .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+            .spawn()
+            .expect("child spawns");
+
+        // First job (the "enclosing" one).
+        let job_a = Job::new().expect("job A creates");
+        // SAFETY: OpenProcess with full access on a live child pid is safe.
+        let process = unsafe {
+            windows_sys::Win32::System::Threading::OpenProcess(0x001f0fff, 0, child.id())
+        };
+        assert!(!process.is_null(), "child process opens");
+        // SAFETY: assigning a valid child handle to a valid job is safe.
+        let first = unsafe {
+            windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(job_a.handle, process)
+        };
+        // SAFETY: CloseHandle on the valid handle OpenProcess returned.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(process) };
+        assert_ne!(first, 0, "child assigns to job A");
+
+        // Second job (the "inner" fence job). Nesting: the child is already in
+        // job A, and Win10+/11 permit joining a second job.
+        let job_b = Job::new().expect("job B creates");
+        // SAFETY: OpenProcess with full access on a live child pid is safe.
+        let process2 = unsafe {
+            windows_sys::Win32::System::Threading::OpenProcess(0x001f0fff, 0, child.id())
+        };
+        assert!(!process2.is_null(), "child process reopens");
+        // SAFETY: assigning a valid child handle to a valid job is safe; nesting
+        // is permitted, so a process already in job A can join job B.
+        let second = unsafe {
+            windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(job_b.handle, process2)
+        };
+        // SAFETY: CloseHandle on the valid handle OpenProcess returned.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(process2) };
+        assert_ne!(second, 0, "child assigns to job B: nesting is permitted on this OS");
+
+        // Terminating the inner job kills its members.
+        job_b.terminate().expect("job B terminates");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        panic!("child survived inner-job termination");
                     }
                     std::thread::sleep(Duration::from_millis(50));
                 }

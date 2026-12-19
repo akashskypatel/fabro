@@ -125,6 +125,24 @@ impl ProcessLock {
     }
 }
 
+/// Voluntary release on Windows: disarm the holder's job's kill-on-close flag,
+/// then close the job handle, so the holder's tree is detached and keeps running
+/// and the lock is freed. The holder survives a voluntary release; only an
+/// involuntary death (crash, external stop) leaves the flag armed, so the tree
+/// dies with it. This is what lets the lock be dropped at exit without killing
+/// the holder's own process tree.
+#[cfg(windows)]
+impl Drop for ProcessLock {
+    fn drop(&mut self) {
+        // release() is best-effort and indivisible: it disarms then closes, and
+        // if the disarm fails it leaves the job armed and the handle open (so the
+        // tree is not killed) and returns an error. Drop cannot propagate that,
+        // and the lock is freed regardless when `_file` drops below, so the error
+        // is intentionally not acted on here. See `win32::Job::release`.
+        let _ = self._job.release();
+    }
+}
+
 /// The name of the job object a lock holder on the file at `path` owns.
 ///
 /// The name is a digest of the lock path, not of the holder's pid. The stopper
@@ -407,6 +425,43 @@ mod tests {
         drop(lock);
     }
 
+    /// Not a test: the process the voluntary-release test starts as a holder that
+    /// holds the lock, spawns a tree, then **releases the lock voluntarily** and
+    /// stays alive. It records the tree's pids to `$FABRO_PROC_TEST_PID_FILE`,
+    /// says `released`, and waits to be killed. Without the variables it does
+    /// nothing. This is the holder side of the "voluntary release" row: the lock
+    /// is freed but the holder and its tree keep running.
+    #[tokio::test]
+    async fn hold_lock_spawn_tree_release_then_wait() {
+        let Some(path) = std::env::var_os(HOLD) else {
+            return;
+        };
+        let Some(pid_file) = std::env::var_os(PID_FILE) else {
+            panic!("the pid file must be set for the tree holder");
+        };
+        let lock = ProcessLock::try_hold(Path::new(&path))
+            .await
+            .expect("the lock file opens")
+            .expect("the lock is free");
+        // Spawn the child, which spawns a grandchild and records both pids.
+        let mut command = Command::new(std::env::current_exe().expect("the test binary"));
+        command
+            .args([
+                "--exact",
+                "process_lock::tests::emit_pid_and_wait",
+                "--nocapture",
+            ])
+            .env(PID_FILE, pid_file)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let _child = command.spawn().expect("the child starts");
+        // Voluntary release: disarm kill-on-close and close the job handle, so the
+        // tree is detached and keeps running and the lock is freed.
+        drop(lock);
+        println!("released");
+        time::sleep(Duration::from_mins(1)).await;
+    }
+
     /// Not a test: the process the tree holder starts as a child. It spawns a
     /// grandchild, records its own pid and the grandchild's pid to
     /// `$FABRO_PROC_TEST_PID_FILE`, and waits to be killed. Without the variable
@@ -462,6 +517,72 @@ mod tests {
             }
         }
         panic!("the holder exited before it held the lock");
+    }
+
+    /// Start a process that holds the lock at `path` and owns a whole process
+    /// tree (a child that spawns a grandchild), wait until it signals ready by
+    /// printing `ready_line`, then wait until the tree's child and grandchild pids
+    /// are recorded to `pid_file`. Returns the holder child and the tree's pids.
+    ///
+    /// `mode` names the child-mode entry point to run; `ready_line` is the marker
+    /// that child prints once it is ready (`"held"`, or `"released"` after a
+    /// voluntary release).
+    #[cfg(windows)]
+    async fn spawn_tree_holder(
+        path: &Path,
+        pid_file: &Path,
+        mode: &str,
+        ready_line: &str,
+    ) -> (Child, u32, u32) {
+        let mut command = Command::new(std::env::current_exe().expect("the test binary"));
+        command
+            .args(["--exact", mode, "--nocapture"])
+            .env(HOLD, path.as_os_str())
+            .env(PID_FILE, pid_file.as_os_str())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut holder = command.spawn().expect("the holder starts");
+        let stdout = holder.stdout.take().expect("the holder's stdout");
+        let mut lines = BufReader::new(stdout).lines();
+        while let Some(line) = lines.next_line().await.expect("the holder's stdout reads") {
+            if line.trim() == ready_line {
+                break;
+            }
+        }
+
+        let mut pids = None;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pids.is_none() {
+            if let Ok(contents) = std::fs::read_to_string(pid_file) {
+                let mut parts = contents.split_whitespace();
+                let child_pid = parts.next().and_then(|s| s.parse::<u32>().ok());
+                let grandchild_pid = parts.next().and_then(|s| s.parse::<u32>().ok());
+                if let (Some(child_pid), Some(grandchild_pid)) = (child_pid, grandchild_pid) {
+                    pids = Some((child_pid, grandchild_pid));
+                }
+            }
+            if pids.is_none() && Instant::now() >= deadline {
+                panic!("the child did not record the pids");
+            }
+            if pids.is_none() {
+                time::sleep(POLL).await;
+            }
+        }
+        let (child_pid, grandchild_pid) = pids.expect("the pids are recorded");
+        (holder, child_pid, grandchild_pid)
+    }
+
+    /// Wait until neither `a` nor `b` is alive, or panic after `timeout`.
+    #[cfg(windows)]
+    async fn wait_until_dead(a: u32, b: u32, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while crate::win32::process_live(a) || crate::win32::process_live(b) {
+            if Instant::now() >= deadline {
+                panic!("a process-tree member survived");
+            }
+            time::sleep(POLL).await;
+        }
     }
 
     #[tokio::test]
@@ -547,11 +668,11 @@ mod tests {
                 time::sleep(POLL).await;
             }
         }
-        // See the leak note in the test above: taking the lock makes this process
-        // a member of the path's named job with KILL_ON_JOB_CLOSE, so the lock is
-        // leaked rather than dropped to keep the job handle open until the test
-        // binary exits.
-        std::mem::forget(lock.expect("the lock is held"));
+        // Dropping the lock is safe now: ProcessLock::drop calls Job::release,
+        // which disarms kill-on-close and closes the job handle, so this process
+        // is detached from the job and keeps running. Taking the lock here proves
+        // the lock is free; dropping it releases it again.
+        drop(lock.expect("the lock is held"));
     }
 
     #[tokio::test]
@@ -569,18 +690,16 @@ mod tests {
         let status = holder.wait().await.expect("the holder is reaped");
         assert!(!status.success(), "the holder was killed: {status}");
 
-        // Proving the lock is free means taking it. On Windows that makes this
-        // process a member of the path's named job, which carries
-        // KILL_ON_JOB_CLOSE: closing the job's last handle would terminate this
-        // very process before libtest prints the result. The lock is therefore
-        // deliberately leaked rather than dropped, so the job handle stays open
-        // until the test binary exits. The guarantee under test — that the lock
-        // is free — is still asserted; nothing is weakened.
+        // Proving the lock is free means taking it. Dropping it is safe now:
+        // ProcessLock::drop calls Job::release, which disarms kill-on-close and
+        // closes the job handle, so this process is detached from the job and
+        // keeps running. The guarantee under test — that the lock is free — is
+        // asserted by the take succeeding; nothing is weakened.
         let relock = ProcessLock::try_hold(&path)
             .await
             .expect("the file opens");
         assert!(relock.is_some(), "the lock is free");
-        std::mem::forget(relock);
+        drop(relock);
     }
 
     /// Contract clause 1: the job object covers the whole process tree. The
@@ -664,5 +783,143 @@ mod tests {
             }
             time::sleep(POLL).await;
         }
+    }
+
+    /// Release-semantics row 1: a **voluntary release** frees the lock, the
+    /// holder survives, and its tree is detached and keeps running. This is the
+    /// row that did not exist before `Job::release`: dropping the lock disarms
+    /// kill-on-close and closes the job handle, so the tree is not killed.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn voluntary_release_frees_the_lock_and_keeps_holder_and_tree_alive() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("worker.lock");
+        let pid_file = dir.path().join("tree.pids");
+
+        // The holder holds the lock, spawns a tree, releases the lock, and stays
+        // alive.
+        let (mut holder, child_pid, grandchild_pid) = spawn_tree_holder(
+            &path,
+            &pid_file,
+            "process_lock::tests::hold_lock_spawn_tree_release_then_wait",
+            "released",
+        )
+        .await;
+
+        // The lock is free: this process can take it.
+        let lock = ProcessLock::try_hold(&path)
+            .await
+            .expect("the file opens");
+        assert!(lock.is_some(), "the lock is free after voluntary release");
+        drop(lock);
+
+        // The holder is still alive.
+        let holder_pid = holder.id().expect("the holder runs");
+        assert!(
+            crate::win32::process_live(holder_pid),
+            "the holder survives a voluntary release"
+        );
+
+        // The tree is still alive: detached, keeps running.
+        assert!(crate::win32::process_live(child_pid), "the child is alive");
+        assert!(
+            crate::win32::process_live(grandchild_pid),
+            "the grandchild is alive"
+        );
+
+        // Cleanup: holder and tree are detached (no job), so reap them by pid.
+        crate::win32::kill_process(child_pid);
+        crate::win32::kill_process(grandchild_pid);
+        let _ = holder.kill();
+        let _ = holder.wait().await;
+    }
+
+    /// Release-semantics row 2: the holder dies **without** running release (a
+    /// crash or `TerminateProcess`). The kill-on-close flag is still armed, so
+    /// the OS closing the job's last handle when the holder dies kills the whole
+    /// tree, and the lock is freed. This is the row people skip.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn holder_death_without_release_kills_the_tree() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("worker.lock");
+        let pid_file = dir.path().join("tree.pids");
+
+        // The holder holds the lock and owns a tree.
+        let (mut holder, child_pid, grandchild_pid) = spawn_tree_holder(
+            &path,
+            &pid_file,
+            "process_lock::tests::hold_lock_and_spawn_tree",
+            "held",
+        )
+        .await;
+
+        // Both descendants are alive before the holder dies.
+        assert!(crate::win32::process_live(child_pid), "the child is alive");
+        assert!(
+            crate::win32::process_live(grandchild_pid),
+            "the grandchild is alive"
+        );
+
+        // Kill the holder WITHOUT running release: TerminateProcess. The job's
+        // kill-on-close flag is still armed, so the OS closing the job's last
+        // handle when the holder dies kills the tree.
+        let holder_pid = holder.id().expect("the holder runs");
+        assert!(crate::win32::kill_process(holder_pid), "the holder is terminated");
+        let status = holder.wait().await.expect("the holder is reaped");
+        assert!(!status.success(), "the holder was killed: {status}");
+        assert!(!crate::win32::process_live(holder_pid), "the holder is gone");
+
+        // The tree is killed.
+        wait_until_dead(child_pid, grandchild_pid, Duration::from_secs(5)).await;
+
+        // The lock is free.
+        let lock = ProcessLock::try_hold(&path)
+            .await
+            .expect("the file opens");
+        assert!(lock.is_some(), "the lock is free after the holder's death");
+        drop(lock);
+    }
+
+    /// Release-semantics row 3: the cross-process **stop** path. `stop_lock_holder`
+    /// opens the holder's named job and terminates it, so the holder and its whole
+    /// tree die together and the lock is freed — no pid enumeration, no pid-reuse
+    /// race. (The grandchild-scope guarantee is asserted separately in
+    /// `the_job_object_covers_a_grandchild`; this pins the row's holder+tree+lock
+    /// outcome explicitly.)
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn stop_lock_holder_kills_holder_and_tree_and_frees_the_lock() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("worker.lock");
+        let pid_file = dir.path().join("tree.pids");
+
+        // The holder holds the lock and owns a tree.
+        let (mut holder, child_pid, grandchild_pid) = spawn_tree_holder(
+            &path,
+            &pid_file,
+            "process_lock::tests::hold_lock_and_spawn_tree",
+            "held",
+        )
+        .await;
+        let holder_pid = holder.id().expect("the holder runs");
+
+        // Stop the holder's job; the holder and its tree die together.
+        let stopped = stop_lock_holder(&path, Duration::from_secs(10))
+            .await
+            .expect("the holder is stopped");
+        assert_eq!(stopped, Some(holder_pid));
+        let status = holder.wait().await.expect("the holder is reaped");
+        assert!(!status.success(), "the holder was killed: {status}");
+
+        // The tree is killed.
+        wait_until_dead(child_pid, grandchild_pid, Duration::from_secs(5)).await;
+
+        // The lock is free.
+        let lock = ProcessLock::try_hold(&path)
+            .await
+            .expect("the file opens");
+        assert!(lock.is_some(), "the lock is free after the stop");
+        drop(lock);
     }
 }
