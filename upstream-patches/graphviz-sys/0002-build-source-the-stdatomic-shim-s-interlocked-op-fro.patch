@@ -1,0 +1,99 @@
+From c0d3cc3c35a2cbf977bb31a16ea8ffb19390dc45 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Fri, 18 Dec 2026 22:22:34 -0800
+Subject: [PATCH 2/2] build: source the stdatomic shim's interlocked op from
+ <intrin.h>, not <windows.h>
+
+The P6 shim pulled <windows.h> into the six C translation units that include
+<stdatomic.h>. windows.h is macro-heavy (ERROR, NONE, DELETE, TEXT, ...) and
+those names can collide with Graphviz identifiers. It did not bite this vendored
+subset, but it is a latent hazard for the next upstream refresh, where the
+failure would look unrelated to atomics.
+
+Switch to <intrin.h> + _InterlockedExchange8, the compiler-intrinsic mirror of
+the InterlockedExchange8 API. <intrin.h> supplies the interlocked op without
+windows.h's macro surface.
+
+Semantics preserved: _InterlockedExchange8 is a full fence that returns the
+PREVIOUS value, exactly like InterlockedExchange8. Verified by a runtime probe
+of the warn-once latch: first call returns 0 (enter), second returns 1 (skip),
+after clear returns 0 (enter again).
+
+Added a safety comment at the volatile char* -> signed char* cast: the cast drops
+volatile and reinterprets the byte, which is safe because the intrinsic performs
+the read-modify-write atomically as a black box the optimizer will not look
+through, cache, or reorder, and the target is a single byte.
+
+Verified: cargo clean -p graphviz-sys + rebuild compiles clean; cargo test -p
+fabro-graphviz --target x86_64-pc-windows-msvc = 10 run, 10 passed, 0 failed,
+0 ignored (rendering unchanged). Unix unaffected: wincompat/ is MSVC-only.
+---
+ wincompat/stdatomic.h | 28 +++++++++++++++++++---------
+ 1 file changed, 19 insertions(+), 9 deletions(-)
+
+diff --git a/wincompat/stdatomic.h b/wincompat/stdatomic.h
+index 0be34bf..8b69cda 100644
+--- a/wincompat/stdatomic.h
++++ b/wincompat/stdatomic.h
+@@ -9,22 +9,27 @@
+ //
+ //   atomic_flag                 -> volatile char (static storage zero-initialises it)
+ //   ATOMIC_FLAG_INIT            -> 0 (a valid constant initialiser; unused by the subset)
+-//   atomic_flag_test_and_set(f) -> InterlockedExchange8((CHAR*)f, 1)
+-//   atomic_flag_clear(f)        -> InterlockedExchange8((CHAR*)f, 0)
++//   atomic_flag_test_and_set(f) -> _InterlockedExchange8((signed char*)f, 1)
++//   atomic_flag_clear(f)        -> _InterlockedExchange8((signed char*)f, 0)
+ //
+ // atomic_flag_test_and_set is sequentially consistent in C11 and returns the
+ // PREVIOUS value, which is exactly what `if (!atomic_flag_test_and_set(&f))`
+-// needs. InterlockedExchange8 is a full memory fence that also returns the
++// needs. _InterlockedExchange8 is a full memory fence that also returns the
+ // previous value, so this shim is at least as strong as what it replaces --
+ // not a weakening. There are no _Atomic types, counters, locks, or
+ // atomic_load/store/_explicit forms in the subset, so nothing else is needed.
+ //
++// Uses <intrin.h>, not <windows.h>: windows.h is macro-heavy (ERROR, NONE,
++// DELETE, TEXT, ...) and those names can collide with Graphviz identifiers in
++// the six translation units that include this header. <intrin.h> supplies the
++// interlocked intrinsic without that macro surface.
++//
+ // This file is only placed on the include path for MSVC targets (build.rs
+ // adds wincompat/ only when the target ends in -msvc); on unix the real system
+ // stdatomic.h is used and this file is never seen.
+ #pragma once
+ 
+-#include <windows.h>
++#include <intrin.h>
+ 
+ // C11 ATOMIC_FLAG_INIT. Not referenced by the vendored subset (the files rely
+ // on static zero-initialisation), but defined so the surface is complete.
+@@ -35,15 +40,20 @@
+ typedef volatile char atomic_flag;
+ 
+ // C11: bool atomic_flag_test_and_set(atomic_flag *object) -- returns the
+-// previous value (true if the flag was already set). InterlockedExchange8
++// previous value (true if the flag was already set). _InterlockedExchange8
+ // returns the previous value and is a full fence, so ordering matches or
+ // exceeds C11's sequentially-consistent test_and_set.
++//
++// Safety: the cast drops `volatile` and reinterprets the byte as `signed char`.
++// It is safe because _InterlockedExchange8 performs the read-modify-write
++// atomically as a compiler intrinsic -- a black box the optimizer will not look
++// through, cache, or reorder -- and the target is a single byte.
+ static inline int atomic_flag_test_and_set(atomic_flag *object) {
+-    return (int)InterlockedExchange8((CHAR *)object, 1);
++    return (int)_InterlockedExchange8((signed char *)object, 1);
+ }
+ 
+-// C11: void atomic_flag_clear(atomic_flag *object). InterlockedExchange8 is a
+-// full fence; the previous value is irrelevant here.
++// C11: void atomic_flag_clear(atomic_flag *object). _InterlockedExchange8 is a
++// full fence; the previous value is irrelevant here. Same cast rationale as above.
+ static inline void atomic_flag_clear(atomic_flag *object) {
+-    (void)InterlockedExchange8((CHAR *)object, 0);
++    (void)_InterlockedExchange8((signed char *)object, 0);
+ }
+\ No newline at end of file
+-- 
+2.56.1.windows.2
+
