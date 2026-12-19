@@ -1,6 +1,10 @@
 use std::collections::BTreeMap;
+#[expect(
+    clippy::disallowed_types,
+    reason = "flate2's synchronous GzEncoder writes through std::io::Write; the dev CLI is not a Tokio runtime"
+)]
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
@@ -146,30 +150,21 @@ fn budget_report(asset_dir: &Path) -> Result<BudgetReport> {
     })
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "dev spa check intentionally shells out to gzip to match the legacy script"
-)]
 fn gzip_size(file: &Path) -> Result<u64> {
-    let output = Command::new("gzip")
-        .args(["-9", "-n", "-c"])
-        .arg(file)
-        .output()
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "dev spa check reads assets synchronously; the CLI is not a Tokio runtime"
+    )]
+    let bytes = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
+
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(9));
+    encoder
+        .write_all(&bytes)
         .with_context(|| format!("compressing {}", file.display()))?;
-    ensure_gzip_success(file, &output)
-}
-
-fn ensure_gzip_success(file: &Path, output: &Output) -> Result<u64> {
-    if !output.status.success() {
-        bail!(
-            "gzip failed for {} with {}: {}",
-            file.display(),
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    Ok(output.stdout.len() as u64)
+    Ok(encoder
+        .finish()
+        .with_context(|| format!("compressing {}", file.display()))?
+        .len() as u64)
 }
 
 fn ensure_assets_match(expected_dir: &Path, actual_dir: &Path) -> Result<()> {
