@@ -337,6 +337,12 @@ async function publishBuild(buildDir: string) {
 
   const tmpLink = `${distPath}.tmp.${process.pid}.${Date.now()}`;
   await symlink(relative(rootPath, buildDir), tmpLink);
+  if (process.platform === "win32") {
+    // Windows cannot rename over an existing symlink (EPERM), so remove the
+    // old link first. The swap is briefly non-atomic there; the server already
+    // serves its build-in-progress shell for that window.
+    await rm(distPath, { force: true });
+  }
   await rename(tmpLink, distPath);
 }
 
