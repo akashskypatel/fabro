@@ -412,6 +412,7 @@ async fn command(
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -426,6 +427,31 @@ mod tests {
 
     use super::*;
     use crate::providers::{self, SandboxProviderConfig};
+
+    /// The staged credential store holds a GitHub installation token, so no
+    /// principal other than its owner may read it.
+    ///
+    /// Unix states that guarantee as a file mode. Windows has no file mode: the
+    /// same guarantee is a property of the file's discretionary ACL. The
+    /// mechanism differs by platform; the assertion does not - neither platform
+    /// gets a weaker check, and the Windows arm is itself covered by tests that
+    /// broaden the ACL and require the detector to fire (`src/acl_check.rs`).
+    #[cfg(unix)]
+    fn assert_credential_store_is_private(file: &str) {
+        assert_eq!(
+            fs::metadata(file).expect("file").permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[cfg(windows)]
+    fn assert_credential_store_is_private(file: &str) {
+        let violations = crate::acl_check::grants_beyond_owner(Path::new(file));
+        assert!(
+            violations.is_empty(),
+            "the credential store grants access beyond its owner: {violations:?}"
+        );
+    }
 
     struct RotatingMinter(AtomicUsize);
 
@@ -573,10 +599,7 @@ mod tests {
             .trim()
             .strip_prefix("store --file=")
             .expect("store path");
-        assert_eq!(
-            fs::metadata(file).expect("file").permissions().mode() & 0o777,
-            0o600
-        );
+        assert_credential_store_is_private(file);
         let report = executor.release(handle, ScopeOutcome::Succeeded).await;
         assert!(report.is_clean(), "{report:?}");
         assert!(

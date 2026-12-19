@@ -66,6 +66,8 @@
 pub mod admission;
 pub mod artifacts;
 pub mod blobs;
+#[cfg(all(test, windows))]
+mod acl_check;
 pub mod check;
 pub mod checkpoint;
 pub mod controls;

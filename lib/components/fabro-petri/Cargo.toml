@@ -78,3 +78,10 @@ petri_testkit.workspace = true
 tempfile = "3"
 lithos-llm = { workspace = true, features = ["runtime"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+# Test-only Windows primitives for the DACL counterpart of the credential-store
+# permission assertion (`src/acl_check.rs`). windows-sys 0.61.2 is already in the
+# workspace lock, so this adds features and an edge, not a new version. A dev-
+# dependency keeps it out of every normal build.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization"] }
