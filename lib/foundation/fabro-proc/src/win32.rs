@@ -22,8 +22,9 @@
 //!    second job — `AssignProcessToJobObject` succeeds for both assignments and
 //!    `GetLastError` is 0. So our fence job **nests inside** any enclosing
 //!    harness/CI job instead of being blocked by it. The earlier "one job max /
-//!    `ERROR_ACCESS_DENIED`" premise was wrong (that error was breakaway/limit
-//!    related, not "already in a job"). [`Job::assign_self`] still reports an
+//!    `ERROR_ACCESS_DENIED`" premise was wrong — nesting is permitted, measured
+//!    as above. (The original `ERROR_ACCESS_DENIED`'s cause was not isolated; do
+//!    not read it as "already in a job".) [`Job::assign_self`] still reports an
 //!    assignment failure instead of assuming it worked, and
 //!    [`crate::process_lock::ProcessLock::try_hold`] propagates it. The
 //!    guarantee to assert: terminating the **inner** job kills its members and
@@ -426,39 +427,45 @@ mod tests {
     /// already a member of one job **can** be assigned to a second job on
     /// Win10+/11 — both assignments succeed. So our fence job nests inside any
     /// enclosing harness/CI job instead of being blocked by it. The guarantee
-    /// under test: terminating the **inner** job kills its members. If a future
-    /// Windows build re-restricts nesting, the second assignment fails and this
-    /// test fails as a behaviour change, which is what we want.
+    /// under test: terminating the **inner** job kills its members **and does not
+    /// disturb the enclosing job** — a member that is only in the outer job must
+    /// survive the inner job's termination. If a future Windows build
+    /// re-restricts nesting, the second assignment fails and this test fails as a
+    /// behaviour change, which is what we want.
     #[test]
     fn nested_job_assignment_is_permitted_and_inner_kill_stops_members() {
-        let mut child = Command::new("cmd")
+        let mut member = Command::new("cmd")
             .args(["/C", "ping -n 30 127.0.0.1 >nul"])
             .spawn()
-            .expect("child spawns");
+            .expect("member child spawns");
+        let mut outer_only = Command::new("cmd")
+            .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+            .spawn()
+            .expect("outer-only child spawns");
 
         // First job (the "enclosing" one).
         let job_a = Job::new().expect("job A creates");
         // SAFETY: OpenProcess with full access on a live child pid is safe.
         let process = unsafe {
-            windows_sys::Win32::System::Threading::OpenProcess(0x001f0fff, 0, child.id())
+            windows_sys::Win32::System::Threading::OpenProcess(0x001f0fff, 0, member.id())
         };
-        assert!(!process.is_null(), "child process opens");
+        assert!(!process.is_null(), "member process opens");
         // SAFETY: assigning a valid child handle to a valid job is safe.
         let first = unsafe {
             windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(job_a.handle, process)
         };
         // SAFETY: CloseHandle on the valid handle OpenProcess returned.
         unsafe { windows_sys::Win32::Foundation::CloseHandle(process) };
-        assert_ne!(first, 0, "child assigns to job A");
+        assert_ne!(first, 0, "member assigns to job A");
 
-        // Second job (the "inner" fence job). Nesting: the child is already in
+        // Second job (the "inner" fence job). Nesting: the member is already in
         // job A, and Win10+/11 permit joining a second job.
         let job_b = Job::new().expect("job B creates");
         // SAFETY: OpenProcess with full access on a live child pid is safe.
         let process2 = unsafe {
-            windows_sys::Win32::System::Threading::OpenProcess(0x001f0fff, 0, child.id())
+            windows_sys::Win32::System::Threading::OpenProcess(0x001f0fff, 0, member.id())
         };
-        assert!(!process2.is_null(), "child process reopens");
+        assert!(!process2.is_null(), "member process reopens");
         // SAFETY: assigning a valid child handle to a valid job is safe; nesting
         // is permitted, so a process already in job A can join job B.
         let second = unsafe {
@@ -466,28 +473,62 @@ mod tests {
         };
         // SAFETY: CloseHandle on the valid handle OpenProcess returned.
         unsafe { windows_sys::Win32::Foundation::CloseHandle(process2) };
-        assert_ne!(second, 0, "child assigns to job B: nesting is permitted on this OS");
+        assert_ne!(second, 0, "member assigns to job B: nesting is permitted on this OS");
+
+        // A second child assigned to job A only. This is the containment
+        // boundary the fence backend depends on: terminating the inner job must
+        // not disturb a member that is not in it.
+        // SAFETY: OpenProcess with full access on a live child pid is safe.
+        let process3 = unsafe {
+            windows_sys::Win32::System::Threading::OpenProcess(0x001f0fff, 0, outer_only.id())
+        };
+        assert!(!process3.is_null(), "outer-only process opens");
+        // SAFETY: assigning a valid child handle to a valid job is safe.
+        let third = unsafe {
+            windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(job_a.handle, process3)
+        };
+        // SAFETY: CloseHandle on the valid handle OpenProcess returned.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(process3) };
+        assert_ne!(third, 0, "outer-only assigns to job A");
 
         // Terminating the inner job kills its members.
         job_b.terminate().expect("job B terminates");
 
+        // The member (in both jobs) must die with job B.
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            match child.try_wait() {
-                Ok(Some(_)) => return,
+            match member.try_wait() {
+                Ok(Some(_)) => break,
                 Ok(None) => {
                     if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        panic!("child survived inner-job termination");
+                        let _ = member.kill();
+                        let _ = outer_only.kill();
+                        panic!("member survived inner-job termination");
                     }
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 Err(err) => {
-                    let _ = child.kill();
-                    panic!("child wait failed: {err}");
+                    let _ = member.kill();
+                    let _ = outer_only.kill();
+                    panic!("member wait failed: {err}");
                 }
             }
         }
+
+        // The job-A-only member must still be alive: the inner job's termination
+        // must not disturb a member it does not own.
+        match outer_only.try_wait() {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                let _ = outer_only.kill();
+                panic!("job-A-only member was disturbed by inner-job termination");
+            }
+            Err(err) => {
+                let _ = outer_only.kill();
+                panic!("outer-only wait failed: {err}");
+            }
+        }
+        let _ = outer_only.kill();
     }
 }
 
