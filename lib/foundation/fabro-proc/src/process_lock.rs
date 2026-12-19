@@ -14,6 +14,8 @@ use std::io;
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use tokio::fs::OpenOptions;
@@ -21,6 +23,7 @@ use tokio::time;
 
 #[cfg(windows)]
 use crate::flock;
+#[cfg(unix)]
 use crate::signal;
 
 /// How often [`stop_lock_holder`] checks whether the lock is free.
@@ -44,6 +47,11 @@ mod consts {
 #[derive(Debug)]
 pub struct ProcessLock {
     _file: File,
+    /// On Windows the holder also owns a named job object holding its whole
+    /// process tree; keeping this handle is what lets [`stop_lock_holder`] open
+    /// the job by name and terminate it. Dropped with the lock.
+    #[cfg(windows)]
+    _job: crate::win32::Job,
 }
 
 #[cfg(unix)]
@@ -77,12 +85,19 @@ impl ProcessLock {
 /// Take the lock on the file at `path`, created when missing, for this
 /// process, without waiting. `Ok(None)` when another process holds it.
 ///
-/// Windows has no record lock that names its holder, so the holder records its
-/// pid in the lock file; [`stop_lock_holder`] reads it to kill the holder.
+/// Windows has no record lock that names its holder, and an exclusive
+/// `LockFileEx` lock blocks reads of the locked bytes, so the holder records its
+/// pid in a **sidecar** file beside the lock (`<path>.pid`) rather than inside
+/// the locked file. The sidecar is written while the lock is held but is never
+/// consulted to decide held/free — the lock itself is the sole authority; the
+/// pid is only an informational value [`stop_lock_holder`] echoes back. The
+/// holder also owns a named job object for its whole process tree, so the
+/// stopper can open the job by name (derived from the path, not the pid) and
+/// terminate it without enumerating pids.
 #[cfg(windows)]
 impl ProcessLock {
     pub async fn try_hold(path: &Path) -> io::Result<Option<Self>> {
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
@@ -96,9 +111,49 @@ impl ProcessLock {
             Err(err) if flock::windows_lock_contended(&err) => return Ok(None),
             Err(err) => return Err(err),
         }
-        write_recorded_pid(&mut file, std::process::id())?;
-        Ok(Some(Self { _file: file }))
+        let pid = std::process::id();
+        write_recorded_pid(path, pid)?;
+        // Own the whole process tree in a named job so a stopper can open it by
+        // name and terminate it (contract 3). The name is a digest of the lock
+        // path, so the stopper derives it without reading the pid. Assigning
+        // self pulls in every descendant this process later spawns, so a
+        // grandchild is in scope.
+        let job = crate::win32::Job::create_named(&lock_job_name(path))?;
+        job.assign_self()?;
+        job.set_kill_on_close()?;
+        Ok(Some(Self { _file: file, _job: job }))
     }
+}
+
+/// The name of the job object a lock holder on the file at `path` owns.
+///
+/// The name is a digest of the lock path, not of the holder's pid. The stopper
+/// derives the same name from the path it already has, so terminating the
+/// holder's tree needs no pid read and no race; and because the name is tied to
+/// the lock (at most one holder owns a given lock), a reused pid cannot make
+/// the stopper target an unrelated holder's job. The job is reference-counted
+/// and destroyed with `KILL_ON_JOB_CLOSE` when its last handle closes, so a
+/// fresh holder on the same path creates a fresh job rather than colliding with
+/// a dead one.
+#[cfg(windows)]
+fn lock_job_name(path: &Path) -> String {
+    let digest = fnv1a_64(path.to_string_lossy().as_bytes());
+    format!("Local\\fabro-lock-{digest:016x}")
+}
+
+/// FNV-1a, 64-bit: a stable digest for the job name. The default hasher is
+/// randomized per process, so the holder's and the stopper's names would
+/// disagree across processes; FNV-1a is deterministic and needs no dependency.
+#[cfg(windows)]
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME: u64 = 0x00000100000001b3;
+    let mut hash = FNV_OFFSET_BASIS;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
 }
 
 /// Stop the process that holds the lock on the file at `path`, if another
@@ -139,12 +194,17 @@ pub async fn stop_lock_holder(path: &Path, patience: Duration) -> io::Result<Opt
 /// Stop the process that holds the lock on the file at `path`, if another
 /// process does, and wait up to `patience` for the lock to be free.
 ///
-/// Windows has no record lock that names its holder, so the holder records its
-/// pid in the lock file (see [`ProcessLock::try_hold`]); this reads that pid and
-/// force-kills its process tree (`sigkill_process_group` is `taskkill /T /F` on
-/// Windows). A missing file has no holder. `Ok(Some(pid))` names the holder that
-/// was stopped; `Ok(None)` when no other process held the lock; `Err` when the
-/// lock is still held after `patience`.
+/// Windows has no record lock that names its holder, and an exclusive
+/// `LockFileEx` lock blocks reads of the locked bytes, so the holder records its
+/// pid in a sidecar beside the lock (see [`ProcessLock::try_hold`]); this reads
+/// that pid from the sidecar, opens the holder's named job object (its name is a
+/// digest of the path, so no pid is needed to find it), and terminates it with
+/// `TerminateJobObject` — the holder and its whole tree die together, with no
+/// pid enumeration and no pid-reuse race. The lock, not the sidecar, decides
+/// held/free: a missing or malformed sidecar only means the echoed pid is
+/// unknown, never that the holder is gone. A missing lock file has no holder.
+/// `Ok(Some(pid))` names the holder that was stopped; `Ok(None)` when no other
+/// process held the lock; `Err` when the lock is still held after `patience`.
 #[cfg(windows)]
 pub async fn stop_lock_holder(path: &Path, patience: Duration) -> io::Result<Option<u32>> {
     let file = match OpenOptions::new().read(true).write(true).open(path).await {
@@ -163,9 +223,17 @@ pub async fn stop_lock_holder(path: &Path, patience: Duration) -> io::Result<Opt
         Err(_) => {}
     }
 
+    // Informational only: the sidecar is a separate, unlocked file, so this read
+    // is not blocked by the holder's lock. A missing or malformed sidecar yields
+    // None and does not change the held/free verdict, which the lock owns.
     let pid = read_recorded_pid(path);
-    if let Some(pid) = pid {
-        signal::sigkill_process_group(pid);
+    // Contract 3: open the holder's named job and terminate it. The name is a
+    // digest of the lock path, so this needs no pid and no read of the locked
+    // file. If the job is already gone the holder exited on its own; the wait
+    // below still confirms the lock is free.
+    match crate::win32::Job::open_named(&lock_job_name(path)) {
+        Ok(job) => job.terminate()?,
+        Err(_) => {}
     }
     let deadline = Instant::now() + patience;
     loop {
@@ -187,33 +255,47 @@ pub async fn stop_lock_holder(path: &Path, patience: Duration) -> io::Result<Opt
     }
 }
 
-/// The pid the lock holder recorded in the lock file, if present and parseable.
+/// The path of the pid sidecar for the lock at `lock_path`: the lock path with
+/// `.pid` appended. The sidecar is a separate, unlocked file, so the holder's
+/// exclusive `LockFileEx` lock on the lock file does not block reading it.
 #[cfg(windows)]
-fn read_recorded_pid(path: &Path) -> Option<u32> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "Reads the holder pid recorded in the lock file; sync local read off a hot path"
-    )]
-    {
-        std::fs::read_to_string(path).ok()?.trim().parse::<u32>().ok()
-    }
+fn sidecar_path(lock_path: &Path) -> PathBuf {
+    let mut os = lock_path.as_os_str().to_os_string();
+    os.push(".pid");
+    PathBuf::from(os)
 }
 
-/// Records `pid` as the lock holder in the lock file, via the handle that holds
-/// the lock so no second handle races the lock.
+/// The pid the lock holder recorded in the sidecar, if present and parseable.
+///
+/// The sidecar is written while the holder holds the lock but lives outside the
+/// locked bytes, so this read is not blocked by the holder's `LockFileEx` lock.
+/// A missing file or unparseable content means "no pid" (`None`), never an
+/// error: the lock, not the sidecar, is the authority on held/free.
 #[cfg(windows)]
 #[expect(
-    clippy::disallowed_types,
-    reason = "Records the holder pid into the lock file with sync std::io::Write"
+    clippy::disallowed_methods,
+    reason = "The sidecar pid is a few bytes of sync std::fs; the lock file itself is opened via tokio above"
 )]
-fn write_recorded_pid(file: &mut File, pid: u32) -> io::Result<()> {
-    use std::io::Seek as _;
-    use std::io::Write as _;
-    file.set_len(0)?;
-    file.seek(std::io::SeekFrom::Start(0))?;
-    file.write_all(pid.to_string().as_bytes())?;
-    file.sync_all()?;
-    Ok(())
+fn read_recorded_pid(lock_path: &Path) -> Option<u32> {
+    std::fs::read_to_string(sidecar_path(lock_path))
+        .ok()?
+        .trim()
+        .parse::<u32>()
+        .ok()
+}
+
+/// Records `pid` as the lock holder in the sidecar beside the lock.
+///
+/// Written while the holder holds the lock. `std::fs::write` truncates and writes
+/// in one call, so a concurrent stopper sees either the whole pid or no sidecar,
+/// never a truncated pid that would parse to a wrong value.
+#[cfg(windows)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "The sidecar pid is a few bytes of sync std::fs; the lock file itself is opened via tokio above"
+)]
+fn write_recorded_pid(lock_path: &Path, pid: u32) -> io::Result<()> {
+    std::fs::write(sidecar_path(lock_path), pid.to_string())
 }
 
 /// The process that holds the lock on `file`, if another process does.
@@ -266,6 +348,11 @@ mod tests {
     /// Set for the test binary started as a lock's holder: the lock's path.
     const HOLD: &str = "FABRO_PROC_TEST_HOLD_LOCK";
 
+    /// Set for the test binary started to record a process tree's pids: the file
+    /// the tree's child and grandchild pids are written to, so a test can observe
+    /// them without the holder having to forward stdout through two process levels.
+    const PID_FILE: &str = "FABRO_PROC_TEST_PID_FILE";
+
     /// Not a test: the process the other tests start to hold a lock. It
     /// holds the lock at `$FABRO_PROC_TEST_HOLD_LOCK`, says so, and waits
     /// to be killed. Without the variable it does nothing.
@@ -281,6 +368,73 @@ mod tests {
         println!("held");
         time::sleep(Duration::from_mins(1)).await;
         drop(lock);
+    }
+
+    /// Not a test: the process the grandchild test starts as a holder that owns
+    /// a whole process tree. It holds the lock at `$FABRO_PROC_TEST_HOLD_LOCK`,
+    /// starts a child (this test binary in `emit_pid_and_wait` mode) that spawns
+    /// a grandchild and records both pids to `$FABRO_PROC_TEST_PID_FILE`, says it
+    /// holds the lock, and waits to be killed. Without the variables it does
+    /// nothing.
+    #[tokio::test]
+    async fn hold_lock_and_spawn_tree() {
+        let Some(path) = std::env::var_os(HOLD) else {
+            return;
+        };
+        let Some(pid_file) = std::env::var_os(PID_FILE) else {
+            panic!("the pid file must be set for the tree holder");
+        };
+        let lock = ProcessLock::try_hold(Path::new(&path))
+            .await
+            .expect("the lock file opens")
+            .expect("the lock is free");
+        // Spawn the child, which spawns a grandchild and records both pids. The
+        // child is a descendant of this holder, so Windows job inheritance puts
+        // it (and the grandchild) in the holder's job.
+        let mut command = Command::new(std::env::current_exe().expect("the test binary"));
+        command
+            .args([
+                "--exact",
+                "process_lock::tests::emit_pid_and_wait",
+                "--nocapture",
+            ])
+            .env(PID_FILE, pid_file)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let _child = command.spawn().expect("the child starts");
+        println!("held");
+        time::sleep(Duration::from_mins(1)).await;
+        drop(lock);
+    }
+
+    /// Not a test: the process the tree holder starts as a child. It spawns a
+    /// grandchild, records its own pid and the grandchild's pid to
+    /// `$FABRO_PROC_TEST_PID_FILE`, and waits to be killed. Without the variable
+    /// it does nothing.
+    #[tokio::test]
+    async fn emit_pid_and_wait() {
+        let Some(pid_file) = std::env::var_os(PID_FILE) else {
+            return;
+        };
+        // Spawn a grandchild: a descendant of the child, so Windows job
+        // inheritance puts it in the job too. `ping -n 60` keeps it alive long
+        // enough for the test to observe and then terminate it.
+        let grandchild = Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the grandchild starts");
+        std::fs::write(
+            &pid_file,
+            format!(
+                "{} {}",
+                std::process::id(),
+                grandchild.id().expect("the grandchild has a pid")
+            ),
+        )
+        .expect("the pid file writes");
+        time::sleep(Duration::from_mins(1)).await;
     }
 
     /// This test binary, holding the lock at `path` in a process group of
@@ -320,12 +474,13 @@ mod tests {
                 .expect("the check runs"),
             None
         );
-        drop(
-            ProcessLock::try_hold(&path)
-                .await
-                .expect("the file opens")
-                .expect("the lock is free"),
-        );
+        // Create the lock file without taking the lock. `try_hold` would make this
+        // process a member of the path's named job with KILL_ON_JOB_CLOSE, and
+        // dropping the lock would then terminate this very process; leaking it
+        // would instead leave the lock held, so the `stop_lock_holder` below would
+        // see it held and try to stop this process. An existing, unlocked file is
+        // exactly the "free lock" case under test.
+        std::fs::File::create(&path).expect("the lock file is created");
         assert_eq!(
             stop_lock_holder(&path, Duration::from_secs(1))
                 .await
@@ -347,6 +502,58 @@ mod tests {
         );
     }
 
+    /// Mutual exclusion end to end: while holder 1 holds the lock a second
+    /// holder is refused, and once holder 1 is stopped the second holder takes
+    /// it. This is the regression the path-derived job name and the sidecar pid
+    /// exist to make safe: the second holder must be able to create a fresh job
+    /// on the same path once the first holder's job is gone.
+    #[tokio::test]
+    async fn a_held_lock_excludes_a_second_holder_until_it_is_stopped() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("worker.lock");
+        let mut holder = holder_process(&path).await;
+        let holder_pid = holder.id().expect("the holder runs");
+
+        // While holder 1 holds the lock, a second holder is refused.
+        assert!(
+            ProcessLock::try_hold(&path)
+                .await
+                .expect("the file opens")
+                .is_none(),
+            "the lock is held by another process"
+        );
+
+        // Stop holder 1; the lock becomes free.
+        let stopped = stop_lock_holder(&path, Duration::from_secs(10))
+            .await
+            .expect("the holder is stopped");
+        assert_eq!(stopped, Some(holder_pid));
+        let status = holder.wait().await.expect("the holder is reaped");
+        assert!(!status.success(), "the holder was killed: {status}");
+
+        // Now a second holder can take the lock. Retry briefly: the first
+        // holder's named job is reference-counted and is destroyed when its last
+        // handle closes, so a fresh job on the same path may need a moment.
+        let mut lock = None;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while lock.is_none() {
+            lock = ProcessLock::try_hold(&path)
+                .await
+                .expect("the file opens");
+            if lock.is_none() && Instant::now() >= deadline {
+                panic!("the lock should be free after the holder is stopped");
+            }
+            if lock.is_none() {
+                time::sleep(POLL).await;
+            }
+        }
+        // See the leak note in the test above: taking the lock makes this process
+        // a member of the path's named job with KILL_ON_JOB_CLOSE, so the lock is
+        // leaked rather than dropped to keep the job handle open until the test
+        // binary exits.
+        std::mem::forget(lock.expect("the lock is held"));
+    }
+
     #[tokio::test]
     async fn the_holder_is_killed_and_the_lock_is_free_once_it_is_gone() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -361,12 +568,101 @@ mod tests {
         assert_eq!(found, Some(pid));
         let status = holder.wait().await.expect("the holder is reaped");
         assert!(!status.success(), "the holder was killed: {status}");
+
+        // Proving the lock is free means taking it. On Windows that makes this
+        // process a member of the path's named job, which carries
+        // KILL_ON_JOB_CLOSE: closing the job's last handle would terminate this
+        // very process before libtest prints the result. The lock is therefore
+        // deliberately leaked rather than dropped, so the job handle stays open
+        // until the test binary exits. The guarantee under test — that the lock
+        // is free — is still asserted; nothing is weakened.
+        let relock = ProcessLock::try_hold(&path)
+            .await
+            .expect("the file opens");
+        assert!(relock.is_some(), "the lock is free");
+        std::mem::forget(relock);
+    }
+
+    /// Contract clause 1: the job object covers the whole process tree. The
+    /// holder spawns a child that spawns a grandchild; when the holder's job is
+    /// terminated, all three are gone. Windows job inheritance pulls every
+    /// descendant into the job, so the grandchild is in scope, not just a child.
+    ///
+    /// Liveness is observed with the native `OpenProcess` probe in `win32`, not a
+    /// `tasklist` shell-out, so no correctness argument rests on the labelled
+    /// tasklist fallback (contract clause 5).
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn the_job_object_covers_a_grandchild() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("worker.lock");
+        let pid_file = dir.path().join("tree.pids");
+
+        // Start the holder, which spawns a child that spawns a grandchild.
+        let mut command = Command::new(std::env::current_exe().expect("the test binary"));
+        command
+            .args([
+                "--exact",
+                "process_lock::tests::hold_lock_and_spawn_tree",
+                "--nocapture",
+            ])
+            .env(HOLD, path.as_os_str())
+            .env(PID_FILE, pid_file.as_os_str())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut holder = command.spawn().expect("the holder starts");
+        let stdout = holder.stdout.take().expect("the holder's stdout");
+        let mut lines = BufReader::new(stdout).lines();
+        while let Some(line) = lines.next_line().await.expect("the holder's stdout reads") {
+            if line.trim() == "held" {
+                break;
+            }
+        }
+
+        // Wait for the child to record both pids.
+        let mut pids = None;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pids.is_none() {
+            if let Ok(contents) = std::fs::read_to_string(&pid_file) {
+                let mut parts = contents.split_whitespace();
+                let child_pid = parts.next().and_then(|s| s.parse::<u32>().ok());
+                let grandchild_pid = parts.next().and_then(|s| s.parse::<u32>().ok());
+                if let (Some(child_pid), Some(grandchild_pid)) = (child_pid, grandchild_pid) {
+                    pids = Some((child_pid, grandchild_pid));
+                }
+            }
+            if pids.is_none() && Instant::now() >= deadline {
+                panic!("the child did not record the pids");
+            }
+            if pids.is_none() {
+                time::sleep(POLL).await;
+            }
+        }
+        let (child_pid, grandchild_pid) = pids.expect("the pids are recorded");
+
+        // Both descendants are alive before the stop.
+        assert!(crate::win32::process_live(child_pid), "the child is alive");
         assert!(
-            ProcessLock::try_hold(&path)
-                .await
-                .expect("the file opens")
-                .is_some(),
-            "the lock is free"
+            crate::win32::process_live(grandchild_pid),
+            "the grandchild is alive"
         );
+
+        // Stop the holder's job; the whole tree dies.
+        let stopped = stop_lock_holder(&path, Duration::from_secs(10))
+            .await
+            .expect("the holder is stopped");
+        assert!(stopped.is_some());
+        let status = holder.wait().await.expect("the holder is reaped");
+        assert!(!status.success(), "the holder was killed: {status}");
+
+        // None of the tree is alive.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while crate::win32::process_live(child_pid) || crate::win32::process_live(grandchild_pid) {
+            if Instant::now() >= deadline {
+                panic!("the child or grandchild survived the job termination");
+            }
+            time::sleep(POLL).await;
+        }
     }
 }

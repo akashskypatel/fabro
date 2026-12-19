@@ -11,6 +11,8 @@ mod flock;
 #[cfg(unix)]
 mod pre_exec;
 mod process_lock;
+#[cfg(windows)]
+pub mod win32;
 mod signal;
 mod title;
 

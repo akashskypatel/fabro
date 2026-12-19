@@ -196,7 +196,8 @@ fn windows_terminate(pid: u32, tree: bool) {
         command.arg("/T");
     }
     command.arg("/F");
-    match command.output() {
+    let output = command.output();
+    match &output {
         Ok(out) if out.status.success() => {}
         Ok(out) => {
             tracing::debug!(

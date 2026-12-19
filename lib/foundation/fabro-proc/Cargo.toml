@@ -20,8 +20,15 @@ libc = "0.2"
 
 # Windows file locking goes through fs2 (LockFileEx); the Unix paths use libc's
 # flock/fcntl directly. fs2 is already resolved in the workspace lock.
+# The win32 module (job objects, process termination) uses windows-sys 0.61,
+# already resolved in the workspace lock; only the features it needs are on.
 [target.'cfg(windows)'.dependencies]
 fs2.workspace = true
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 tempfile = "3"
