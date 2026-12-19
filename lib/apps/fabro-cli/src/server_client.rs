@@ -228,15 +228,27 @@ fn connect_cli_target_transport(
     let Some(path) = target.as_unix_socket_path() else {
         bail!("server target must be an http(s) URL or absolute Unix socket path");
     };
-    let mut builder = cli_http_client_builder().unix_socket(path).no_proxy();
-    builder = match bearer_token {
-        Some(token) => apply_bearer_token_auth(builder, token)?,
-        None => builder,
-    };
-    let http_client = builder
-        .build()
-        .context("Failed to build Unix-socket HTTP client for fabro server")?;
-    Ok((http_client, "http://fabro".to_string()))
+
+    #[cfg(unix)]
+    {
+        let mut builder = cli_http_client_builder().unix_socket(path).no_proxy();
+        builder = match bearer_token {
+            Some(token) => apply_bearer_token_auth(builder, token)?,
+            None => builder,
+        };
+        let http_client = builder
+            .build()
+            .context("Failed to build Unix-socket HTTP client for fabro server")?;
+        Ok((http_client, "http://fabro".to_string()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, bearer_token);
+        bail!(
+            "unix socket server targets are not supported on this platform; \
+             use an http(s) URL server target instead"
+        );
+    }
 }
 
 async fn wait_for_runtime_dev_token(path: &Path) -> Result<String> {
@@ -259,24 +271,46 @@ fn build_authed_unix_socket_http_client(
     path: &Path,
     bearer_token: Option<&str>,
 ) -> Result<fabro_http::HttpClient> {
-    let builder = cli_http_client_builder().unix_socket(path).no_proxy();
-    let builder = if let Some(token) = bearer_token {
-        apply_bearer_token_auth(builder, token)?
-    } else {
-        builder
-    };
+    #[cfg(unix)]
+    {
+        let builder = cli_http_client_builder().unix_socket(path).no_proxy();
+        let builder = if let Some(token) = bearer_token {
+            apply_bearer_token_auth(builder, token)?
+        } else {
+            builder
+        };
 
-    builder
-        .build()
-        .context("Failed to build Unix-socket HTTP client for fabro server")
+        builder
+            .build()
+            .context("Failed to build Unix-socket HTTP client for fabro server")
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, bearer_token);
+        bail!(
+            "unix socket server targets are not supported on this platform; \
+             use an http(s) URL server target instead"
+        );
+    }
 }
 
 fn build_unix_socket_probe_client(path: &Path) -> Result<fabro_http::HttpClient> {
-    cli_http_client_builder()
-        .unix_socket(path)
-        .no_proxy()
-        .build()
-        .context("Failed to build Unix-socket HTTP client for fabro server")
+    #[cfg(unix)]
+    {
+        cli_http_client_builder()
+            .unix_socket(path)
+            .no_proxy()
+            .build()
+            .context("Failed to build Unix-socket HTTP client for fabro server")
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        bail!(
+            "unix socket server targets are not supported on this platform; \
+             use an http(s) URL server target instead"
+        );
+    }
 }
 
 async fn try_connect_unix_socket_http_client(
