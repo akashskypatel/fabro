@@ -23,3 +23,7 @@ docs/internal/agent
 
 # AI-generated artifacts stay local.
 /.ai/
+
+# Working clones of the upstream forks the Windows port patches. Materialised by
+# bin/dev/winport-bootstrap-upstreams.ps1 from the tracked series in upstream-patches/.
+/upstream-forks/

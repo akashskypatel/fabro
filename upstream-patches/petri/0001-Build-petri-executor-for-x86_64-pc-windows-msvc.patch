@@ -1,0 +1,94 @@
+From e2dab2ec1e78514d73ea9dce05e00e46324645fc Mon Sep 17 00:00:00 2001
+From: fabro-winport <winport@local>
+Date: Fri, 18 Dec 2026 19:00:00 -0800
+Subject: [PATCH] Build petri-executor for x86_64-pc-windows-msvc
+
+Three type errors on the Windows target, all in executor/src/env.rs:
+std::os::unix::process::ExitStatusExt is not available, libc has no SIGKILL
+on Windows, and ExitStatus::signal() is a unix-only extension.
+
+Sig::number() is a label, not a syscall argument - the sandbox executor ends
+processes through cancellation tokens (executor-sandbox/src/env.rs) and
+sandbox-driver-host performs the platform kill - so Kill carries i32::MIN on
+non-unix, a value no Windows exit code can collide with.
+
+Windows waits report only an exit code, so reported_signal() returns None
+there: a process ended by TerminateProcess surfaces as its platform exit code
+rather than a signal number we would have to invent. Callers that need to know
+a run was killed get that from sandbox-driver-host's Termination, which
+already distinguishes Killed/Cancelled.
+
+Every non-unix path is new; the cfg(unix) branches are byte-identical to
+before, so Linux behaviour is unchanged by construction. Local fork only -
+not pushed anywhere.
+---
+ crates/core/executor/src/env.rs | 28 +++++++++++++++++++++++++++-
+ 1 file changed, 27 insertions(+), 1 deletion(-)
+
+diff --git a/crates/core/executor/src/env.rs b/crates/core/executor/src/env.rs
+index 00d0da20..229a25cf 100644
+--- a/crates/core/executor/src/env.rs
++++ b/crates/core/executor/src/env.rs
+@@ -4,6 +4,7 @@
+ //! written once against it and never mentions Docker.
+ 
+ use std::collections::BTreeMap;
++#[cfg(unix)]
+ use std::os::unix::process::ExitStatusExt as _;
+ use std::path::{Path, PathBuf};
+ use std::time::Duration;
+@@ -171,10 +172,18 @@ pub enum Sig {
+ }
+ 
+ impl Sig {
++    /// The platform number recorded for this termination. It is a **label**:
++    /// the sandbox executor ends processes through cancellation tokens, not by
++    /// writing this number to a syscall, and `sandbox-driver-host` performs the
++    /// platform-appropriate kill. Windows has no `SIGKILL`, so `Kill` carries a
++    /// value that cannot collide with an exit code a Windows child can report.
+     pub fn number(self) -> i32 {
+         match self {
+             Self::Term => libc::SIGTERM,
++            #[cfg(unix)]
+             Self::Kill => libc::SIGKILL,
++            #[cfg(not(unix))]
++            Self::Kill => i32::MIN,
+         }
+     }
+ 
+@@ -233,7 +242,7 @@ impl ExitStatus {
+ /// fabricating a code.
+ impl From<process::ExitStatus> for ExitStatus {
+     fn from(status: process::ExitStatus) -> Self {
+-        match (status.code(), status.signal()) {
++        match (status.code(), reported_signal(&status)) {
+             (Some(code), _) => Self::code(code),
+             (None, Some(signal)) => Self::signalled(signal),
+             (None, None) => Self {
+@@ -245,6 +254,23 @@ impl From<process::ExitStatus> for ExitStatus {
+     }
+ }
+ 
++/// The signal the OS reports as having ended the process, when it reports one.
++///
++/// Unix keeps the terminating signal in the wait status. Windows waits carry
++/// only an exit code, so a process ended by `TerminateProcess` surfaces through
++/// the `(Some(code), _)` arm with the platform's own code rather than a signal
++/// number we would have to invent. `sandbox-driver-host` remains the place that
++/// knows *why* a child ended.
++#[cfg(unix)]
++fn reported_signal(status: &process::ExitStatus) -> Option<i32> {
++    status.signal()
++}
++
++#[cfg(not(unix))]
++fn reported_signal(_status: &process::ExitStatus) -> Option<i32> {
++    None
++}
++
+ /// A running process, addressed as a process group.
+ #[async_trait]
+ pub trait ProcessHandle: Send {
+-- 
+2.56.1.windows.2
+

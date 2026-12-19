@@ -1,0 +1,31 @@
+From 61e12a5153d25c6051d8953087b007cdf7e2c209 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Fri, 18 Dec 2026 19:40:34 -0800
+Subject: [PATCH 05/11] Gate the Permissions import to Unix in host fs
+
+Permissions is only used inside the cfg(unix) set_permissions block, so the top-level import was unused on Windows - a warning under CI's clippy -D warnings. The import moves into the cfg(unix) block; the non-unix set_permissions path already returns Error::unsupported(FsPermissions) loudly.
+---
+ crates/sandbox-driver-host/src/fs.rs | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/crates/sandbox-driver-host/src/fs.rs b/crates/sandbox-driver-host/src/fs.rs
+index 79dcf8a..a0fea0b 100644
+--- a/crates/sandbox-driver-host/src/fs.rs
++++ b/crates/sandbox-driver-host/src/fs.rs
+@@ -1,4 +1,4 @@
+-use std::fs::{FileType, Permissions};
++use std::fs::FileType;
+ use std::io;
+ use std::path::{Path, PathBuf};
+ 
+@@ -304,6 +304,7 @@ impl Filesystem for HostFs {
+         let full = self.resolve(path);
+         #[cfg(unix)]
+         {
++            use std::fs::Permissions;
+             use std::os::unix::fs::PermissionsExt;
+             fs::set_permissions(&full, Permissions::from_mode(mode))
+                 .await
+-- 
+2.56.1.windows.2
+

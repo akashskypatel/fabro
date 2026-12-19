@@ -1,0 +1,52 @@
+From 2fc89a669efc0ffcafdcd1c61cb6697c4eb90ec1 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Fri, 18 Dec 2026 19:36:58 -0800
+Subject: [PATCH 03/11] State the Windows peer-auth loss precisely, with the
+ probed DACL
+
+The bind-time warn now names what is lost (the TrustedPeer PID pin) and what is still enforced (the one-use random token handshake). The doc comment records the probed default pipe DACL: creating account, SYSTEM and Administrators get full access; Everyone and Anonymous Logon get file-read. A read-only peer cannot write the Open frame, so it cannot authenticate or receive channel data, but it can occupy a waiting connection instance - an availability exposure bounded by the open retry and timeouts. The admit Windows comment carries the same fact.
+---
+ crates/sandbox-driver-protocol/src/channel.rs | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/crates/sandbox-driver-protocol/src/channel.rs b/crates/sandbox-driver-protocol/src/channel.rs
+index 024287e..aebab13 100644
+--- a/crates/sandbox-driver-protocol/src/channel.rs
++++ b/crates/sandbox-driver-protocol/src/channel.rs
+@@ -124,6 +124,13 @@ pub mod platform {
+ /// the client's token requires unsafe WinAPI impersonation, which this
+ /// crate denies, so on Windows [`TrustedPeer`] is recorded but not
+ /// enforced and the one-use token handshake is the only authentication.
++///
++/// The pipe's default DACL (probed on this host, 2026-12) grants the
++/// creating account, SYSTEM, and Administrators full access, and Everyone
++/// and Anonymous Logon file-read access. A read-only peer cannot write the
++/// Open frame, so it cannot authenticate or receive channel data, but it
++/// can occupy a waiting connection instance — an availability exposure on
++/// multi-user hosts, bounded only by the open retry and timeouts.
+ #[must_use]
+ pub const fn peer_identity_verifiable() -> bool {
+     cfg!(unix)
+@@ -599,7 +606,7 @@ impl ChannelListener {
+     #[cfg(windows)]
+     fn bind_windows(limits: TransportLimits, peer: TrustedPeer) -> Result<Self> {
+         tracing::warn!(
+-            "data transport peer identity is not verifiable on Windows named pipes; the one-use token handshake is the only authentication"
++            "Windows named pipes cannot verify the data peer's identity: the TrustedPeer PID pin is not enforced; the one-use random token handshake is the only authentication"
+         );
+         let pipe_name = format!(
+             r"\\.\pipe\sandbox-driver-{}-{:016x}",
+@@ -878,7 +885,9 @@ async fn admit(
+         // Named pipes expose no peer credentials without unsafe WinAPI
+         // impersonation, which this crate denies. The one-use token check
+         // below is the only authentication on Windows; see
+-        // peer_identity_verifiable().
++        // peer_identity_verifiable(). The pipe's default DACL also grants
++        // every local process read-only access: that cannot complete the
++        // token check, but can occupy waiting connections.
+         let _ = peer;
+     }
+     let mut channel = Channel::from_stream(stream, max_frame);
+-- 
+2.56.1.windows.2
+

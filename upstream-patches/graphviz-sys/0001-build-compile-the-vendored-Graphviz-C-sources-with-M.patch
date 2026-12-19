@@ -1,0 +1,310 @@
+From b6b1e4a9541e6b1da7e3a0c589c4117af6368ac4 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Fri, 18 Dec 2026 22:09:04 -0800
+Subject: [PATCH 1/2] build: compile the vendored Graphviz C sources with MSVC
+
+Graphviz-sys historically only built with GCC/clang flags. cl.exe ignores the
+unknown ones, so config.h was never force-included and _Static_assert failed to
+parse. This selects the flag set from the target triple and adds the minimal
+compatibility shims the vendored subset needs on Windows. The unix path is
+untouched.
+
+build.rs
+  - MSVC: /std:c11 (so _Static_assert parses), /w, /FI config.h (force-include;
+    cl searches the include path for it), /DYY_NO_UNISTD_H. The last is flex's
+    own switch: the generated scanner #defines `isatty` before reaching
+    <unistd.h>, which on MSVC resolves to wincompat/unistd.h -> <io.h>, whose
+    isatty declaration the macro rewrites into a conflicting symbol. YY_NO_UNISTD_H
+    skips that include; the scanner uses nothing else from unistd.h.
+  - wincompat/ is added to the include path for MSVC targets only, so on unix the
+    real system headers are used and these shims are never seen.
+  - The unix branch keeps the original GCC flags verbatim.
+
+config.h
+  - Platform-aware. The _WIN32 branch leaves the POSIX feature macros UNDEFINED
+    rather than defined-to-0: Graphviz's guards test `#ifdef HAVE_*`, so a
+    defined-but-zero macro still reads as "present" and would select the POSIX
+    branch. Only HAVE_INTPTR_T is defined. The unix branch is unchanged; the diff
+    is purely additive.
+
+wincompat/unistd.h
+  - Minimal POSIX shim for the few unconditional <unistd.h> includes: access()
+    (MSVC _access), F_OK/R_OK/W_OK/X_OK, ssize_t.
+
+wincompat/stdatomic.h  (the C11 atomics)
+  - Inventory: all 17 atomic sites in the vendored subset are the scalar
+    atomic_flag "warn once" latch across 6 files (utils.c, htmllex.c,
+    psusershape.c, emit.c, dotsplines.c, gvrender_core_pic.c). There are no
+    _Atomic types, counters, locks, or atomic_load/store/_explicit forms.
+  - MSVC predefines __STDC_NO_ATOMICS__, so its <stdatomic.h> refuses to compile
+    ("C atomic support is not enabled") and no /std: flag removes a
+    compiler-predefined macro. Probe evidence: a 3-line atomic_flag file under
+    the exact build flags fails with "__STDC_NO_ATOMICS__ defined".
+  - The shim provides the same latch over the native interlocked API:
+    atomic_flag -> volatile char (static storage zero-initialises it),
+    ATOMIC_FLAG_INIT -> 0, atomic_flag_test_and_set -> InterlockedExchange8(..,1)
+    which returns the PREVIOUS value (exactly the C11 semantics
+    `if (!test_and_set())` needs) and is a full fence, and atomic_flag_clear ->
+    InterlockedExchange8(..,0). Ordering is equal-or-stronger than C11's
+    sequentially-consistent test_and_set, so this is not a weakening.
+  - Mechanism: /I wincompat wins for angle includes on MSVC (its directories are
+    searched before the CRT INCLUDE dirs), so wincompat/stdatomic.h shadows the
+    real header. Defining this in config.h would NOT work: the force-include runs
+    before the failing #include, so it cannot stop the bad header from opening.
+
+Symbols config.h declares away, verified by grep-and-usage, each with a real
+fallback (not a silent no-op):
+  - sys/mman.h / mmap: guarded by HAVE_SYS_MMAN_H (undefined on Windows) -> the
+    malloc+read fallback in gvloadimage_core.c is used.
+  - sys/select.h, strcasestr: zero references in the compiled subset.
+  - memrchr: guarded by HAVE_MEMRCHR (undefined) -> the static in-file
+    implementation in gvrender_core_pic.c is used.
+Verified by a from-scratch MSVC build (cargo clean + build): all static libraries
+(cdt/cgraph/common/dotgen/gvc/...) are produced with no atomics diagnostics.
+
+Unix impact: diff-verified byte-identical. build.rs's unix branch and config.h's
+unix branch are unchanged (config.h's change is purely additive); every new code
+path is gated behind is_msvc / _WIN32. Linux compile is only exercised in CI.
+---
+ build.rs              | 61 ++++++++++++++++++++++++++++++++++---------
+ config.h              | 23 ++++++++++++++++
+ wincompat/stdatomic.h | 49 ++++++++++++++++++++++++++++++++++
+ wincompat/unistd.h    | 45 +++++++++++++++++++++++++++++++
+ 4 files changed, 165 insertions(+), 13 deletions(-)
+ create mode 100644 wincompat/stdatomic.h
+ create mode 100644 wincompat/unistd.h
+
+diff --git a/build.rs b/build.rs
+index 4a9fe18..19370c7 100644
+--- a/build.rs
++++ b/build.rs
+@@ -14,23 +14,50 @@ fn main() {
+         "util",
+     ];
+ 
++    // MSVC (cl.exe) rejects the GCC flags this build historically passed
++    // ("-std=c11", "-include", "-fvisibility"): cl ignores the unknown ones,
++    // so config.h is never force-included and _Static_assert fails to parse.
++    // Select the flag set from the target triple so the unix path is untouched.
++    let target = std::env::var("TARGET").unwrap_or_default();
++    let is_msvc = target.ends_with("-msvc");
++
+     let base = |_name: &str| -> cc::Build {
+         let mut build = cc::Build::new();
+-        build
+-            .flag("-std=c11")
+-            .flag("-w") // suppress warnings for vendored code
+-            .flag("-include")
+-            .flag("config.h");
++        if is_msvc {
++            // /std:c11 so _Static_assert parses; /FI force-includes config.h
++            // (cl searches the include path for it); /w suppresses warnings.
++            // Symbol visibility is not a compiler concern on MSVC, so
++            // -fvisibility is omitted.
++            build
++                .flag("/std:c11")
++                .flag("/w")
++                .flag("/FI")
++                .flag("config.h")
++                // flex's generated scanner #defines `isatty` as a macro before
++                // it reaches its `#include <unistd.h>`. On MSVC that include
++                // resolves to wincompat/unistd.h -> <io.h>, and <io.h>'s
++                // isatty declaration is then rewritten by the macro into a
++                // conflicting gv_isatty_suppression. YY_NO_UNISTD_H is flex's
++                // own switch to skip that include; the scanner suppresses
++                // isatty and uses nothing else from unistd.h.
++                .flag("/DYY_NO_UNISTD_H");
++        } else {
++            build
++                .flag("-std=c11")
++                .flag("-w") // suppress warnings for vendored code
++                .flag("-include")
++                .flag("config.h");
+ 
+-        if cfg!(target_os = "macos") {
+-            build.flag("-fno-common");
+-        }
++            if cfg!(target_os = "macos") {
++                build.flag("-fno-common");
++            }
+ 
+-        // Graphviz uses __attribute__((visibility("hidden"))) to hide
+-        // internal symbols.  This is correct for shared libraries but
+-        // breaks cross-archive symbol resolution on Linux when building
+-        // as static libraries.  Override to make all symbols visible.
+-        build.flag("-fvisibility=default");
++            // Graphviz uses __attribute__((visibility("hidden"))) to hide
++            // internal symbols.  This is correct for shared libraries but
++            // breaks cross-archive symbol resolution on Linux when building
++            // as static libraries.  Override to make all symbols visible.
++            build.flag("-fvisibility=default");
++        }
+         build.define("PRIVATE", None);
+         build.define("UTIL_API", None);
+ 
+@@ -43,6 +70,14 @@ fn main() {
+             build.include(lib.join(subdir));
+         }
+ 
++        if is_msvc {
++            // Minimal POSIX header shims (unistd.h) so the vendored sources
++            // that include it unconditionally still compile.  Windows-only:
++            // adding it to the include path on unix would shadow the real
++            // system unistd.h.
++            build.include(crate_dir.join("wincompat"));
++        }
++
+         build
+     };
+ 
+diff --git a/config.h b/config.h
+index 05d0c73..4aec95e 100644
+--- a/config.h
++++ b/config.h
+@@ -1,5 +1,26 @@
+ #pragma once
+ 
++#if defined(_WIN32)
++
++// Windows / MSVC configuration.
++//
++// The POSIX feature macros are deliberately left UNDEFINED rather than defined
++// to 0. Graphviz's own guards test `#ifdef HAVE_*` / `#ifndef HAVE_*`, so a
++// macro that is defined-but-zero still reads as "present" and would select the
++// POSIX branch. Leaving them undefined makes Graphviz take its portable
++// fallbacks:
++//   - HAVE_SETENV undefined  -> lib/common/input.c uses putenv(), not setenv()
++//   - HAVE_DRAND48 undefined -> lib/util provides the bundled drand48()
++//   - unistd.h / sys/mman.h / sys/select.h / strcasestr / memrchr are not
++//     used by this vendored subset; the few unconditional <unistd.h> includes
++//     are satisfied by wincompat/unistd.h on the include path.
++// HAVE_DL_ITERATE_PHDR is irrelevant here: its only use sits inside
++// `#ifdef ENABLE_LTDL`, which is not defined.
++
++#define HAVE_INTPTR_T 1 // uintptr_t / intptr_t are in <stdint.h> on MSVC
++
++#else // Linux / macOS
++
+ // Expose POSIX and GNU extensions (strdup, strndup, etc.) on Linux/glibc.
+ // Without this, -std=c11 hides POSIX functions and the compiler assumes
+ // they return int, which truncates 64-bit pointers on aarch64.
+@@ -32,6 +53,8 @@
+ #define HAVE_MEMRCHR 1
+ #endif
+ 
++#endif // _WIN32
++
+ // Build configuration
+ #define PACKAGE_VERSION "14.1.5"
+ #define DEFAULT_DPI 96
+diff --git a/wincompat/stdatomic.h b/wincompat/stdatomic.h
+new file mode 100644
+index 0000000..0be34bf
+--- /dev/null
++++ b/wincompat/stdatomic.h
+@@ -0,0 +1,49 @@
++// Minimal C11 <stdatomic.h> shim for building the vendored Graphviz C sources
++// with MSVC. MSVC predefines __STDC_NO_ATOMICS__, so its own <stdatomic.h>
++// refuses to compile ("C atomic support is not enabled") and no /std: flag
++// removes a compiler-predefined macro. The vendored Graphviz subset uses
++// exactly one C11 atomics idiom -- the scalar atomic_flag "warn once" latch --
++// across 6 files and 17 sites (utils.c, htmllex.c, psusershape.c, emit.c,
++// dotsplines.c, gvrender_core_pic.c). This header supplies only that latch,
++// over the native interlocked API, with equal-or-stronger ordering:
++//
++//   atomic_flag                 -> volatile char (static storage zero-initialises it)
++//   ATOMIC_FLAG_INIT            -> 0 (a valid constant initialiser; unused by the subset)
++//   atomic_flag_test_and_set(f) -> InterlockedExchange8((CHAR*)f, 1)
++//   atomic_flag_clear(f)        -> InterlockedExchange8((CHAR*)f, 0)
++//
++// atomic_flag_test_and_set is sequentially consistent in C11 and returns the
++// PREVIOUS value, which is exactly what `if (!atomic_flag_test_and_set(&f))`
++// needs. InterlockedExchange8 is a full memory fence that also returns the
++// previous value, so this shim is at least as strong as what it replaces --
++// not a weakening. There are no _Atomic types, counters, locks, or
++// atomic_load/store/_explicit forms in the subset, so nothing else is needed.
++//
++// This file is only placed on the include path for MSVC targets (build.rs
++// adds wincompat/ only when the target ends in -msvc); on unix the real system
++// stdatomic.h is used and this file is never seen.
++#pragma once
++
++#include <windows.h>
++
++// C11 ATOMIC_FLAG_INIT. Not referenced by the vendored subset (the files rely
++// on static zero-initialisation), but defined so the surface is complete.
++#define ATOMIC_FLAG_INIT 0
++
++// C11 atomic_flag is a scalar type; a volatile char gives static storage
++// zero-initialisation and a single-byte interlocked target.
++typedef volatile char atomic_flag;
++
++// C11: bool atomic_flag_test_and_set(atomic_flag *object) -- returns the
++// previous value (true if the flag was already set). InterlockedExchange8
++// returns the previous value and is a full fence, so ordering matches or
++// exceeds C11's sequentially-consistent test_and_set.
++static inline int atomic_flag_test_and_set(atomic_flag *object) {
++    return (int)InterlockedExchange8((CHAR *)object, 1);
++}
++
++// C11: void atomic_flag_clear(atomic_flag *object). InterlockedExchange8 is a
++// full fence; the previous value is irrelevant here.
++static inline void atomic_flag_clear(atomic_flag *object) {
++    (void)InterlockedExchange8((CHAR *)object, 0);
++}
+\ No newline at end of file
+diff --git a/wincompat/unistd.h b/wincompat/unistd.h
+new file mode 100644
+index 0000000..92fe6f1
+--- /dev/null
++++ b/wincompat/unistd.h
+@@ -0,0 +1,45 @@
++// Minimal POSIX <unistd.h> shim for building the vendored Graphviz C sources
++// with MSVC. Windows has no unistd.h; a handful of Graphviz files include it
++// unconditionally (lib/common/utils.c, lib/gvc/gvconfig.c, lib/gvc/gvdevice.c,
++// lib/util/gv_fopen.c, and flex's generated scan.c). This header supplies only
++// the surface those files actually reference on Windows:
++//
++//   - access() + the F_OK/R_OK/W_OK/X_OK constants  (MSVC: _access in <io.h>)
++//   - ssize_t                                        (POSIX type, not in MSVC)
++//
++// Everything else Graphviz needs from POSIX is either already guarded out for
++// _MSC_VER in the vendored sources or routed through Graphviz's own platform
++// shims (util/strcasecmp.h, util/api.h, ...). This file is only placed on the
++// include path for MSVC targets; on unix the real system unistd.h is used.
++#pragma once
++
++#include <direct.h>
++#include <io.h>
++#include <process.h>
++#include <stdint.h>
++
++// POSIX ssize_t. MSVC has SSIZE_T but not the POSIX spelling.
++#ifndef _SSIZE_T_DEFINED
++typedef intptr_t ssize_t;
++#define _SSIZE_T_DEFINED
++#endif
++
++// POSIX access(); MSVC provides _access() in <io.h>.
++#ifndef access
++#define access _access
++#endif
++
++// File-access mode constants for access(). MSVC's <io.h> may already define
++// these; define them only if absent.
++#ifndef F_OK
++#define F_OK 0
++#endif
++#ifndef X_OK
++#define X_OK 1
++#endif
++#ifndef W_OK
++#define W_OK 2
++#endif
++#ifndef R_OK
++#define R_OK 4
++#endif
+\ No newline at end of file
+-- 
+2.56.1.windows.2
+

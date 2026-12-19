@@ -229,7 +229,7 @@ impl<'a> WorkflowBundler<'a> {
         let workflow_template_root = if self.workflow_version_projection {
             workflow_package_root()
         } else {
-            manifest_parent_or_dot(&workflow.dot_path)?
+            manifest_parent_or_dot(&workflow.dot_path)
         };
 
         // Imports and child workflows recurse, so collect them during the
@@ -570,10 +570,8 @@ struct BundledFile {
     path:          ManifestPath,
 }
 
-fn manifest_parent_or_dot(path: &ManifestPath) -> Result<ManifestPath> {
-    let parent = path.parent_or_dot().to_string_lossy();
-    ManifestPath::from_wire(&parent)
-        .ok_or_else(|| anyhow!("invalid manifest parent path for {path}: {parent}"))
+fn manifest_parent_or_dot(path: &ManifestPath) -> ManifestPath {
+    path.parent_manifest_or_dot()
 }
 
 fn workflow_package_root() -> ManifestPath {
@@ -587,7 +585,7 @@ fn template_root_for_bundled_file(
     if manifest_path_is_within_root(path, workflow_template_root) {
         Ok(workflow_template_root.clone())
     } else {
-        manifest_parent_or_dot(path)
+        Ok(manifest_parent_or_dot(path))
     }
 }
 

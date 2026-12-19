@@ -1,2 +1,4 @@
 lib/apps/fabro-spa/assets/** linguist-generated=true -diff
 lib/packages/fabro-api-client/src/** linguist-generated=true
+# Fork patch series must reach disk byte-exact: `git am` on an autocrlf-smudged .patch fails.
+upstream-patches/**/*.patch -text

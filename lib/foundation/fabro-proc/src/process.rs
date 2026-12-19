@@ -12,6 +12,9 @@ use tokio::process::{Child, Command};
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(windows)]
+use crate::signal;
+
 /// Infrastructure failure; command arguments, environment and output are
 /// absent.
 #[derive(thiserror::Error)]
@@ -32,13 +35,14 @@ impl std::fmt::Debug for ProcessError {
 
 /// Owns a child and its original process group through output completion.
 ///
-/// On Unix, drop synchronously requests group KILL. Tokio's child reaper owns
-/// the remaining direct-child wait (its orphan queue on Unix); no application
-/// cleanup task or pipe task is detached. Orderly paths await reaping. Drop
-/// reaping needs a live Tokio runtime and is best effort, not a bounded
-/// promise. Non-Unix cleanup covers only the direct child. Escaped groups,
-/// runtime/process destruction and uninterruptible OS failures are outside this
-/// contract.
+/// On Unix, drop synchronously requests group KILL. On Windows there are no
+/// process groups, so cleanup kills the child's process tree best-effort
+/// (`taskkill /T /F`); the direct child is always killed. Tokio's child reaper
+/// owns the remaining direct-child wait (its orphan queue on Unix); no
+/// application cleanup task or pipe task is detached. Orderly paths await
+/// reaping. Drop reaping needs a live Tokio runtime and is best effort, not a
+/// bounded promise. Escaped groups, runtime/process destruction and
+/// uninterruptible OS failures are outside this contract.
 ///
 /// Normal completion, including nonzero exit, preserves helpers that closed
 /// inherited pipes. Dropping an unfinished owner always requests cleanup.
@@ -120,6 +124,13 @@ impl ProcessOwner {
         if let Some(group) = self.group {
             kill_group(group)?;
         }
+        // Windows has no process groups; kill the child's whole tree so
+        // grandchildren do not outlive the capture. Best-effort: the direct
+        // child is killed by start_kill regardless.
+        #[cfg(windows)]
+        if let Some(pid) = self.group {
+            signal::sigkill_process_group(pid);
+        }
         self.child.start_kill()?;
         time::timeout(CLEANUP_ALLOWANCE, self.child.wait())
             .await
@@ -137,7 +148,12 @@ impl Drop for ProcessOwner {
             {
                 tracing::warn!(error_kind = ?error.kind(), "Dropped local process group cleanup failed");
             }
-            // Also covers non-Unix and a failed group signal. Tokio retains
+            // Windows has no process groups; kill the child's tree best-effort.
+            #[cfg(windows)]
+            if let Some(pid) = self.group {
+                signal::sigkill_process_group(pid);
+            }
+            // Also covers a failed group/tree signal. Tokio retains
             // direct-child reaping responsibility when Child is dropped.
             let _ = self.child.start_kill();
         }
@@ -182,8 +198,9 @@ pub struct CapturedOutput {
 /// close immediately, the owned group is killed, and direct-child reaping gets
 /// up to two seconds. Dropping this future also requests group KILL; Tokio
 /// owns eventual direct-child reaping while its runtime remains alive. On
-/// non-Unix platforms only the direct child is killed. Normal completion,
-/// including nonzero exit, preserves helpers that closed inherited pipes.
+/// Windows the child's process tree is killed best-effort instead of a process
+/// group. Normal completion, including nonzero exit, preserves helpers that
+/// closed inherited pipes.
 pub async fn capture(
     command: &mut Command,
     timeout: Option<Duration>,

@@ -5,6 +5,7 @@
     reason = "This crate intentionally re-exports reqwest types behind the approved facade."
 )]
 
+#[cfg(unix)]
 use std::path::Path;
 use std::time::Duration;
 
