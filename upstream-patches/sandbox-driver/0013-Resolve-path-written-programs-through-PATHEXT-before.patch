@@ -1,0 +1,154 @@
+From 9a72fbcfa824a99bee5dc69f30b142110791de61 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Sat, 19 Dec 2026 14:26:25 -0800
+Subject: [PATCH] Resolve path-written programs through PATHEXT before
+ classifying them
+
+The guard resolved a program written as a path by testing the literal string
+with exists(), on the premise that CreateProcess does not append extensions to
+a path. That premise is false. Measured on Windows:
+
+  Command::new(SYSTEM32\cmd)                      /c echo RESOLVED -> spawned
+  Command::new(SYSTEM32/cmd, forward slashes)     /c echo RESOLVED -> spawned
+  Command::new(...\libexec\git-core\git-http-backend)              -> spawned (.exe resolved)
+  Command::new("git-core/git-http-backend") from its parent        -> os error 3 (relative)
+  a directory named like a program: exists()=true, is_file()=false, spawn -> os error 5
+
+So ExecSpec::new("C:/Windows/System32/bash") resolved to nothing, fell into the
+not-found branch (Allow), and the spawn reached the WSL launcher anyway: the
+guard failed open on an input shape its own author could name.
+
+Path-written programs now take the same bare-name-then-PATHEXT probing as PATH
+lookups, in both separator styles, and both branches use is_file() rather than
+exists(). The not-found fallback is kept, with its comment rewritten: it is
+only safe because resolution now mirrors the spawn, which the old comment's
+premise denied.
+
+Two tests, both shown to fail against the previous resolver before the fix was
+accepted:
+
+  path_written_absolute_path_resolves_through_pathext
+      old: left None -> fixed: resolves to the .exe
+  decide_refuses_an_extension_less_absolute_path_to_the_launcher
+      old: "extension-less launcher path C:\WINDOWS\System32\bash must refuse, got Allow"
+
+Measured after the fix: cargo test -p sandbox-driver-host --lib --target
+x86_64-pc-windows-msvc -> 8 passed; 2 failed; 0 ignored; 0 measured;
+0 filtered out. The 2 failures are pre-existing POSIX userland dependencies in
+exec::tests (program "seq", and "bash" refused by this guard); they belong to
+the portable-test-harness work, not to this change.
+
+Reviewers: cargo fmt parity needs the pinned nightly-2026-04-14, which is not
+installed on this box; stable rustfmt reports diffs across the whole crate,
+including files untouched here, because the fork's rustfmt.toml uses
+nightly-only options. Formatting was matched to the file by hand.
+---
+ crates/sandbox-driver-host/src/shell_guard.rs | 75 +++++++++++++++++--
+ 1 file changed, 67 insertions(+), 8 deletions(-)
+
+diff --git a/crates/sandbox-driver-host/src/shell_guard.rs b/crates/sandbox-driver-host/src/shell_guard.rs
+index 5b9646d..f76489e 100644
+--- a/crates/sandbox-driver-host/src/shell_guard.rs
++++ b/crates/sandbox-driver-host/src/shell_guard.rs
+@@ -87,8 +87,12 @@ pub(crate) fn decide(
+     // bash / sh: resolve the way the spawn will (PATHEXT, current dir first),
+     // then to a final path.
+     let Some(on_path) = resolve_on_path(program) else {
+-        // Not found on PATH: let the spawn fail with its own io error rather
+-        // than inventing a refusal for a program that does not exist.
++        // Nothing exists at any of the names the spawn would try, so let the
++        // spawn produce its own io error rather than inventing a refusal. This
++        // branch is only safe because `resolve_on_path` now mirrors the spawn
++        // for path-written programs as well as bare names (measured: an
++        // extension-less absolute path DOES spawn on Windows); with a narrower
++        // resolution, "not found" would not mean "the spawn cannot run it".
+         return Ok(ShellDecision::Allow);
+     };
+     let resolved = final_path(&on_path);
+@@ -186,16 +190,31 @@ fn is_wsl_name(name: &str) -> bool {
+ 
+ /// Resolve `program` the way the spawn will, so the guard classifies the same
+ /// executable CreateProcess would run. Windows searches the current directory
+-/// first, then each `PATH` directory, and appends each `PATHEXT` extension to
+-/// a bare name. The guard mirrors that order; a guard that resolves
+-/// differently from the spawn is a bypass by construction.
++/// first, then each `PATH` directory, and appends each `PATHEXT` extension. A
++/// program written as a path also gets extension appending when the path is
++/// absolute; the search is not uniform, so the asymmetry is spelled out below.
++/// The guard mirrors the spawn; a guard that resolves differently from the
++/// spawn is a bypass by construction.
+ #[cfg(windows)]
+ fn resolve_on_path(program: &str) -> Option<PathBuf> {
+     let direct = Path::new(program);
+-    // A program written as a path is used as-is when it exists; CreateProcess
+-    // does not append extensions to a path.
++    // A program written as a path also takes `PATHEXT` treatment. Measured on
++    // Windows: `Command::new("C:\\Windows\\System32\\cmd")` runs `cmd.exe`
++    // (forward slashes work too), while the same program written as a
++    // *relative* path (`git-core/git-http-backend`, run from its parent) fails
++    // to spawn with os error 3. So an extension-less absolute path is exactly
++    // what the spawn will reach - a guard that only accepts the literal string
++    // never sees it. `C:/Windows/System32/bash` therefore resolves here to
++    // `bash.exe`, the WSL launcher, and gets refused.
++    //
++    // `is_file`, never `exists`: a directory named like a program passes
++    // `exists` and the spawn then fails with "Access is denied" (os error 5),
++    // which misdiagnoses "that is not a program".
+     if direct.is_absolute() || has_separator(program) {
+-        return direct.exists().then(|| direct.to_path_buf());
++        let file = direct.file_name().map(|name| name.to_string_lossy().into_owned())?;
++        let dir = direct.parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf);
++        let dirs = [dir];
++        return resolve_in_dirs(&file, &dirs, &pathext());
+     }
+     // Bare name: current directory, then PATH; each tried as-is and with every
+     // PATHEXT extension.
+@@ -407,4 +426,44 @@ mod tests {
+         );
+         std::fs::remove_dir_all(&dir).ok();
+     }
++
++    #[test]
++    fn path_written_absolute_path_resolves_through_pathext() {
++        // The spawn resolves an extension-less absolute path to its `.exe`; the
++        // guard must resolve it the same way or it cannot classify what will
++        // actually run.
++        let dir = std::env::temp_dir().join(format!("sg-path-written-{}", std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        let exe = dir.join("probe-shell.exe");
++        std::fs::write(&exe, b"").unwrap();
++        let written = dir.join("probe-shell");
++        assert!(!written.exists(), "the extension-less path must not exist for this test");
++        let resolved = resolve_on_path(written.to_str().unwrap());
++        assert_eq!(
++            resolved.map(|p| p.to_string_lossy().to_lowercase()),
++            Some(exe.to_string_lossy().to_lowercase())
++        );
++        std::fs::remove_dir_all(&dir).ok();
++    }
++
++    #[test]
++    fn decide_refuses_an_extension_less_absolute_path_to_the_launcher() {
++        // The bypass this closes: naming the launcher by absolute path without
++        // its extension used to resolve to nothing, fall into the not-found
++        // branch, and Allow - while the spawn entered WSL anyway. Both
++        // separator styles are the same program to Windows.
++        let windir = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
++        let launcher = Path::new(&windir).join("System32").join("bash.exe");
++        if !launcher.is_file() {
++            return;
++        }
++        let stem = launcher.to_string_lossy().replace(".exe", "");
++        for form in [stem.clone(), stem.replace('\\', "/")] {
++            let decision = decide(&form, None, &BTreeMap::new()).unwrap();
++            assert!(
++                matches!(decision, ShellDecision::Wsl { .. }),
++                "extension-less launcher path {form} must refuse, got {decision:?}"
++            );
++        }
++    }
+ }
+\ No newline at end of file
+-- 
+2.56.1.windows.2
+
