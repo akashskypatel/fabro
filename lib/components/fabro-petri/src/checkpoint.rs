@@ -863,6 +863,17 @@ impl RunWorkspaces {
             "advice.detachedHead=false",
             "-c",
             "init.defaultBranch=main",
+            // A run workspace's bytes are Fabro's own, so the host's Git
+            // configuration must not decide what a restore puts back. Git for
+            // Windows installs `core.autocrlf=true` system-wide, and with it a
+            // `git reset` re-smudges tracked files to CRLF: the same run
+            // restores different bytes on different machines, and a checkpoint
+            // can silently rewrite every line ending in the workspace. Pinned
+            // for every platform, because the setting is equally common on
+            // Linux and macOS; a `.gitattributes` in the user's repository
+            // still wins, as it should.
+            "-c",
+            "core.autocrlf=false",
         ];
         all.extend(args.iter().map(AsRef::as_ref));
         match site {
@@ -1180,6 +1191,63 @@ mod tests {
                 .unwrap()
         );
         assert!(!dir.path().join("snapshots").exists());
+    }
+
+    #[tokio::test]
+    async fn a_restore_keeps_the_committed_bytes_when_the_host_wants_crlf() {
+        // The host's Git line-ending setting must not decide what a restored run
+        // workspace contains. Git for Windows installs `core.autocrlf=true`
+        // system-wide, which is how this surfaced as a Windows failure: `git
+        // reset` re-smudged the tracked file to CRLF. The setting is written into
+        // the repository's own config here so the pin is verifiable on any
+        // machine and asserts the identical guarantee on Linux and macOS, not
+        // only on hosts where the setting happens to be on.
+        //
+        // Take `-c core.autocrlf=false` out of `run_with` and this test fails
+        // with `left: "one\r\n"`.
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let workspaces = workspaces(dir.path());
+        let workspace = "invocation-0-scope-0";
+        let path = workspaces.workspace_path(workspace);
+        fs::create_dir_all(&path).await.expect("the workspace");
+        fs::write(path.join("out.txt"), "one\n")
+            .await
+            .expect("a file");
+        let first = workspaces
+            .commit(
+                &workspaces.host(workspace),
+                workspace,
+                CheckpointKey {
+                    execution: 0,
+                    firing:    2,
+                    attempt:   1,
+                },
+                "build",
+                "success",
+            )
+            .await
+            .expect("the commit");
+
+        let config = path.join(".git").join("config");
+        let existing = fs::read_to_string(&config).await.expect("the config");
+        fs::write(&config, format!("{existing}\n[core]\n\tautocrlf = true\n"))
+            .await
+            .expect("a host line-ending setting");
+
+        fs::write(path.join("out.txt"), "two\n")
+            .await
+            .expect("a change");
+        workspaces
+            .reset(&workspaces.host(workspace), &first.sha)
+            .await
+            .expect("the reset");
+        assert_eq!(
+            fs::read_to_string(path.join("out.txt"))
+                .await
+                .expect("the file"),
+            "one\n",
+            "the restore reproduces the committed bytes, not the host's line-ending preference"
+        );
     }
 
     #[tokio::test]
