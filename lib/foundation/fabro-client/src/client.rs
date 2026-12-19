@@ -2288,15 +2288,27 @@ fn connect_target_transport(
     let Some(path) = target.as_unix_socket_path() else {
         bail!("server target must be an http(s) URL or absolute Unix socket path");
     };
-    let mut builder = fabro_http::HttpClientBuilder::new()
-        .unix_socket(path)
-        .no_proxy();
-    builder = match bearer_token {
-        Some(token) => apply_bearer_token_auth(builder, token)?,
-        None => builder,
-    };
-    let http_client = builder.build()?;
-    Ok((http_client, "http://fabro".to_string()))
+
+    #[cfg(unix)]
+    {
+        let mut builder = fabro_http::HttpClientBuilder::new()
+            .unix_socket(path)
+            .no_proxy();
+        builder = match bearer_token {
+            Some(token) => apply_bearer_token_auth(builder, token)?,
+            None => builder,
+        };
+        let http_client = builder.build()?;
+        Ok((http_client, "http://fabro".to_string()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, bearer_token);
+        bail!(
+            "unix socket server targets are not supported on this platform; \
+             use an http(s) URL server target instead"
+        );
+    }
 }
 
 pub fn apply_bearer_token_auth(
