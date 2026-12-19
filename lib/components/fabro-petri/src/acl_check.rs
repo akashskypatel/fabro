@@ -1,5 +1,5 @@
 #![cfg(windows)]
-#![allow(unsafe_code)]
+#![allow(unsafe_code, reason = "Reads a file's DACL through the Win32 security API.")]
 //! Narrow DACL inspection backing the credential-store guarantee on Windows.
 //!
 //! The Unix form of that guarantee is a file mode: the staged store is `0o600`,
@@ -20,31 +20,35 @@
 //!
 //! 1. **Buffers we pass in are ours and outlive the call.** The path is
 //!    converted to a NUL-UTF16 array held in a local `Vec<u16>`; well-known SID
-//!    buffers are local `Vec<u8>`s kept alive for the whole scan.
+//!    buffers are local `Vec<u8>`s kept alive for the whole scan. Out-parameters
+//!    are passed as `&raw mut` so no reference to a raw-pointer slot is ever
+//!    formed.
 //! 2. **Windows-owned memory is freed exactly once, with the right allocator.**
 //!    The security descriptor from `GetNamedSecurityInfoW` is released with
 //!    `LocalFree`; the DACL and owner SID borrowed out of it are never freed
 //!    separately. The string from `ConvertSidToStringSidW` is also `LocalFree`d.
 //! 3. **ACE layout is read at the offsets the ACE type tag implies.** An ACE's
 //!    SID is not at a fixed distance from the header for every ACE type, so the
-//!    offset is computed per type, and SID comparison is done by `EqualSid`,
-//!    never byte-wise.
+//!    offset is computed per type, the object variant's optional GUIDs are read
+//!    unaligned (ACEs are dword-aligned, but the offset arithmetic is not
+//!    guaranteed to land on a wider boundary), and SIDs are compared with
+//!    `EqualSid`, never byte-wise.
 
 use std::ffi::c_void;
 use std::path::Path;
 
 use windows_sys::Win32::Foundation::{LocalFree, WIN32_ERROR};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
+};
 use windows_sys::Win32::Security::{
     ACL, ACL_SIZE_INFORMATION, AclSizeInformation, CreateWellKnownSid, DACL_SECURITY_INFORMATION,
     EqualSid, GetAce, GetAclInformation, OWNER_SECURITY_INFORMATION, PSID, PSECURITY_DESCRIPTOR,
     WinAnonymousSid, WinAuthenticatedUserSid, WinLocalSystemSid, WinWorldSid,
 };
-use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
-};
 
-/// ACE type tags we treat as "this entry grants access". The values are stable
-/// ABI constants: 0 ACCESS_ALLOWED, 9 ACCESS_ALLOWED_OBJECT.
+/// ACE type tags treated as "this entry grants access". Stable ABI constants:
+/// 0 ACCESS_ALLOWED, 9 ACCESS_ALLOWED_OBJECT.
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 const ACCESS_ALLOWED_OBJECT_ACE_TYPE: u8 = 9;
 /// ACE flag bits: 0x02 INHERIT_ONLY (applies to children, not this file),
@@ -70,7 +74,7 @@ pub(crate) fn grants_beyond_owner(path: &Path) -> Vec<String> {
     let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
 
     // SAFETY: `wide` is a NUL-terminated UTF-16 buffer we own and keep alive for
-    // the call; the four out-parameters are writable locals; the returned
+    // the call; the raw out-pointers are writable locals; the returned
     // descriptor is freed below with LocalFree, and `owner`/`dacl` borrow from
     // it and are not freed separately.
     let result: WIN32_ERROR = unsafe {
@@ -78,11 +82,11 @@ pub(crate) fn grants_beyond_owner(path: &Path) -> Vec<String> {
             wide.as_ptr(),
             SE_FILE_OBJECT,
             OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            &mut owner,
+            &raw mut owner,
             std::ptr::null_mut(),
-            &mut dacl,
+            &raw mut dacl,
             std::ptr::null_mut(),
-            &mut descriptor,
+            &raw mut descriptor,
         )
     };
     if result != 0 {
@@ -96,7 +100,7 @@ pub(crate) fn grants_beyond_owner(path: &Path) -> Vec<String> {
 
     // SAFETY: Windows allocated the descriptor for us to release with LocalFree.
     unsafe {
-        LocalFree(descriptor as *mut c_void);
+        LocalFree(descriptor.cast::<c_void>());
     }
     violations
 }
@@ -112,16 +116,13 @@ fn read_dacl(path: &Path, dacl: *mut ACL, owner: PSID) -> Vec<String> {
     }
 
     let mut size: ACL_SIZE_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: `size` is a writable ACL_SIZE_INFORMATION whose true size we pass
-    // as the length argument; `dacl` is a valid non-null ACL borrowed from a
-    // descriptor that outlives this call.
+    let size_len = u32::try_from(std::mem::size_of::<ACL_SIZE_INFORMATION>())
+        .expect("an ACL_SIZE_INFORMATION fits in a u32");
+    // SAFETY: `size` is a writable ACL_SIZE_INFORMATION and we pass its true
+    // byte length; `dacl` is a valid non-null ACL borrowed from a descriptor
+    // that outlives this call.
     if unsafe {
-        GetAclInformation(
-            dacl,
-            &mut size as *mut _ as *mut c_void,
-            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
-            AclSizeInformation,
-        )
+        GetAclInformation(dacl, (&raw mut size).cast::<c_void>(), size_len, AclSizeInformation)
     } == 0
     {
         violations.push(format!("{}: GetAclInformation failed", path.display()));
@@ -141,36 +142,38 @@ fn read_dacl(path: &Path, dacl: *mut ACL, owner: PSID) -> Vec<String> {
         let mut entry: *mut c_void = std::ptr::null_mut();
         // SAFETY: `dacl` is a valid ACL and `index` is bounded by the count
         // GetAclInformation just reported.
-        if unsafe { GetAce(dacl, index, &mut entry) } == 0 {
+        if unsafe { GetAce(dacl, index, &raw mut entry) } == 0 {
             violations.push(format!("{}: GetAce failed for entry {index}", path.display()));
             continue;
         }
         // SAFETY: every ACE begins with the same 4-byte header (type, flags,
         // size), which is what GetAce guarantees for an entry it reports read.
-        let header = unsafe { &*(entry as *const AceHeader) };
+        let header = unsafe { &*entry.cast::<AceHeader>() };
         if header.flags & INHERIT_ONLY_ACE != 0 {
             // It constrains children, not this file.
             continue;
         }
         if header.kind != ACCESS_ALLOWED_ACE_TYPE && header.kind != ACCESS_ALLOWED_OBJECT_ACE_TYPE
         {
-            // Deny and audit entries do not grant access; a deny entry is not a
+            // Deny and audit entries grant nothing; a deny entry is not a
             // violation of "private to the owner".
             continue;
         }
 
         // SAFETY: the type tag has just been checked, so the SID sits at the
         // offset that type implies: header(4) + mask(4), and for the object
-        // variant the two optional GUIDs flagged at offset 12 come first.
+        // variant the optional GUIDs flagged at offset 12 come first. Those
+        // flags are read unaligned because the offset, not the ACE, is what the
+        // type guarantees.
         let sid = unsafe {
-            let base = entry as *mut u8;
+            let base = entry.cast::<u8>();
             let offset = if header.kind == ACCESS_ALLOWED_ACE_TYPE {
                 8
             } else {
-                let flags = *(base.add(12) as *const u32);
-                8 + if flags & 1 != 0 { 16 } else { 0 } + if flags & 2 != 0 { 16 } else { 0 }
+                let flags = base.add(12).cast::<u32>().read_unaligned();
+                8 + usize::from(flags & 1 != 0) * 16 + usize::from(flags & 2 != 0) * 16
             };
-            base.add(offset) as PSID
+            base.add(offset).cast::<c_void>()
         };
 
         let mut granted_to: Option<&str> = None;
@@ -180,15 +183,14 @@ fn read_dacl(path: &Path, dacl: *mut ACL, owner: PSID) -> Vec<String> {
         // are our own valid buffers; `owner` is borrowed from the descriptor.
         unsafe {
             for (label, buffer) in &forbidden {
-                if let Some(buffer) = buffer {
-                    if EqualSid(sid, buffer.as_ptr() as PSID) != 0 {
-                        granted_to = Some(label);
-                        break;
-                    }
+                let Some(buffer) = buffer else { continue };
+                if EqualSid(sid, buffer.as_ptr().cast::<c_void>().cast_mut()) != 0 {
+                    granted_to = Some(label);
+                    break;
                 }
             }
             if let Some(buffer) = &system {
-                is_system = EqualSid(sid, buffer.as_ptr() as PSID) != 0;
+                is_system = EqualSid(sid, buffer.as_ptr().cast::<c_void>().cast_mut()) != 0;
             }
             is_owner = EqualSid(sid, owner) != 0;
         }
@@ -204,10 +206,10 @@ fn read_dacl(path: &Path, dacl: *mut ACL, owner: PSID) -> Vec<String> {
                 path.display()
             ));
         } else if !is_owner && !is_system {
-            let trustee = sid_to_string(sid);
             violations.push(format!(
-                "{}: entry {index} grants access to {trustee}, which is neither the owner nor LocalSystem{inherited}",
-                path.display()
+                "{}: entry {index} grants access to {}, which is neither the owner nor LocalSystem{inherited}",
+                path.display(),
+                sid_to_string(sid)
             ));
         }
     }
@@ -227,7 +229,7 @@ fn well_known(kind: i32) -> Option<Vec<u8>> {
     // SAFETY: a null SID buffer is the documented probe form; the expected
     // failure fills in `needed` with the required size.
     unsafe {
-        CreateWellKnownSid(kind, std::ptr::null_mut(), std::ptr::null_mut(), &mut needed);
+        CreateWellKnownSid(kind, std::ptr::null_mut(), std::ptr::null_mut(), &raw mut needed);
     }
     if needed == 0 {
         return None;
@@ -239,8 +241,8 @@ fn well_known(kind: i32) -> Option<Vec<u8>> {
         CreateWellKnownSid(
             kind,
             std::ptr::null_mut(),
-            buffer.as_mut_ptr() as PSID,
-            &mut needed,
+            buffer.as_mut_ptr().cast::<c_void>(),
+            &raw mut needed,
         )
     };
     if ok == 0 {
@@ -255,11 +257,12 @@ fn sid_to_string(sid: PSID) -> String {
     let mut buffer: *mut u16 = std::ptr::null_mut();
     // SAFETY: `sid` is a valid SID borrowed from the ACE being scanned; on
     // success Windows allocates `buffer`, freed below with LocalFree.
-    let ok = unsafe { ConvertSidToStringSidW(sid, &mut buffer) };
+    let ok = unsafe { ConvertSidToStringSidW(sid, &raw mut buffer) };
     if ok == 0 || buffer.is_null() {
         return "an unreadable SID".to_string();
     }
-    // SAFETY: `buffer` is a NUL-terminated UTF-16 string we own until freed.
+    // SAFETY: `buffer` is a NUL-terminated UTF-16 string we own until freed, and
+    // scanning for the NUL stays within the allocation Windows made.
     let text = unsafe {
         let mut len = 0usize;
         while *buffer.add(len) != 0 {
@@ -269,13 +272,18 @@ fn sid_to_string(sid: PSID) -> String {
     };
     // SAFETY: ConvertSidToStringSidW allocated this string for us to release.
     unsafe {
-        LocalFree(buffer as *mut c_void);
+        LocalFree(buffer.cast::<c_void>());
     }
     text
 }
 
 #[cfg(test)]
 mod tests {
+    #![expect(
+        clippy::disallowed_methods,
+        reason = "The fixture writes a small store file synchronously and drives the real icacls/whoami tools, which are the point of the test."
+    )]
+
     use super::*;
 
     fn temp_file(label: &str) -> std::path::PathBuf {
@@ -309,7 +317,9 @@ mod tests {
         icacls(&[&file.to_string_lossy(), "/grant", "*S-1-1-0:(R)"]);
         let violations = grants_beyond_owner(&file);
         assert!(
-            violations.iter().any(|v| v.contains("Everyone (World)")),
+            violations
+                .iter()
+                .any(|v| v.contains("Everyone (World)")),
             "granting World read must be reported, got {violations:?}"
         );
     }
@@ -344,6 +354,9 @@ mod tests {
             .join(format!("petri-acl-missing-{}", std::process::id()))
             .join("nope");
         let violations = grants_beyond_owner(&missing);
-        assert!(!violations.is_empty(), "a path with no DACL must not read as safe");
+        assert!(
+            !violations.is_empty(),
+            "a path with no DACL must not read as safe"
+        );
     }
 }
