@@ -32,7 +32,6 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "str
 ulid = "1"
 uuid = { version = "1", features = ["v4", "v7", "v8"] }
 rand = "0.9"
-dotenvy = "0.15"
 futures = "0.3"
 tokio-stream = "0.1"
 async-trait = "0.1"
@@ -103,9 +102,7 @@ sandbox-driver = { git = "https://github.com/lithoscomputer/sandbox-driver", rev
 sandbox-driver-protocol = { git = "https://github.com/lithoscomputer/sandbox-driver", rev = "2eb27bb8fd9bfbfb5f49bce8be419fe0eb1aa2c7" }
 sandbox-driver-host = { git = "https://github.com/lithoscomputer/sandbox-driver", rev = "2eb27bb8fd9bfbfb5f49bce8be419fe0eb1aa2c7" }
 sandbox-driver-docker = { git = "https://github.com/lithoscomputer/sandbox-driver", rev = "2eb27bb8fd9bfbfb5f49bce8be419fe0eb1aa2c7" }
-sandbox-driver-docker-config = { git = "https://github.com/lithoscomputer/sandbox-driver", rev = "2eb27bb8fd9bfbfb5f49bce8be419fe0eb1aa2c7" }
 sandbox-driver-daytona = { git = "https://github.com/lithoscomputer/sandbox-driver", rev = "2eb27bb8fd9bfbfb5f49bce8be419fe0eb1aa2c7" }
-sandbox-driver-daytona-config = { git = "https://github.com/lithoscomputer/sandbox-driver", rev = "2eb27bb8fd9bfbfb5f49bce8be419fe0eb1aa2c7" }
 sandbox-driver-testing = { git = "https://github.com/lithoscomputer/sandbox-driver", rev = "2eb27bb8fd9bfbfb5f49bce8be419fe0eb1aa2c7" }
 # pebble: the coding agent loop fabro runs its agent stages, Ask Fabro
 # sessions, hook evaluators, and `fabro exec` on. The `Environment` over a
