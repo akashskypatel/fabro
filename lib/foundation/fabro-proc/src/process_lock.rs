@@ -11,6 +11,7 @@
 
 use std::fs::File;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -18,11 +19,14 @@ use std::time::{Duration, Instant};
 use tokio::fs::OpenOptions;
 use tokio::time;
 
+#[cfg(windows)]
+use crate::flock;
 use crate::signal;
 
 /// How often [`stop_lock_holder`] checks whether the lock is free.
 const POLL: Duration = Duration::from_millis(20);
 
+#[cfg(unix)]
 #[allow(
     clippy::cast_possible_truncation,
     clippy::unnecessary_cast,
@@ -42,6 +46,7 @@ pub struct ProcessLock {
     _file: File,
 }
 
+#[cfg(unix)]
 impl ProcessLock {
     /// Take the lock on the file at `path`, created when missing, for this
     /// process, without waiting. `Ok(None)` when another process holds it.
@@ -69,6 +74,33 @@ impl ProcessLock {
     }
 }
 
+/// Take the lock on the file at `path`, created when missing, for this
+/// process, without waiting. `Ok(None)` when another process holds it.
+///
+/// Windows has no record lock that names its holder, so the holder records its
+/// pid in the lock file; [`stop_lock_holder`] reads it to kill the holder.
+#[cfg(windows)]
+impl ProcessLock {
+    pub async fn try_hold(path: &Path) -> io::Result<Option<Self>> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .await?
+            .into_std()
+            .await;
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => {}
+            Err(err) if flock::windows_lock_contended(&err) => return Ok(None),
+            Err(err) => return Err(err),
+        }
+        write_recorded_pid(&mut file, std::process::id())?;
+        Ok(Some(Self { _file: file }))
+    }
+}
+
 /// Stop the process that holds the lock on the file at `path`, if another
 /// process does, and wait up to `patience` for the lock to be free. The
 /// holder and its process group get `SIGKILL`: a holder that could handle
@@ -77,6 +109,7 @@ impl ProcessLock {
 /// `Ok(Some(pid))` names the holder that was stopped: it is gone and the
 /// lock is free. `Ok(None)` when no other process held the lock. `Err`
 /// when the lock is still held after `patience`.
+#[cfg(unix)]
 pub async fn stop_lock_holder(path: &Path, patience: Duration) -> io::Result<Option<u32>> {
     let file = match OpenOptions::new().read(true).write(true).open(path).await {
         Ok(file) => file.into_std().await,
@@ -103,7 +136,88 @@ pub async fn stop_lock_holder(path: &Path, patience: Duration) -> io::Result<Opt
     }
 }
 
+/// Stop the process that holds the lock on the file at `path`, if another
+/// process does, and wait up to `patience` for the lock to be free.
+///
+/// Windows has no record lock that names its holder, so the holder records its
+/// pid in the lock file (see [`ProcessLock::try_hold`]); this reads that pid and
+/// force-kills its process tree (`sigkill_process_group` is `taskkill /T /F` on
+/// Windows). A missing file has no holder. `Ok(Some(pid))` names the holder that
+/// was stopped; `Ok(None)` when no other process held the lock; `Err` when the
+/// lock is still held after `patience`.
+#[cfg(windows)]
+pub async fn stop_lock_holder(path: &Path, patience: Duration) -> io::Result<Option<u32>> {
+    let file = match OpenOptions::new().read(true).write(true).open(path).await {
+        Ok(file) => file.into_std().await,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+
+    // A lock we can take immediately means no other process holds it.
+    match fs2::FileExt::try_lock_exclusive(&file) {
+        Ok(()) => {
+            let _ = fs2::FileExt::unlock(&file);
+            return Ok(None);
+        }
+        Err(err) if !flock::windows_lock_contended(&err) => return Err(err),
+        Err(_) => {}
+    }
+
+    let pid = read_recorded_pid(path);
+    if let Some(pid) = pid {
+        signal::sigkill_process_group(pid);
+    }
+    let deadline = Instant::now() + patience;
+    loop {
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => {
+                let _ = fs2::FileExt::unlock(&file);
+                return Ok(pid);
+            }
+            Err(err) if !flock::windows_lock_contended(&err) => return Err(err),
+            Err(_) => {}
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::other(format!(
+                "the holder of {} is still present after termination",
+                path.display()
+            )));
+        }
+        time::sleep(POLL).await;
+    }
+}
+
+/// The pid the lock holder recorded in the lock file, if present and parseable.
+#[cfg(windows)]
+fn read_recorded_pid(path: &Path) -> Option<u32> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Reads the holder pid recorded in the lock file; sync local read off a hot path"
+    )]
+    {
+        std::fs::read_to_string(path).ok()?.trim().parse::<u32>().ok()
+    }
+}
+
+/// Records `pid` as the lock holder in the lock file, via the handle that holds
+/// the lock so no second handle races the lock.
+#[cfg(windows)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "Records the holder pid into the lock file with sync std::io::Write"
+)]
+fn write_recorded_pid(file: &mut File, pid: u32) -> io::Result<()> {
+    use std::io::Seek as _;
+    use std::io::Write as _;
+    file.set_len(0)?;
+    file.seek(std::io::SeekFrom::Start(0))?;
+    file.write_all(pid.to_string().as_bytes())?;
+    file.sync_all()?;
+    Ok(())
+}
+
 /// The process that holds the lock on `file`, if another process does.
+#[cfg(unix)]
 fn holder(file: &File) -> io::Result<Option<u32>> {
     let mut lock = whole_file(consts::WRITE_LOCK);
     // SAFETY: fcntl(F_GETLK) on a valid descriptor with a valid flock struct
@@ -123,6 +237,7 @@ fn holder(file: &File) -> io::Result<Option<u32>> {
 }
 
 /// A lock request covering the whole file, however long it grows.
+#[cfg(unix)]
 fn whole_file(kind: libc::c_short) -> libc::flock {
     // SAFETY: flock is a plain C struct, for which all zeros is valid.
     let mut lock: libc::flock = unsafe { std::mem::zeroed() };
@@ -182,6 +297,7 @@ mod tests {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        #[cfg(unix)]
         crate::pre_exec_setpgid(command.as_std_mut());
         let mut child = command.spawn().expect("the holder starts");
         let stdout = child.stdout.take().expect("the holder's stdout");

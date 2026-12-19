@@ -18,5 +18,10 @@ tracing.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# Windows file locking goes through fs2 (LockFileEx); the Unix paths use libc's
+# flock/fcntl directly. fs2 is already resolved in the workspace lock.
+[target.'cfg(windows)'.dependencies]
+fs2.workspace = true
+
 [dev-dependencies]
 tempfile = "3"
