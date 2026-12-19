@@ -72,6 +72,20 @@ pub(super) struct NativeGit {
     timeout:                Duration,
     #[cfg(test)]
     pub(super) environment: Vec<(String, String)>,
+    /// Test-only: the program to run in place of `git`.
+    ///
+    /// The fixtures used to shadow `git` by putting a directory of fake
+    /// executables on `PATH` in the child environment. That mechanism is
+    /// Unix-only, measured: on Windows `Command::new("git")` resolves the
+    /// program in the *calling* process and appends `.exe` without consulting
+    /// `PATHEXT`, so a PATH entry holding `git` or `git.cmd` is never chosen and
+    /// the installed Git answers instead (a fixture run reported
+    /// `git version 2.56.1.windows.2` even with the fixture directory first on
+    /// both the child and the parent `PATH`). Naming the program directly keeps
+    /// one fixture driving both platforms and makes it impossible for a test to
+    /// silently exercise the real Git.
+    #[cfg(test)]
+    pub(super) program:     Option<std::path::PathBuf>,
 }
 
 impl NativeGit {
@@ -80,7 +94,18 @@ impl NativeGit {
             timeout:                  Duration::from_mins(2),
             #[cfg(test)]
             environment:              Vec::new(),
+            #[cfg(test)]
+            program:                  None,
         }
+    }
+
+    /// The Git program to spawn: `git` from `PATH` in a normal build.
+    fn git_program(&self) -> &Path {
+        #[cfg(test)]
+        if let Some(program) = &self.program {
+            return program;
+        }
+        Path::new("git")
     }
 
     /// Run one Git command; `operation` labels it in failure diagnostics.
@@ -94,7 +119,7 @@ impl NativeGit {
         if cancel.is_cancelled() {
             return Err(RemoteWorkflowError::Cancelled);
         }
-        let mut command = Command::new("git");
+        let mut command = Command::new(self.git_program());
         command
             .stdin(Stdio::null())
             .current_dir(cwd)
@@ -518,6 +543,7 @@ impl Interruption {
     reason = "hermetic Git fixtures and fake executables use synchronous file setup"
 )]
 mod tests {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -612,6 +638,16 @@ mod tests {
             format!("#!/bin/sh\ntouch '{}'\n", sentinel.display()),
         )
         .unwrap();
+        // The 0o755 is how Git on Unix decides a hook is runnable at all. There
+        // is no Windows equivalent and none is needed: measured against Git for
+        // Windows 2.56, an extension-less `post-checkout` holding a `#!/bin/sh`
+        // body runs from a file written with default permissions, because Git
+        // executes hooks through its own shell. What does NOT work on Windows is
+        // naming the hook `post-checkout.cmd` - Git looks up the exact name, so
+        // the PATHEXT-visible file is never considered. The positive control
+        // below is what proves this fixture is hostile on whichever platform is
+        // running it, rather than quietly never firing.
+        #[cfg(unix)]
         std::fs::set_permissions(
             hooks.join("post-checkout"),
             std::fs::Permissions::from_mode(0o755),
@@ -626,16 +662,27 @@ mod tests {
             ),
         )
         .unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(
             hooks.join("fsmonitor"),
             std::fs::Permissions::from_mode(0o755),
         )
         .unwrap();
-        config
-            .set_str("core.hooksPath", hooks.to_str().unwrap())
-            .unwrap();
+        config.set_str("core.hooksPath", hooks.to_str().unwrap()).unwrap();
+        // The value is executed as a shell command by Git, so on Windows it is
+        // written with forward slashes: measured, a backslashed path in that
+        // value does not survive Git's own shell, and a fixture that cannot run
+        // is a fixture that proves nothing.
+        #[cfg(not(windows))]
         config
             .set_str("core.fsmonitor", hooks.join("fsmonitor").to_str().unwrap())
+            .unwrap();
+        #[cfg(windows)]
+        config
+            .set_str(
+                "core.fsmonitor",
+                &hooks.join("fsmonitor").to_str().unwrap().replace('\\', "/"),
+            )
             .unwrap();
         config
             .set_str(
@@ -646,6 +693,41 @@ mod tests {
         let sha = commit_all(&fixture.repo, "update workflow");
         let local = fabro_manifest::collect_workflow_versions(Path::new("review"), source).unwrap();
         assert_eq!(local.versions().count(), 2);
+
+        // Positive control. Every `assert!(!sentinel.exists())` below is only
+        // worth reading if this hostile configuration would actually have fired
+        // on the platform running the test, so clone once with plain Git - the
+        // same global config, none of Fabro's `-c` flags - and require the
+        // sentinel. Measured on Git for Windows 2.56: the extension-less
+        // `post-checkout` and `core.fsmonitor` both fire unguarded and both go
+        // silent under Fabro's flags; a hook named `post-checkout.cmd` never
+        // fires anywhere, because Git looks the hook up by exact name, which is
+        // why the fixture does not use that name.
+        {
+            let control = fixture.root.path().join("control-checkout");
+            let _ = std::fs::remove_dir_all(&control);
+            let status = std::process::Command::new("git")
+                .current_dir(fixture.root.path())
+                .args([
+                    "clone",
+                    "-q",
+                    source.to_str().expect("utf-8 path"),
+                    control.to_str().expect("utf-8 path"),
+                ])
+                .env("GIT_CONFIG_GLOBAL", config_path.to_str().expect("utf-8 path"))
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .expect("a Git to run the control with");
+            assert!(status.success(), "the control clone failed: {status}");
+            assert!(
+                sentinel.exists(),
+                "the hostile hook/fsmonitor/filter configuration did not fire without Fabro's \
+                 Git flags, so the assertions below would pass vacuously on this platform"
+            );
+            std::fs::remove_file(&sentinel).expect("control sentinel removed");
+            let _ = std::fs::remove_dir_all(&control);
+        }
+
         let cancel = CancellationToken::new();
         for selector in [
             "review",
@@ -752,7 +834,13 @@ mod tests {
 
     #[tokio::test]
     async fn remote_workflow_dropped_waiter_cancels_child_before_checkout_cleanup() {
-        let (fake, git) = fake_git("printf '%s' $$ > pid; exec /bin/sleep 60");
+        // Same fixture shape as `remote_workflow_timeout_and_cancel_reap_owned_
+        // children`: the Windows arm records a grandchild's pid so the assertion
+        // is about the whole tree, which is Fabro's job-object work in progress.
+        let (fake, git) = fake_git(
+            "printf '%s' $$ > pid; exec /bin/sleep 60",
+            "powershell -NoProfile -Command \"$PID | Out-File -Encoding ascii pid; Start-Sleep -Seconds 60\"",
+        );
         let checkout = tempfile::tempdir().unwrap();
         let path = checkout.path().to_path_buf();
         let worker = tokio::spawn(async move {
@@ -1076,14 +1164,42 @@ mod tests {
         );
     }
 
-    fn fake_git(script: &str) -> (tempfile::TempDir, NativeGit) {
+    /// A fake Git for the tests that have to control what Git prints, exits or
+    /// spawns: a shell script on Unix, a batch script on Windows.
+    ///
+    /// The fixture is named through `NativeGit::program` by absolute path rather
+    /// than shadowed on `PATH`. That is not a style choice - measured on this
+    /// host, a PATH-provided `git` or `git.cmd` is never chosen by
+    /// `Command::new("git")` on Windows (the lookup happens in the calling
+    /// process and appends `.exe` without consulting `PATHEXT`), so the old
+    /// fixture would have driven the installed Git while asserting nothing about
+    /// the fake. A batch program behaves the same way the shell one does for
+    /// what these tests read: exit status propagates (`exit /b 42` -> 42) and
+    /// bulk stdout/stderr arrive (`2000 + 2000` lines measured).
+    fn fake_git(unix_body: &str, windows_body: &str) -> (tempfile::TempDir, NativeGit) {
+        // Exactly one body is read on a given platform; both are kept as
+        // parameters so every call site states both forms side by side.
+        #[cfg(windows)]
+        let _ = unix_body;
+        #[cfg(not(windows))]
+        let _ = windows_body;
+
         let root = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        let path = root.path().join("git.cmd");
+        #[cfg(not(windows))]
         let path = root.path().join("git");
-        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        #[cfg(windows)]
+        std::fs::write(&path, format!("@echo off\r\n{windows_body}\r\n")).unwrap();
+        #[cfg(not(windows))]
+        {
+            std::fs::write(&path, format!("#!/bin/sh\n{unix_body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
         let mut git = NativeGit::new();
-        git.environment
-            .push(("PATH".into(), root.path().to_str().unwrap().into()));
+        git.program = Some(path);
         (root, git)
     }
 
@@ -1091,6 +1207,7 @@ mod tests {
     async fn remote_workflow_caps_drains_diagnostics_and_preserves_safe_status() {
         let (root, git) = fake_git(
             "i=0; while [ $i -lt 9000 ]; do printf 'sentinel-secret-plain-text\\n'; printf 'sentinel-secret-plain-text\\n' >&2; i=$((i+1)); done; exit 42",
+            "for /L %i in (1,1,9000) do (echo sentinel-secret-plain-text& echo sentinel-secret-plain-text 1>&2)\r\nexit /b 42",
         );
         let error = git
             .command("fetch", root.path(), &["fetch"], &CancellationToken::new())
@@ -1102,6 +1219,7 @@ mod tests {
         assert!(!format!("{error:?} {error}").contains("sentinel-secret"));
         let (root, git) = fake_git(
             "i=0; while [ $i -lt 9000 ]; do printf 'metadata-output\\n'; i=$((i+1)); done",
+            "for /L %i in (1,1,9000) do echo metadata-output",
         );
         assert!(matches!(
             git.command(
@@ -1118,7 +1236,7 @@ mod tests {
 
     #[tokio::test]
     async fn remote_workflow_cancelled_command_never_spawns() {
-        let (root, git) = fake_git("printf started > spawned");
+        let (root, git) = fake_git("printf started > spawned", "echo started> spawned");
         let cancel = CancellationToken::new();
         cancel.cancel();
         let error = git
@@ -1133,7 +1251,7 @@ mod tests {
     async fn remote_workflow_spawn_failure_preserves_io_source() {
         use std::error::Error as _;
 
-        let (root, git) = fake_git("exit 0");
+        let (root, git) = fake_git("exit 0", "exit /b 0");
         let error = git
             .command(
                 "fetch",
@@ -1154,7 +1272,20 @@ mod tests {
     #[tokio::test]
     async fn remote_workflow_timeout_and_cancel_reap_owned_children() {
         for timeout in [true, false] {
-            let (root, mut git) = fake_git("printf '%s' $$ > pid; exec /bin/sleep 60");
+            // Unix: the shell records its own pid and `exec` replaces itself with
+            // the sleeper, so the recorded pid is exactly the process Fabro must
+            // have killed. Windows: the batch child starts PowerShell, which
+            // records its own pid and sleeps - a grandchild of the spawned
+            // `cmd.exe`. The assertion is identical either way: a cancelled or
+            // timed-out command leaves no member of its process tree alive. On
+            // Windows that can only hold if Fabro kills the whole tree rather
+            // than the direct child, which is the job-object work of W-A1b/W-A4
+            // (`ledger/job-object-contract.md`). A failure here is that gap
+            // reporting itself, not a fixture fault, and it must not be gated out.
+            let (root, mut git) = fake_git(
+                "printf '%s' $$ > pid; exec /bin/sleep 60",
+                "powershell -NoProfile -Command \"$PID | Out-File -Encoding ascii pid; Start-Sleep -Seconds 60\"",
+            );
             git.timeout = Duration::from_secs(2);
             let cancel = CancellationToken::new();
             let trigger = async {
