@@ -8,7 +8,9 @@
 )]
 
 use std::collections::HashMap;
-#[cfg(unix)]
+// Not gated: `register_mcp_workflow` reads a fixture on every platform. The
+// gate here was only ever covering the Unix-only tests, and it left this
+// import missing for code that compiles everywhere.
 use std::fs;
 use std::io::{BufRead as _, Write as _};
 use std::path::{Path, PathBuf};
