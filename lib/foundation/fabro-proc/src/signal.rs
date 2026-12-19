@@ -1,7 +1,8 @@
 /// Check whether a process with the given PID currently exists.
 ///
-/// On Unix, sends signal 0 via `kill(2)`. Returns `false` if the pid does not
-/// fit in `i32`. On non-Unix platforms, conservatively returns `true`.
+/// On Unix, sends signal 0 via `kill(2)`. On Windows, probes `tasklist`, which
+/// enumerates live processes. Returns `false` if the pid does not fit in `i32`
+/// on Unix.
 pub fn process_exists(pid: u32) -> bool {
     #[cfg(unix)]
     {
@@ -11,10 +12,37 @@ pub fn process_exists(pid: u32) -> bool {
         // SAFETY: kill(pid, 0) is a read-only probe; it does not deliver a signal.
         unsafe { libc::kill(pid, 0) == 0 }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = pid;
-        true
+        windows_process_exists(pid)
+    }
+}
+
+/// Windows liveness probe: `tasklist` filtered to one PID.
+///
+/// A matching process yields a CSV data row (which begins with a quote); a
+/// non-match yields a localized `INFO: No tasks ...` line with no leading
+/// quote, so the check is locale-independent. `tasklist` enumerates live
+/// processes, so an exited-and-reaped child is not reported. Costs a process
+/// spawn (~ms) per call; callers on hot paths should batch or cache.
+#[cfg(windows)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Windows process liveness shells out to tasklist; std has no safe API to test another process's existence"
+)]
+fn windows_process_exists(pid: u32) -> bool {
+    let output = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+        .output();
+    match output {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            stdout.lines().any(|line| line.starts_with('"'))
+        }
+        Err(err) => {
+            tracing::warn!(pid, error = %err, "tasklist probe failed; treating the process as not running");
+            false
+        }
     }
 }
 
@@ -77,9 +105,11 @@ fn unix_process_state(pid: u32) -> Option<char> {
 
 /// Check whether any process in the given process group is alive.
 ///
-/// On Unix, sends signal 0 to `-pgid` via `kill(2)`. Returns `false` if the
-/// process-group id does not fit in `i32`. On non-Unix platforms,
-/// conservatively returns `true`.
+/// On Unix, sends signal 0 to `-pgid` via `kill(2)`. On Windows there are no
+/// process groups; the probe falls back to the group leader (the recorded pid),
+/// so orphaned descendants of a dead leader are not detected — the tree-kill in
+/// `force_stop` handles them at kill time. Returns `false` if the
+/// process-group id does not fit in `i32` on Unix.
 pub fn process_group_alive(pgid: u32) -> bool {
     #[cfg(unix)]
     {
@@ -102,10 +132,9 @@ pub fn process_group_alive(pgid: u32) -> bool {
             true
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = pgid;
-        true
+        process_exists(pgid)
     }
 }
 
@@ -147,47 +176,121 @@ fn linux_group_has_non_zombie(pgid: u32) -> bool {
     false
 }
 
-/// Send SIGTERM to a single process.
-#[cfg(unix)]
-pub fn sigterm(pid: u32) {
-    if let Ok(pid) = i32::try_from(pid) {
-        // SAFETY: kill with a valid pid and SIGTERM is safe.
-        unsafe {
-            libc::kill(pid, libc::SIGTERM);
+/// Windows process termination via `taskkill`.
+///
+/// Best-effort, mirroring the Unix `kill` wrappers: a process that is already
+/// gone is a normal failure and is not reported. `tree` adds `/T` to also kill
+/// the process's descendants — the closest Windows analogue of signalling a
+/// process group, since Windows has no process groups. `/F` (TerminateProcess)
+/// is always used: a polite `taskkill` posts `WM_CLOSE`, which a detached
+/// console process does not have, so it cannot make one exit.
+#[cfg(windows)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Windows process termination shells out to taskkill; std has no safe API to terminate another process by pid"
+)]
+fn windows_terminate(pid: u32, tree: bool) {
+    let mut command = std::process::Command::new("taskkill");
+    command.arg("/PID").arg(pid.to_string());
+    if tree {
+        command.arg("/T");
+    }
+    command.arg("/F");
+    let output = command.output();
+    match &output {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            tracing::debug!(
+                pid,
+                code = ?out.status.code(),
+                "taskkill did not succeed; the process may already be gone"
+            );
         }
+        Err(err) => {
+            tracing::debug!(pid, error = %err, "taskkill could not run");
+        }
+    }
+}
+
+/// Send SIGTERM to a single process.
+///
+/// On Windows there is no SIGTERM and no graceful analogue for a detached
+/// console process, so this force-kills the target (see [`windows_terminate`]).
+/// Graceful drain is a follow-up (W15). Only the target process is terminated;
+/// its children survive unless the caller uses the process-group variant.
+pub fn sigterm(pid: u32) {
+    #[cfg(unix)]
+    {
+        if let Ok(pid) = i32::try_from(pid) {
+            // SAFETY: kill with a valid pid and SIGTERM is safe.
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        windows_terminate(pid, false);
     }
 }
 
 /// Send SIGKILL to a single process.
-#[cfg(unix)]
+///
+/// On Windows this is [`windows_terminate`] without `/T` (TerminateProcess).
 pub fn sigkill(pid: u32) {
-    if let Ok(pid) = i32::try_from(pid) {
-        // SAFETY: kill with a valid pid and SIGKILL is safe.
-        unsafe {
-            libc::kill(pid, libc::SIGKILL);
+    #[cfg(unix)]
+    {
+        if let Ok(pid) = i32::try_from(pid) {
+            // SAFETY: kill with a valid pid and SIGKILL is safe.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
         }
+    }
+    #[cfg(windows)]
+    {
+        windows_terminate(pid, false);
     }
 }
 
 /// Send SIGTERM to an entire process group.
-#[cfg(unix)]
+///
+/// On Windows there are no process groups; this force-kills the target's whole
+/// process tree via `taskkill /T /F` (see [`windows_terminate`]). Graceful
+/// drain is a follow-up (W15).
 pub fn sigterm_process_group(pid: u32) {
-    if let Ok(pid) = i32::try_from(pid) {
-        // SAFETY: kill with -pid signals the process group.
-        unsafe {
-            libc::kill(-pid, libc::SIGTERM);
+    #[cfg(unix)]
+    {
+        if let Ok(pid) = i32::try_from(pid) {
+            // SAFETY: kill with -pid signals the process group.
+            unsafe {
+                libc::kill(-pid, libc::SIGTERM);
+            }
         }
+    }
+    #[cfg(windows)]
+    {
+        windows_terminate(pid, true);
     }
 }
 
 /// Send SIGKILL to an entire process group.
-#[cfg(unix)]
+///
+/// On Windows this force-kills the target's whole process tree via
+/// `taskkill /T /F` (see [`windows_terminate`]).
 pub fn sigkill_process_group(pid: u32) {
-    if let Ok(pid) = i32::try_from(pid) {
-        // SAFETY: kill with -pid signals the process group.
-        unsafe {
-            libc::kill(-pid, libc::SIGKILL);
+    #[cfg(unix)]
+    {
+        if let Ok(pid) = i32::try_from(pid) {
+            // SAFETY: kill with -pid signals the process group.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
         }
+    }
+    #[cfg(windows)]
+    {
+        windows_terminate(pid, true);
     }
 }
 
@@ -214,16 +317,16 @@ pub fn sigusr2(pid: u32) {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::disallowed_types,
-    reason = "Tests use sync std::io::BufReader to read a short-lived helper's stdout synchronously."
-)]
 mod tests {
+    #[cfg(unix)]
     use std::io::{BufRead, BufReader};
-    use std::process::{Command, Stdio};
+    use std::process::Command;
+    #[cfg(unix)]
+    use std::process::Stdio;
     use std::time::Duration;
 
     use super::{process_exists, process_group_alive, process_running, process_running_strict};
+    #[cfg(unix)]
     use crate::pre_exec::pre_exec_setpgid;
 
     #[test]
@@ -231,6 +334,35 @@ mod tests {
         assert!(process_exists(std::process::id()));
         assert!(process_running(std::process::id()));
         assert!(process_running_strict(std::process::id()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Liveness-probe regression test spawns a short-lived child synchronously and polls without a Tokio runtime"
+    )]
+    fn waited_child_is_not_reported_running() {
+        // Windows has no zombie state and tasklist enumerates live processes, so
+        // a child that exited and was reaped must not be reported alive. If this
+        // ever reports true, the liveness probe is wrong in the opposite
+        // direction (an exited process still looks present).
+        let mut child = Command::new("cmd")
+            .args(["/C", "exit 0"])
+            .spawn()
+            .expect("short-lived child should spawn");
+        let pid = child.id();
+        let status = child.wait().expect("child should be waitable");
+        assert!(status.success());
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if !process_exists(pid) && !process_group_alive(pid) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("waited child {pid} should not be reported running after exit");
     }
 
     #[cfg(unix)]
@@ -295,6 +427,10 @@ mod tests {
     #[expect(
         clippy::disallowed_methods,
         reason = "process-group zombie test uses a short perl helper that forks without reaping its child"
+    )]
+    #[expect(
+        clippy::disallowed_types,
+        reason = "Reads the helper's stdout with sync std::io::BufReader"
     )]
     fn process_group_alive_returns_false_for_zombie_only_process_group() {
         let mut parent = Command::new("perl");
