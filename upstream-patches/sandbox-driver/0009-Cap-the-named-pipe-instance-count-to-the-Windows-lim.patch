@@ -1,0 +1,48 @@
+From 201d391b5285c552a5a098feb6ae8d3898147f3d Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Fri, 18 Dec 2026 20:23:30 -0800
+Subject: [PATCH 9/9] Cap the named-pipe instance count to the Windows limit
+
+MAX_PIPE_INSTANCES was 2048, tied to the provider_requests budget, but Windows caps named-pipe instances: tokio's ServerOptions::max_instances asserts instances < 255 (max 254; the OS default PIPE_UNLIMITED_INSTANCES is 255), so every Windows bind panicked with 'cannot specify more than 254 instances' and 14 of 31 lib tests failed. Instances also are not the multiplexed request budget - one instance per live channel - so tracking provider_requests was the wrong axis. Set to 254 (the max tokio accepts), consistent across the initial bind and both accept-loop recreations, and correct the two comments that claimed the cap tracks the open budgets: it now bounds concurrent channels at the OS cap, and an open arriving with every instance held gets ERROR_PIPE_BUSY and is retried. With this, the lib suite goes 17/31 -> 30/31.
+---
+ crates/sandbox-driver-protocol/src/channel.rs | 16 ++++++++++------
+ 1 file changed, 10 insertions(+), 6 deletions(-)
+
+diff --git a/crates/sandbox-driver-protocol/src/channel.rs b/crates/sandbox-driver-protocol/src/channel.rs
+index aebab13..bc089ae 100644
+--- a/crates/sandbox-driver-protocol/src/channel.rs
++++ b/crates/sandbox-driver-protocol/src/channel.rs
+@@ -140,11 +140,14 @@ pub const fn peer_identity_verifiable() -> bool {
+ /// this implementation offers and accepts exactly this value.
+ pub const MAX_FRAME_BYTES: u32 = 64 * 1024;
+ 
+-/// Named-pipe instances the Windows listener may hold at once. Each accepted
+-/// connection holds its instance until the channel drops, so the cap tracks
+-/// the transport's open budgets with slack.
++/// Named-pipe instances the Windows listener may hold at once. Windows caps
++/// them: tokio's `max_instances` accepts at most 254 (the OS default
++/// `PIPE_UNLIMITED_INSTANCES` is 255), so this bounds concurrent channels on
++/// Windows rather than tracking the transport's open budgets. An open that
++/// arrives with every instance held gets ERROR_PIPE_BUSY and
++/// [`connect_transport`] retries it.
+ #[cfg(windows)]
+-const MAX_PIPE_INSTANCES: usize = 2048;
++const MAX_PIPE_INSTANCES: usize = 254;
+ 
+ const HEADER_LEN: usize = 5;
+ 
+@@ -600,8 +603,9 @@ impl ChannelListener {
+     /// task recreates the waiting instance after every accepted connection;
+     /// a client arriving inside that recreation window gets ERROR_PIPE_BUSY
+     /// and [`connect_transport`] retries it. Each live channel holds its
+-    /// instance until it drops, so [`MAX_PIPE_INSTANCES`] tracks the open
+-    /// budgets with slack. Peer identity is not verifiable on named pipes
++    /// instance until it drops, so [`MAX_PIPE_INSTANCES`] bounds concurrent
++    /// channels at the Windows instance cap rather than the open budgets.
++    /// Peer identity is not verifiable on named pipes
+     /// without unsafe WinAPI; see [`peer_identity_verifiable`].
+     #[cfg(windows)]
+     fn bind_windows(limits: TransportLimits, peer: TrustedPeer) -> Result<Self> {
+-- 
+2.56.1.windows.2
+

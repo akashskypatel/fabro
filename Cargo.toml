@@ -5,6 +5,11 @@ members = [
     "lib/foundation/*",
     "test/twin/github",
 ]
+# Local upstream forks that the Windows port patches (see upstream-patches/ and
+# bin/dev/winport-bootstrap-upstreams.ps1). They are nested workspaces of their
+# own; without this exclusion, Cargo resolves their members' `*.workspace = true`
+# inheritance against Fabro's root manifest instead of their own.
+exclude = ["upstream-forks"]
 default-members = ["lib/apps/fabro-cli"]
 resolver = "3"
 
@@ -200,3 +205,32 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.regex-syntax]
 opt-level = 2
+
+# winport LOCAL ONLY - DO NOT COMMIT (fork patches on branch winport, never pushed).
+[patch."https://github.com/lithoscomputer/petri.git"]
+  petri-attractor-steps = { path = "upstream-forks/petri/crates/attractor/steps" }
+  petri-driver = { path = "upstream-forks/petri/crates/core/driver" }
+  petri-engine = { path = "upstream-forks/petri/crates/core/engine" }
+  petri-execution = { path = "upstream-forks/petri/crates/core/execution" }
+  petri-executor = { path = "upstream-forks/petri/crates/core/executor" }
+  petri-executor-sandbox = { path = "upstream-forks/petri/crates/core/executor-sandbox" }
+  petri-frontend = { path = "upstream-forks/petri/crates/core/frontend" }
+  petri-frontend-attractor = { path = "upstream-forks/petri/crates/attractor/frontend" }
+  petri-frontend-fabro = { path = "upstream-forks/petri/crates/fabro/frontend" }
+  petri-frontend-native = { path = "upstream-forks/petri/crates/core/frontend-native" }
+  petri-ir = { path = "upstream-forks/petri/crates/core/ir" }
+  petri-runtime = { path = "upstream-forks/petri/crates/core/runtime" }
+  petri-steps = { path = "upstream-forks/petri/crates/core/steps" }
+  petri-store = { path = "upstream-forks/petri/crates/core/store" }
+  petri-testkit = { path = "upstream-forks/petri/crates/core/testkit" }
+
+# winport LOCAL ONLY - DO NOT COMMIT (fork patches on branch winport, never pushed).
+[patch."https://github.com/lithoscomputer/sandbox-driver"]
+  sandbox-driver = { path = "upstream-forks/sandbox-driver/crates/sandbox-driver" }
+  sandbox-driver-daytona = { path = "upstream-forks/sandbox-driver/crates/sandbox-driver-daytona" }
+  sandbox-driver-daytona-config = { path = "upstream-forks/sandbox-driver/crates/sandbox-driver-daytona-config" }
+  sandbox-driver-docker = { path = "upstream-forks/sandbox-driver/crates/sandbox-driver-docker" }
+  sandbox-driver-docker-config = { path = "upstream-forks/sandbox-driver/crates/sandbox-driver-docker-config" }
+  sandbox-driver-host = { path = "upstream-forks/sandbox-driver/crates/sandbox-driver-host" }
+  sandbox-driver-protocol = { path = "upstream-forks/sandbox-driver/crates/sandbox-driver-protocol" }
+  sandbox-driver-testing = { path = "upstream-forks/sandbox-driver/crates/sandbox-driver-testing" }

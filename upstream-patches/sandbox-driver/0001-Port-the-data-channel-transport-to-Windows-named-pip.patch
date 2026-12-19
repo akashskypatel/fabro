@@ -1,0 +1,728 @@
+From f6d717b860546d1e7b6c414ba19a03b4b060c908 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Fri, 18 Dec 2026 19:31:13 -0800
+Subject: [PATCH 1/9] Port the data channel transport to Windows named pipes
+
+channel.rs imported tokio::net::unix unconditionally, which is configured out on Windows, so the crate did not compile for x86_64-pc-windows-msvc (37 errors, the 27 E0277 ones cascading from the unresolved half types). The seam was narrow: FrameReader/FrameWriter were already generic; only the concrete halves leaked. A platform module now aliases the stream and its two halves (Unix: UnixStream + owned halves, byte-identical to before; Windows: a NamedPipeServer/NamedPipeClient enum split with tokio::io::split). The listener binds a random \\.\pipe name (FILE_FLAG_FIRST_PIPE_INSTANCE), recreates the waiting instance after each accepted connection because a connected instance serves exactly one client, and caps instances at 2048 (tracks the open budgets with slack). The plugin side retries ERROR_PIPE_BUSY (231) for up to 1s across the recreation window. The wire format, frame code, budgets, and the Unix path are unchanged; the Unix bind body moved verbatim into bind_unix. Peer identity: named pipes expose no peer credentials without unsafe WinAPI impersonation, which this crate denies, so TrustedPeer is not enforced on Windows - this is made explicit via peer_identity_verifiable(), a bind-time warn, and the admit comment; the one-use token handshake remains the only authentication there. Tests: descriptor-exhaustion and long-socket-path tests are Unix-only and gated to unix; the peer-identity test keeps its cross-platform token-replay assertions and gates the mode-bit and peer-rejection parts; the two tests that connected raw Unix streams now use connect_transport (identical on Unix). The nix dev-dependency is gated to cfg(unix) so the test targets can resolve on Windows.
+---
+ crates/sandbox-driver-protocol/Cargo.toml     |   4 +-
+ crates/sandbox-driver-protocol/src/channel.rs | 379 ++++++++++++++++--
+ .../src/client/exec.rs                        |   4 +-
+ .../sandbox-driver-protocol/src/client/mod.rs |   3 +-
+ .../sandbox-driver-protocol/src/client/pty.rs |   6 +-
+ .../src/server/exec.rs                        |   8 +-
+ .../sandbox-driver-protocol/src/server/fs.rs  |  13 +-
+ 7 files changed, 359 insertions(+), 58 deletions(-)
+
+diff --git a/crates/sandbox-driver-protocol/Cargo.toml b/crates/sandbox-driver-protocol/Cargo.toml
+index 6010aab..dbbb738 100644
+--- a/crates/sandbox-driver-protocol/Cargo.toml
++++ b/crates/sandbox-driver-protocol/Cargo.toml
+@@ -24,8 +24,10 @@ tracing.workspace = true
+ [target.'cfg(unix)'.dependencies]
+ nix.workspace = true
+ 
+-[dev-dependencies]
++[target.'cfg(unix)'.dev-dependencies]
+ nix = { workspace = true, features = ["resource"] }
++
++[dev-dependencies]
+ clap.workspace = true
+ sandbox-driver-conformance.workspace = true
+ sandbox-driver-host = { path = "../sandbox-driver-host" }
+diff --git a/crates/sandbox-driver-protocol/src/channel.rs b/crates/sandbox-driver-protocol/src/channel.rs
+index ab4716c..024287e 100644
+--- a/crates/sandbox-driver-protocol/src/channel.rs
++++ b/crates/sandbox-driver-protocol/src/channel.rs
+@@ -15,18 +15,23 @@
+ 
+ use std::collections::hash_map::Entry;
+ use std::collections::{HashMap, VecDeque};
++#[cfg(unix)]
++use std::env;
++#[cfg(unix)]
+ use std::os::unix::fs::DirBuilderExt;
+ use std::path::PathBuf;
+ use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::{Arc, Mutex};
+ use std::time::{Duration, Instant};
+-use std::{env, fmt, fs, io, process};
++use std::{fmt, fs, io, process};
+ 
+ use sandbox_driver::{Error, Result, TransportError};
+ use serde::{Deserialize, Serialize};
+ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
++#[cfg(unix)]
+ use tokio::net::{UnixListener, UnixStream};
++#[cfg(windows)]
++use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+ use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+ use tokio::task::{JoinHandle, JoinSet};
+ use tokio::time;
+@@ -34,10 +39,106 @@ use tokio_util::sync::CancellationToken;
+ 
+ use crate::{ClientDiagnostics, TransportLimits, limits};
+ 
++use self::platform::{ReadHalf as ChannelReadHalf, Stream as ChannelStream, WriteHalf as ChannelWriteHalf};
++
++/// The platform data-transport types: the connected stream and its two
++/// independently usable halves.
++///
++/// Unix rides a connected [`tokio::net::UnixStream`] split into owned
++/// halves. Windows rides a connected named-pipe server end split with
++/// [`tokio::io::split`]. The frame wire format is identical on both.
++#[cfg(unix)]
++pub mod platform {
++    pub type Stream = tokio::net::UnixStream;
++    pub type ReadHalf = tokio::net::unix::OwnedReadHalf;
++    pub type WriteHalf = tokio::net::unix::OwnedWriteHalf;
++}
++
++#[cfg(windows)]
++pub mod platform {
++    use std::io;
++    use std::pin::Pin;
++    use std::task::{Context, Poll};
++
++    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
++    use tokio::io::{ReadHalf as SplitReadHalf, WriteHalf as SplitWriteHalf};
++    use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer};
++
++    pub type ReadHalf = SplitReadHalf<Stream>;
++    pub type WriteHalf = SplitWriteHalf<Stream>;
++
++    /// One end of a connected named pipe: the server end the listener
++    /// accepts, or the client end the plugin opens. Both ends of one
++    /// connection are the same pipe, so the frame code treats them
++    /// identically.
++    pub enum Stream {
++        Server(NamedPipeServer),
++        Client(NamedPipeClient),
++    }
++
++    impl AsyncRead for Stream {
++        fn poll_read(
++            mut self: Pin<&mut Self>,
++            cx: &mut Context<'_>,
++            buf: &mut ReadBuf<'_>,
++        ) -> Poll<io::Result<()>> {
++            match &mut *self {
++                Stream::Server(server) => Pin::new(server).poll_read(cx, buf),
++                Stream::Client(client) => Pin::new(client).poll_read(cx, buf),
++            }
++        }
++    }
++
++    impl AsyncWrite for Stream {
++        fn poll_write(
++            mut self: Pin<&mut Self>,
++            cx: &mut Context<'_>,
++            buf: &[u8],
++        ) -> Poll<io::Result<usize>> {
++            match &mut *self {
++                Stream::Server(server) => Pin::new(server).poll_write(cx, buf),
++                Stream::Client(client) => Pin::new(client).poll_write(cx, buf),
++            }
++        }
++
++        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++            match &mut *self {
++                Stream::Server(server) => Pin::new(server).poll_flush(cx),
++                Stream::Client(client) => Pin::new(client).poll_flush(cx),
++            }
++        }
++
++        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++            match &mut *self {
++                Stream::Server(server) => Pin::new(server).poll_shutdown(cx),
++                Stream::Client(client) => Pin::new(client).poll_shutdown(cx),
++            }
++        }
++    }
++}
++
++/// Whether the data transport can verify the connecting peer's identity.
++///
++/// Unix sockets expose peer credentials (PID and UID) at accept time, so
++/// [`TrustedPeer`] is enforced there. Windows named pipes do not: reading
++/// the client's token requires unsafe WinAPI impersonation, which this
++/// crate denies, so on Windows [`TrustedPeer`] is recorded but not
++/// enforced and the one-use token handshake is the only authentication.
++#[must_use]
++pub const fn peer_identity_verifiable() -> bool {
++    cfg!(unix)
++}
++
+ /// The largest payload one frame may carry. Negotiated at `initialize`;
+ /// this implementation offers and accepts exactly this value.
+ pub const MAX_FRAME_BYTES: u32 = 64 * 1024;
+ 
++/// Named-pipe instances the Windows listener may hold at once. Each accepted
++/// connection holds its instance until the channel drops, so the cap tracks
++/// the transport's open budgets with slack.
++#[cfg(windows)]
++const MAX_PIPE_INSTANCES: usize = 2048;
++
+ const HEADER_LEN: usize = 5;
+ 
+ /// What a frame carries. Any other byte closes the connection.
+@@ -298,8 +399,8 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
+ /// One accepted and authenticated channel connection, split for
+ /// independent reading and writing.
+ pub struct Channel {
+-    pub reader: FrameReader<OwnedReadHalf>,
+-    pub writer: FrameWriter<OwnedWriteHalf>,
++    pub reader: FrameReader<ChannelReadHalf>,
++    pub writer: FrameWriter<ChannelWriteHalf>,
+ }
+ 
+ impl fmt::Debug for Channel {
+@@ -317,8 +418,11 @@ impl Channel {
+         self.reader.permit = Some(Arc::clone(&permit));
+         self.writer.permit = Some(permit);
+     }
+-    fn from_stream(stream: UnixStream, max_frame_bytes: u32) -> Self {
++    fn from_stream(stream: ChannelStream, max_frame_bytes: u32) -> Self {
++        #[cfg(unix)]
+         let (read, write) = stream.into_split();
++        #[cfg(windows)]
++        let (read, write) = tokio::io::split(stream);
+         Self {
+             reader: FrameReader::new(read, max_frame_bytes),
+             writer: FrameWriter::new(write, max_frame_bytes),
+@@ -383,6 +487,17 @@ impl ChannelListener {
+ 
+     pub fn bind_with_limits(limits: TransportLimits, peer: TrustedPeer) -> Result<Self> {
+         limits.validate()?;
++        #[cfg(unix)]
++        let bound = Self::bind_unix(limits, peer)?;
++        #[cfg(windows)]
++        let bound = Self::bind_windows(limits, peer)?;
++        Ok(bound)
++    }
++
++    /// Binds a Unix socket in a private directory, with the accept task and
++    /// budgets the shared listener carries.
++    #[cfg(unix)]
++    fn bind_unix(limits: TransportLimits, peer: TrustedPeer) -> Result<Self> {
+         let directory = env::temp_dir().join(format!(
+             "sandbox-driver-{}-{:016x}",
+             process::id(),
+@@ -471,6 +586,132 @@ impl ChannelListener {
+         })
+     }
+ 
++    /// Binds a named pipe in the global pipe namespace, with the accept task
++    /// and budgets the shared listener carries.
++    ///
++    /// A connected pipe instance serves exactly one client, so the accept
++    /// task recreates the waiting instance after every accepted connection;
++    /// a client arriving inside that recreation window gets ERROR_PIPE_BUSY
++    /// and [`connect_transport`] retries it. Each live channel holds its
++    /// instance until it drops, so [`MAX_PIPE_INSTANCES`] tracks the open
++    /// budgets with slack. Peer identity is not verifiable on named pipes
++    /// without unsafe WinAPI; see [`peer_identity_verifiable`].
++    #[cfg(windows)]
++    fn bind_windows(limits: TransportLimits, peer: TrustedPeer) -> Result<Self> {
++        tracing::warn!(
++            "data transport peer identity is not verifiable on Windows named pipes; the one-use token handshake is the only authentication"
++        );
++        let pipe_name = format!(
++            r"\\.\pipe\sandbox-driver-{}-{:016x}",
++            process::id(),
++            rand::random::<u64>()
++        );
++        let socket_path = PathBuf::from(&pipe_name);
++        // FILE_FLAG_FIRST_PIPE_INSTANCE makes the bind fail if another
++        // process already owns the name.
++        let server = match ServerOptions::new()
++            .first_pipe_instance(true)
++            .max_instances(MAX_PIPE_INSTANCES)
++            .create(&pipe_name)
++        {
++            Ok(server) => server,
++            Err(error) => return Err(transport_error("binding data transport pipe", error)),
++        };
++        let pending: Arc<Mutex<HashMap<u64, Pending>>> = Arc::new(Mutex::new(HashMap::new()));
++        let accept_pending = Arc::clone(&pending);
++        let max_frame = MAX_FRAME_BYTES;
++        let handshake_budget = Arc::new(Semaphore::new(limits.unauthenticated_handshakes));
++        let accept_budget = Arc::clone(&handshake_budget);
++        let measurements = Arc::new(Measurements::default());
++        let open_timeout = limits.open_timeout;
++        let failed = CancellationToken::new();
++        let accept_failed = failed.clone();
++        let accept_task = tokio::spawn(async move {
++            let mut connections = JoinSet::new();
++            let mut server = server;
++            loop {
++                // Reap completed handshakes before accepting another connection.
++                while connections.try_join_next().is_some() {}
++                let accepted = tokio::select! {
++                    accepted = server.connect() => accepted,
++                    _ = connections.join_next(), if !connections.is_empty() => continue,
++                };
++                let connected = match accepted {
++                    Ok(()) => server,
++                    Err(_error) => {
++                        // Named pipes have no descriptor-exhaustion backoff
++                        // like the Unix path; any accept error is fatal.
++                        accept_failed.cancel();
++                        accept_pending
++                            .lock()
++                            .expect("pending channels lock")
++                            .clear();
++                        break;
++                    }
++                };
++                let Ok(permit) = Arc::clone(&accept_budget).try_acquire_owned() else {
++                    // No handshake budget: drop this connection and recreate
++                    // the waiting instance, mirroring the Unix path's skip.
++                    server = match ServerOptions::new()
++                        .max_instances(MAX_PIPE_INSTANCES)
++                        .create(&pipe_name)
++                    {
++                        Ok(next) => next,
++                        Err(_error) => {
++                            accept_failed.cancel();
++                            accept_pending
++                                .lock()
++                                .expect("pending channels lock")
++                                .clear();
++                            break;
++                        }
++                    };
++                    continue;
++                };
++                let next = match ServerOptions::new()
++                    .max_instances(MAX_PIPE_INSTANCES)
++                    .create(&pipe_name)
++                {
++                    Ok(next) => next,
++                    Err(_error) => {
++                        accept_failed.cancel();
++                        accept_pending
++                            .lock()
++                            .expect("pending channels lock")
++                            .clear();
++                        break;
++                    }
++                };
++                server = next;
++                let pending = Arc::clone(&accept_pending);
++                connections.spawn(async move {
++                    let _permit = permit;
++                    // Invalid connections are untrusted; never log their payloads.
++                    let _ =
++                        admit(ChannelStream::Server(connected), &pending, max_frame, peer, open_timeout)
++                            .await;
++                });
++            }
++        });
++        Ok(Self {
++            // Named pipes need no filesystem directory; the random suffix
++            // keeps the name unguessable and the pipe's default DACL
++            // restricts it to the creating account.
++            directory: PathBuf::new(),
++            socket_path,
++            max_frame,
++            next_channel: AtomicU64::new(1),
++            pending,
++            accept_task,
++            failed,
++            handshake_budget,
++            measurements,
++            io_budget: Arc::new(Semaphore::new(limits.active_io)),
++            open_budget: Arc::new(Semaphore::new(limits.pending_opens)),
++            limits,
++        })
++    }
++
+     pub(crate) fn diagnostics(&self) -> ClientDiagnostics {
+         ClientDiagnostics {
+             active_io: self.limits.active_io - self.io_budget.available_permits(),
+@@ -551,7 +792,11 @@ impl Drop for ChannelListener {
+     fn drop(&mut self) {
+         self.accept_task.abort();
+         self.pending.lock().expect("pending channels lock").clear();
+-        let _ = fs::remove_dir_all(&self.directory);
++        // Windows listeners carry no directory; the pipe name dies with the
++        // last instance handle.
++        if !self.directory.as_os_str().is_empty() {
++            let _ = fs::remove_dir_all(&self.directory);
++        }
+     }
+ }
+ 
+@@ -604,26 +849,37 @@ impl Drop for ChannelReceiver {
+ }
+ 
+ async fn admit(
+-    stream: UnixStream,
++    stream: ChannelStream,
+     pending: &Mutex<HashMap<u64, Pending>>,
+     max_frame: u32,
+     peer: TrustedPeer,
+     open_timeout: Duration,
+ ) -> Result<()> {
+-    let credentials = stream
+-        .peer_cred()
+-        .map_err(|error| transport_error("reading data peer credentials", error))?;
+-    let allowed = match peer {
+-        TrustedPeer::Process(pid) => {
+-            credentials
+-                .pid()
+-                .and_then(|value| u32::try_from(value).ok())
+-                == Some(pid)
++    #[cfg(unix)]
++    {
++        let credentials = stream
++            .peer_cred()
++            .map_err(|error| transport_error("reading data peer credentials", error))?;
++        let allowed = match peer {
++            TrustedPeer::Process(pid) => {
++                credentials
++                    .pid()
++                    .and_then(|value| u32::try_from(value).ok())
++                    == Some(pid)
++            }
++            TrustedPeer::User(uid) => credentials.uid() == uid,
++        };
++        if !allowed {
++            return Err(Error::invalid_spec("peer", "unexpected data channel peer"));
+         }
+-        TrustedPeer::User(uid) => credentials.uid() == uid,
+-    };
+-    if !allowed {
+-        return Err(Error::invalid_spec("peer", "unexpected data channel peer"));
++    }
++    #[cfg(windows)]
++    {
++        // Named pipes expose no peer credentials without unsafe WinAPI
++        // impersonation, which this crate denies. The one-use token check
++        // below is the only authentication on Windows; see
++        // peer_identity_verifiable().
++        let _ = peer;
+     }
+     let mut channel = Channel::from_stream(stream, max_frame);
+     let opened = time::timeout(open_timeout, channel.reader.read())
+@@ -690,9 +946,7 @@ async fn admit(
+ 
+ /// The plugin side: opens the connection for one request's channel.
+ pub async fn open(transport: &DataTransport, request: &ChannelRequest) -> Result<Channel> {
+-    let stream = UnixStream::connect(&transport.socket_path)
+-        .await
+-        .map_err(|error| transport_error("connecting to the host data socket", error))?;
++    let stream = connect_transport(transport).await?;
+     let mut channel = Channel::from_stream(stream, transport.max_frame_bytes);
+     let payload = serde_json::to_vec(&OpenFrame {
+         request:     request.clone(),
+@@ -713,6 +967,41 @@ pub async fn open(transport: &DataTransport, request: &ChannelRequest) -> Result
+     Ok(channel)
+ }
+ 
++/// Connects to the host's data transport: a Unix socket on Unix, a named
++/// pipe on Windows.
++#[cfg(unix)]
++pub(crate) async fn connect_transport(transport: &DataTransport) -> Result<ChannelStream> {
++    UnixStream::connect(&transport.socket_path)
++        .await
++        .map_err(|error| transport_error("connecting to the host data socket", error))
++}
++
++#[cfg(windows)]
++pub(crate) async fn connect_transport(transport: &DataTransport) -> Result<ChannelStream> {
++    // The listener recreates its waiting pipe instance after each accepted
++    // connection; a client arriving inside that window gets ERROR_PIPE_BUSY
++    // (231). The window is microseconds, so retry briefly; any other error,
++    // including a missing pipe, is final.
++    const ERROR_PIPE_BUSY: i32 = 231;
++    const BUSY_RETRY_ATTEMPTS: u32 = 100;
++    let mut attempts = 0;
++    loop {
++        match ClientOptions::new().open(&transport.socket_path) {
++            Ok(client) => return Ok(ChannelStream::Client(client)),
++            Err(error)
++                if error.raw_os_error() == Some(ERROR_PIPE_BUSY)
++                    && attempts < BUSY_RETRY_ATTEMPTS =>
++            {
++                attempts += 1;
++                time::sleep(Duration::from_millis(10)).await;
++            }
++            Err(error) => {
++                return Err(transport_error("connecting to the host data pipe", error));
++            }
++        }
++    }
++}
++
+ /// Why [`write_with_progress`] stopped short. The caller names the
+ /// operation in the error it reports.
+ pub(crate) enum WriteStall {
+@@ -756,6 +1045,9 @@ fn random_token() -> String {
+ mod tests {
+     /// RLIMIT changes happen only in a dedicated subprocess, never in the
+     /// test runner or another concurrently running test's process.
++    /// Descriptor exhaustion is a Unix failure mode; named pipes have no
++    /// equivalent fd table.
++    #[cfg(unix)]
+     #[test]
+     fn descriptor_exhaustion_recovers_after_fd_pressure() {
+         use std::io::{BufRead as _, Write as _};
+@@ -975,11 +1267,7 @@ mod tests {
+         let (request, receiver) = listener.expect().expect("legitimate expectation");
+         let mut stalled = Vec::new();
+         for _ in 0..32 {
+-            stalled.push(
+-                UnixStream::connect(&transport.socket_path)
+-                    .await
+-                    .expect("connect"),
+-            );
++            stalled.push(connect_transport(&transport).await.expect("connect"));
+             assert!(listener.diagnostics().handshakes <= 2);
+             healthy
+                 .writer
+@@ -1067,9 +1355,7 @@ mod tests {
+             b'{',
+         ]];
+         for bytes in malformed {
+-            let mut socket = UnixStream::connect(&transport.socket_path)
+-                .await
+-                .expect("connect");
++            let mut socket = connect_transport(&transport).await.expect("connect");
+             socket.write_all(bytes).await.expect("malformed open");
+             let mut byte = [0];
+             let read = time::timeout(Duration::from_secs(1), socket.read(&mut byte))
+@@ -1134,8 +1420,10 @@ mod tests {
+ 
+     #[tokio::test]
+     async fn peer_identity_permissions_and_replayed_tokens_are_checked() {
++        #[cfg(unix)]
+         use std::os::unix::fs::PermissionsExt;
+         let listener = ChannelListener::bind().expect("bind");
++        #[cfg(unix)]
+         assert_eq!(
+             fs::metadata(&listener.directory)
+                 .expect("directory")
+@@ -1157,16 +1445,22 @@ mod tests {
+         drop(accepted);
+         drop(listener);
+         assert!(!directory.exists());
+-        let listener = ChannelListener::bind_with_limits(
+-            TransportLimits::default(),
+-            TrustedPeer::Process(u32::MAX),
+-        )
+-        .expect("bind");
+-        let (request, _receiver) = listener.expect().expect("admit");
+-        assert!(
+-            open(&listener.transport(), &request).await.is_err(),
+-            "unexpected process refused"
+-        );
++        // Peer-identity enforcement is Unix-only: named pipes expose no peer
++        // credentials (see peer_identity_verifiable), so an unexpected
++        // process is refused by the token check alone on Windows.
++        #[cfg(unix)]
++        {
++            let listener = ChannelListener::bind_with_limits(
++                TransportLimits::default(),
++                TrustedPeer::Process(u32::MAX),
++            )
++            .expect("bind");
++            let (request, _receiver) = listener.expect().expect("admit");
++            assert!(
++                open(&listener.transport(), &request).await.is_err(),
++                "unexpected process refused"
++            );
++        }
+     }
+ 
+     #[tokio::test]
+@@ -1187,6 +1481,9 @@ mod tests {
+         );
+     }
+ 
++    /// Unix socket paths have a length limit the test exhausts; named pipes
++    /// have no equivalent filesystem path limit.
++    #[cfg(unix)]
+     #[test]
+     fn failed_socket_binding_removes_the_private_directory() {
+         use std::process::Command;
+diff --git a/crates/sandbox-driver-protocol/src/client/exec.rs b/crates/sandbox-driver-protocol/src/client/exec.rs
+index f47cf17..67e5185 100644
+--- a/crates/sandbox-driver-protocol/src/client/exec.rs
++++ b/crates/sandbox-driver-protocol/src/client/exec.rs
+@@ -13,13 +13,13 @@ use sandbox_driver::{
+ };
+ use serde::Serialize;
+ use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+-use tokio::net::unix::OwnedWriteHalf;
+ use tokio::sync::{Mutex as AsyncMutex, OnceCell, OwnedSemaphorePermit};
+ use tokio::time;
+ use tokio_util::sync::CancellationToken;
+ use tokio_util::task::AbortOnDropHandle;
+ 
+ use super::Client;
++use crate::channel::platform::WriteHalf as ChannelWriteHalf;
+ use crate::channel::{self, Channel, ChannelReceiver, FrameKind, FrameWriter, WriteStall};
+ use crate::methods as m;
+ 
+@@ -138,7 +138,7 @@ async fn pump_exec_channel(
+ /// its input, which is not an error.
+ async fn feed_stdin_frames(
+     mut reader: StdinReader,
+-    mut writer: FrameWriter<OwnedWriteHalf>,
++    mut writer: FrameWriter<ChannelWriteHalf>,
+ ) -> Result<()> {
+     let mut buffer = vec![0; 32 * 1024];
+     loop {
+diff --git a/crates/sandbox-driver-protocol/src/client/mod.rs b/crates/sandbox-driver-protocol/src/client/mod.rs
+index 4f29868..21c9acf 100644
+--- a/crates/sandbox-driver-protocol/src/client/mod.rs
++++ b/crates/sandbox-driver-protocol/src/client/mod.rs
+@@ -735,7 +735,6 @@ mod tests {
+     #[tokio::test]
+     async fn cancellation_after_result_bounds_output_and_partial_eof_delivery() {
+         use tokio::io::split;
+-        use tokio::net::UnixStream;
+         for partial_eof in [false, true] {
+             let limits = TransportLimits {
+                 hard_cancel_drain_timeout: Duration::from_millis(100),
+@@ -752,7 +751,7 @@ mod tests {
+             let transport = listener.transport();
+             let client = Client::start(reader, writer, listener, limits);
+             let (request, receiver) = client.listener.expect().expect("admitted");
+-            let mut peer = UnixStream::connect(&transport.socket_path)
++            let mut peer = channel::connect_transport(&transport)
+                 .await
+                 .expect("socket");
+             FrameWriter::new(&mut peer, transport.max_frame_bytes)
+diff --git a/crates/sandbox-driver-protocol/src/client/pty.rs b/crates/sandbox-driver-protocol/src/client/pty.rs
+index 7029e16..f213426 100644
+--- a/crates/sandbox-driver-protocol/src/client/pty.rs
++++ b/crates/sandbox-driver-protocol/src/client/pty.rs
+@@ -7,11 +7,11 @@ use async_trait::async_trait;
+ use sandbox_driver::{
+     Error, IncompleteOperation, Pty, PtyOptions, PtySession, PtySize, Result, SandboxId,
+ };
+-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+ use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit};
+ use tokio::time;
+ 
+ use super::Client;
++use crate::channel::platform::{ReadHalf as ChannelReadHalf, WriteHalf as ChannelWriteHalf};
+ use crate::channel::{Channel, FrameKind, FrameReader, FrameWriter};
+ use crate::methods as m;
+ 
+@@ -52,8 +52,8 @@ struct RemotePtySession {
+     closed: AtomicBool,
+     client: Arc<Client>,
+     pty_id: String,
+-    reader: AsyncMutex<Option<FrameReader<OwnedReadHalf>>>,
+-    writer: AsyncMutex<Option<FrameWriter<OwnedWriteHalf>>>,
++    reader: AsyncMutex<Option<FrameReader<ChannelReadHalf>>>,
++    writer: AsyncMutex<Option<FrameWriter<ChannelWriteHalf>>>,
+ }
+ 
+ impl Drop for RemotePtySession {
+diff --git a/crates/sandbox-driver-protocol/src/server/exec.rs b/crates/sandbox-driver-protocol/src/server/exec.rs
+index d366df0..3291102 100644
+--- a/crates/sandbox-driver-protocol/src/server/exec.rs
++++ b/crates/sandbox-driver-protocol/src/server/exec.rs
+@@ -12,17 +12,17 @@ use sandbox_driver::{
+ };
+ use serde_json::Value;
+ use tokio::io::{AsyncWriteExt, duplex};
+-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+ use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit};
+ use tokio::task::JoinHandle;
+ use tokio_util::sync::CancellationToken;
+ use tokio_util::task::AbortOnDropHandle;
+ 
+ use super::{DispatchError, ServerState, parse, to_value};
++use crate::channel::platform::{ReadHalf as ChannelReadHalf, WriteHalf as ChannelWriteHalf};
+ use crate::channel::{Channel, ChannelRequest, FrameKind, FrameReader, FrameWriter};
+ use crate::methods as m;
+ 
+-pub(super) type SharedWriter = Arc<AsyncMutex<FrameWriter<OwnedWriteHalf>>>;
++pub(super) type SharedWriter = Arc<AsyncMutex<FrameWriter<ChannelWriteHalf>>>;
+ 
+ /// Bytes an exec's sink has written to its data channel, per stream.
+ #[derive(Default)]
+@@ -69,7 +69,7 @@ pub(super) async fn finish_channel(writer: &SharedWriter) -> Result<()> {
+ /// Pumps the host's `Stdin` frames into `sink` until its `Eof`. The
+ /// duplex's writer half closing is the command's end-of-file.
+ fn pump_stdin_frames(
+-    mut reader: FrameReader<OwnedReadHalf>,
++    mut reader: FrameReader<ChannelReadHalf>,
+     kill: CancellationToken,
+     input_error: Arc<Mutex<Option<Error>>>,
+ ) -> (StdinSource, JoinHandle<()>) {
+@@ -107,7 +107,7 @@ fn pump_stdin_frames(
+ 
+ /// Reads the host's `Stdin` frames to `Eof` and returns the bytes.
+ pub(super) async fn collect_stdin_frames(
+-    reader: &mut FrameReader<OwnedReadHalf>,
++    reader: &mut FrameReader<ChannelReadHalf>,
+     max: usize,
+ ) -> Result<Vec<u8>> {
+     let mut content = Vec::new();
+diff --git a/crates/sandbox-driver-protocol/src/server/fs.rs b/crates/sandbox-driver-protocol/src/server/fs.rs
+index f6d0ad2..1e5ee10 100644
+--- a/crates/sandbox-driver-protocol/src/server/fs.rs
++++ b/crates/sandbox-driver-protocol/src/server/fs.rs
+@@ -6,11 +6,11 @@ use std::sync::Arc;
+ use sandbox_driver::{Error, Filesystem, Result};
+ use serde_json::Value;
+ use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, duplex};
+-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+ use tokio::sync::OwnedSemaphorePermit;
+ 
+ use super::exec::collect_stdin_frames;
+ use super::{DispatchError, ServerState, parse, to_value};
++use crate::channel::platform::{ReadHalf as ChannelReadHalf, WriteHalf as ChannelWriteHalf};
+ use crate::channel::{FrameKind, FrameReader, FrameWriter};
+ use crate::methods as m;
+ 
+@@ -19,7 +19,7 @@ use crate::methods as m;
+ async fn send_file(
+     fs: &dyn Filesystem,
+     path: &str,
+-    writer: &mut FrameWriter<OwnedWriteHalf>,
++    writer: &mut FrameWriter<ChannelWriteHalf>,
+ ) -> Result<()> {
+     let (mut pipe_writer, mut pipe_reader) = duplex(64 * 1024);
+     let produce = async move {
+@@ -47,7 +47,7 @@ async fn send_file(
+ }
+ 
+ async fn receive_file(
+-    reader: &mut FrameReader<OwnedReadHalf>,
++    reader: &mut FrameReader<ChannelReadHalf>,
+     output: &mut (dyn AsyncWrite + Unpin + Send),
+     length: u64,
+ ) -> Result<()> {
+@@ -88,7 +88,7 @@ async fn receive_file(
+ async fn write_file(
+     fs: &dyn Filesystem,
+     path: &str,
+-    reader: &mut FrameReader<OwnedReadHalf>,
++    reader: &mut FrameReader<ChannelReadHalf>,
+     length: u64,
+ ) -> Result<()> {
+     let (mut pipe_writer, mut pipe_reader) = duplex(64 * 1024);
+@@ -237,7 +237,10 @@ pub(super) async fn dispatch(
+     }
+ }
+ 
+-#[cfg(test)]
++/// Unix socket pairs stand in for a connected channel here; the content
++/// length rules they exercise are transport-independent, but the pair
++/// itself is Unix-only.
++#[cfg(all(test, unix))]
+ mod file_transfer_tests {
+     use tokio::net::UnixStream;
+ 
+-- 
+2.56.1.windows.2
+

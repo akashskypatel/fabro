@@ -1,0 +1,153 @@
+From d2b09f00fd3440ef19f955e1f4598c43385149a9 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Fri, 18 Dec 2026 19:39:47 -0800
+Subject: [PATCH 4/9] Port the host runtime's owner lock and hostname to
+ Windows
+
+runtime.rs imported nix unconditionally while its Cargo.toml gates nix to cfg(unix), so the crate did not compile for x86_64-pc-windows-msvc (3x E0433). The unix bodies are unchanged: the nix imports, the Flock owner guard, the foreign_owner EWOULDBLOCK probe, and the gethostname fallback are all cfg(unix) verbatim. Windows equivalents: the owner lock uses fs2 (LockFileEx, lock lives as long as the File handle, so _owner holds the file itself; shared probe fails against a live exclusive owner exactly as EWOULDBLOCK does on unix), and the hostname falls back to COMPUTERNAME since std has no gethostname there and the machine-id files never exist. fs2 = 0.4 is added to the workspace dependencies and to sandbox-driver-host - the one new dependency in this port; it is already in Fabro's own lock. No unsafe, no wire-format change.
+---
+ Cargo.toml                                |  1 +
+ crates/sandbox-driver-host/Cargo.toml     |  1 +
+ crates/sandbox-driver-host/src/runtime.rs | 54 ++++++++++++++++++++++-
+ 3 files changed, 54 insertions(+), 2 deletions(-)
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 1c03582..4d1d646 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -17,6 +17,7 @@ clap = { version = "=4.5.47", features = ["derive"] }
+ daytona-api-client = { git = "https://github.com/brynary/daytona-sdk-rust", branch = "main", package = "daytona-api-client" }
+ daytona-sdk = { git = "https://github.com/brynary/daytona-sdk-rust", branch = "main", package = "daytona-sdk" }
+ futures-util = "0.3"
++fs2 = "0.4"
+ globset = "0.4"
+ http = "1"
+ humantime = "2"
+diff --git a/crates/sandbox-driver-host/Cargo.toml b/crates/sandbox-driver-host/Cargo.toml
+index 557f5dc..0b3a01f 100644
+--- a/crates/sandbox-driver-host/Cargo.toml
++++ b/crates/sandbox-driver-host/Cargo.toml
+@@ -16,6 +16,7 @@ workspace = true
+ [dependencies]
+ anyhow.workspace = true
+ async-trait.workspace = true
++fs2.workspace = true
+ sandbox-driver.workspace = true
+ sandbox-driver-protocol = { path = "../sandbox-driver-protocol" }
+ serde.workspace = true
+diff --git a/crates/sandbox-driver-host/src/runtime.rs b/crates/sandbox-driver-host/src/runtime.rs
+index 98fc446..4417cd7 100644
+--- a/crates/sandbox-driver-host/src/runtime.rs
++++ b/crates/sandbox-driver-host/src/runtime.rs
+@@ -11,9 +11,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
+ use std::time::Duration;
+ 
+ use async_trait::async_trait;
++#[cfg(unix)]
+ use nix::errno::Errno;
++#[cfg(unix)]
+ use nix::fcntl::{Flock, FlockArg};
++#[cfg(unix)]
+ use nix::unistd::gethostname;
++#[cfg(windows)]
++use fs2::FileExt;
+ use sandbox_driver::contract::{
+     AccessScope, Activation, ByteStream, CapabilitySet, Descriptor, Durability, Error,
+     ExecControls, ExecOutcome, ExecSpec, Expose, Exposure, FileEntry, FileRange, Files, Health,
+@@ -126,8 +131,13 @@ struct HostRuntime {
+     sequence:   AtomicU64,
+     owned:      Mutex<BTreeMap<SandboxId, Arc<Owned>>>,
+     /// Held for the instance's life; another instance tests it to tell a
+-    /// live owner (`Busy`) from one that is gone (`Unavailable`).
++    /// live owner (`Busy`) from one that is gone (`Unavailable`). Unix uses
++    /// an flock guard; Windows uses the locked file handle itself (fs2's
++    /// LockFileEx lock lives as long as the handle).
++    #[cfg(unix)]
+     _owner:     Flock<File>,
++    #[cfg(windows)]
++    _owner:     File,
+ }
+ 
+ const ID_PREFIX: &str = "host-";
+@@ -149,8 +159,15 @@ impl HostRuntime {
+             .write(true)
+             .open(provider.root.join(OWNER_LOCK))
+             .map_err(|error| unavailable(&error.to_string()))?;
++        #[cfg(unix)]
+         let owner = Flock::lock(file, FlockArg::LockExclusiveNonblock)
+             .map_err(|_| unavailable("the Host instance could not lock its registry"))?;
++        #[cfg(windows)]
++        let owner = {
++            file.try_lock_exclusive()
++                .map_err(|_| unavailable("the Host instance could not lock its registry"))?;
++            file
++        };
+         Ok(Self {
+             entry,
+             provider,
+@@ -607,7 +624,7 @@ fn machine_namespace() -> NamespaceId {
+         .find_map(|path| fs::read_to_string(path).ok())
+         .map(|id| id.trim().to_owned())
+         .filter(|id| !id.is_empty())
+-        .or_else(|| gethostname().ok().and_then(|name| name.into_string().ok()))
++        .or_else(hostname)
+         .unwrap_or_else(|| "unknown".into());
+     let machine: String = machine
+         .chars()
+@@ -617,6 +634,19 @@ fn machine_namespace() -> NamespaceId {
+     NamespaceId::try_new(format!("host:{machine}")).expect("sanitized namespace is valid")
+ }
+ 
++#[cfg(unix)]
++fn hostname() -> Option<String> {
++    gethostname().ok().and_then(|name| name.into_string().ok())
++}
++
++#[cfg(windows)]
++fn hostname() -> Option<String> {
++    // std exposes no gethostname on Windows; COMPUTERNAME is the host name
++    // the system gives every process. The machine-id files above never
++    // exist there, so this is the identity Windows always lands on.
++    std::env::var("COMPUTERNAME").ok()
++}
++
+ /// The generation an id names, when it has this provider's id shape.
+ fn generation_of(id: &SandboxId) -> Option<&str> {
+     let (generation, sequence) = id
+@@ -631,6 +661,7 @@ fn generation_of(id: &SandboxId) -> Option<&str> {
+ 
+ /// Another instance's sandbox. Its liveness is visible through the lock it
+ /// holds; this instance never takes the sandbox over either way.
++#[cfg(unix)]
+ fn foreign_owner(generation: &str) -> Error {
+     let lock = temporary_root(generation).join(OWNER_LOCK);
+     let live = File::open(lock).is_ok_and(|file| {
+@@ -651,6 +682,25 @@ fn foreign_owner(generation: &str) -> Error {
+     }
+ }
+ 
++#[cfg(windows)]
++fn foreign_owner(generation: &str) -> Error {
++    let lock = temporary_root(generation).join(OWNER_LOCK);
++    // A live owner holds the exclusive LockFileEx lock, so the shared
++    // probe fails; a dead owner's lock died with its handle and the probe
++    // succeeds. fs2 releases the probe lock when the file drops.
++    let live = File::open(lock).is_ok_and(|file| file.try_lock_shared().is_err());
++    if live {
++        Error::Busy {
++            message: "the sandbox is owned by another live Host instance".into(),
++        }
++    } else {
++        unavailable(
++            "the Host instance that owned this sandbox cannot be reached; it is not \
++             reattachable",
++        )
++    }
++}
++
+ fn not_found(id: &SandboxId) -> Error {
+     Error::NotFound {
+         resource: "sandbox".into(),
+-- 
+2.56.1.windows.2
+

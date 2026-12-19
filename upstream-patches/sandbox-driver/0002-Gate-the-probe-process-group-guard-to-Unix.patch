@@ -1,0 +1,44 @@
+From 63411a738d71184d37fb2ba9b64661d48e357766 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Fri, 18 Dec 2026 19:36:54 -0800
+Subject: [PATCH 2/9] Gate the probe process-group guard to Unix
+
+ProcessGroup(u32) kept its field unread on Windows (only cfg(unix) read it), so the crate emitted a dead_code warning there - a build failure under CI's clippy -D warnings. The struct, its Drop, and the guard binding are now cfg(unix); the probe child itself is still killed by kill_on_drop on Windows. Windows has no safe group-kill (job objects need unsafe FFI), which the comment states rather than faking.
+---
+ crates/sandbox-driver-protocol/src/metadata.rs | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/crates/sandbox-driver-protocol/src/metadata.rs b/crates/sandbox-driver-protocol/src/metadata.rs
+index 5ac2930..bc83d39 100644
+--- a/crates/sandbox-driver-protocol/src/metadata.rs
++++ b/crates/sandbox-driver-protocol/src/metadata.rs
+@@ -305,6 +305,9 @@ async fn probe(
+         .map_err(|_| unavailable(entry, "cannot start plugin metadata probe"))?;
+     // Descendants may hold the pipes after the probe itself exits. Dropping
+     // the guard (on return, timeout or cancellation) kills the whole group.
++    // Windows has no safe group-kill (job objects need unsafe FFI); the
++    // probe child itself is still killed by kill_on_drop above.
++    #[cfg(unix)]
+     let _group = child.id().map(ProcessGroup);
+     let stdout = child.stdout.take().expect("stdout was piped");
+     let stderr = child.stderr.take().expect("stderr was piped");
+@@ -343,11 +346,15 @@ async fn probe(
+ }
+ 
+ /// Kills a probe's process group, including descendants that outlive it.
++/// Unix-only: Windows has no safe group-kill equivalent (job objects need
++/// unsafe FFI), so the guard does not exist there; the probe child itself
++/// is killed by `kill_on_drop`.
++#[cfg(unix)]
+ struct ProcessGroup(u32);
+ 
++#[cfg(unix)]
+ impl Drop for ProcessGroup {
+     fn drop(&mut self) {
+-        #[cfg(unix)]
+         if let Ok(pid) = i32::try_from(self.0) {
+             // ESRCH (already gone) is the common, successful case.
+             let _ = killpg(Pid::from_raw(pid), Signal::SIGKILL);
+-- 
+2.56.1.windows.2
+

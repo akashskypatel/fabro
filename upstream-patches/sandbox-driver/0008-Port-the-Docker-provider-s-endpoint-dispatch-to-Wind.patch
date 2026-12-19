@@ -1,0 +1,112 @@
+From 0cab120cabbedfb5db5825e19e9d41bdb17707d1 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Fri, 18 Dec 2026 20:03:25 -0800
+Subject: [PATCH 8/9] Port the Docker provider's endpoint dispatch to Windows
+ named pipes
+
+runtime.rs dispatched every endpoint through bollard's connect_with_unix, which is cfg(unix)-gated, so the crate did not compile for x86_64-pc-windows-msvc (E0599 at the connect site). The unix dispatch is unchanged under cfg(unix). Windows gains: DEFAULT_HOST is Docker Desktop's npipe:////./pipe/docker_engine instead of a unix path reinterpreted on Windows; npipe:// dispatches to connect_with_named_pipe (bollard's pipe feature is on by default); tcp:// and http:// keep connect_with_http. A unix:// endpoint on Windows, and any unknown scheme, fail with InvalidConfig naming the scheme and what Windows supports - never a silent fallback. The config schema's host property is platform-split too: its pattern is enforced at admission (Schemas::config validates against config_schema), so Windows must advertise and accept npipe:// or the endpoint would be rejected before activation. No unsafe, no wire-format change; Linux compile-verification can only happen in CI.
+---
+ crates/sandbox-driver-docker/src/runtime.rs | 58 ++++++++++++++++++---
+ 1 file changed, 52 insertions(+), 6 deletions(-)
+
+diff --git a/crates/sandbox-driver-docker/src/runtime.rs b/crates/sandbox-driver-docker/src/runtime.rs
+index a5a8f50..2aecc58 100644
+--- a/crates/sandbox-driver-docker/src/runtime.rs
++++ b/crates/sandbox-driver-docker/src/runtime.rs
+@@ -57,8 +57,14 @@ const REQUEST_TIMEOUT_SECS: u64 = 120;
+ /// report its container run over before the command's own outcome stands.
+ const RUN_END_WAIT: Duration = Duration::from_secs(2);
+ const RUN_END_POLL: Duration = Duration::from_millis(100);
+-/// The daemon a provider entry reaches when its config names none.
++/// The daemon a provider entry reaches when its config names none. Unix uses
++/// the socket Docker installs by default; Windows uses Docker Desktop's named
++/// pipe, so the default is platform-appropriate rather than reinterpreting a
++/// unix path on Windows.
++#[cfg(unix)]
+ const DEFAULT_HOST: &str = "unix:///var/run/docker.sock";
++#[cfg(windows)]
++const DEFAULT_HOST: &str = "npipe:////./pipe/docker_engine";
+ 
+ /// The built-in Docker provider factory.
+ #[derive(Clone, Copy, Debug, Default)]
+@@ -82,11 +88,7 @@ impl DockerFactory {
+                 "type": "object",
+                 "additionalProperties": false,
+                 "properties": {
+-                    "host": {
+-                        "description": "The daemon endpoint: unix:///path, tcp://host:port or http://host:port. Defaults to unix:///var/run/docker.sock.",
+-                        "type": "string",
+-                        "pattern": "^(unix|tcp|http)://.+",
+-                    },
++                    "host": host_property(),
+                 },
+             })),
+             spec_schema:   Some(schema(spec::spec_schema())),
+@@ -99,6 +101,27 @@ fn schema(value: serde_json::Value) -> JsonSchema {
+     serde_json::from_value(value).expect("constant schema is an object")
+ }
+ 
++/// The `host` property of the config schema. The endpoint schemes and the
++/// default are platform-specific, and the pattern is enforced at admission, so
++/// Windows must advertise and accept `npipe://` rather than the unix socket.
++#[cfg(unix)]
++fn host_property() -> serde_json::Value {
++    serde_json::json!({
++        "description": "The daemon endpoint: unix:///path, tcp://host:port or http://host:port. Defaults to unix:///var/run/docker.sock.",
++        "type": "string",
++        "pattern": "^(unix|tcp|http)://.+",
++    })
++}
++
++#[cfg(windows)]
++fn host_property() -> serde_json::Value {
++    serde_json::json!({
++        "description": "The daemon endpoint: npipe:////./pipe/docker_engine (Docker Desktop), tcp://host:port or http://host:port. Defaults to npipe:////./pipe/docker_engine.",
++        "type": "string",
++        "pattern": "^(npipe|tcp|http)://.+",
++    })
++}
++
+ #[async_trait]
+ impl ProviderFactory for DockerFactory {
+     async fn discover(&self, _: &PluginLocation) -> Result<ProviderSchemas, ContractError> {
+@@ -119,6 +142,7 @@ impl ProviderFactory for DockerFactory {
+         ))
+         .map_err(|error| invalid("config", error.to_string()))?;
+         let host = config.host.as_deref().unwrap_or(DEFAULT_HOST);
++        #[cfg(unix)]
+         let (docker, local) = if host.starts_with("unix://") {
+             let docker = Docker::connect_with_unix(host, REQUEST_TIMEOUT_SECS, API_DEFAULT_VERSION);
+             (docker, true)
+@@ -131,6 +155,28 @@ impl ProviderFactory for DockerFactory {
+                 "expected a unix://, tcp:// or http:// endpoint".to_owned(),
+             ));
+         };
++        #[cfg(windows)]
++        let (docker, local) = if host.starts_with("npipe://") {
++            let docker =
++                Docker::connect_with_named_pipe(host, REQUEST_TIMEOUT_SECS, API_DEFAULT_VERSION);
++            (docker, true)
++        } else if host.starts_with("tcp://") || host.starts_with("http://") {
++            let docker = Docker::connect_with_http(host, REQUEST_TIMEOUT_SECS, API_DEFAULT_VERSION);
++            (docker, false)
++        } else if host.starts_with("unix://") {
++            return Err(invalid(
++                "config.host",
++                "unix:// docker endpoints are not supported on Windows; use \
++                 npipe:////./pipe/docker_engine (Docker Desktop), tcp://host:port, or \
++                 http://host:port"
++                    .to_owned(),
++            ));
++        } else {
++            return Err(invalid(
++                "config.host",
++                "expected a npipe://, tcp:// or http:// endpoint on Windows".to_owned(),
++            ));
++        };
+         let docker = docker.map_err(|error| invalid("config.host", error.to_string()))?;
+         Ok(Arc::new(DockerRuntime {
+             entry: activation.name,
+-- 
+2.56.1.windows.2
+
