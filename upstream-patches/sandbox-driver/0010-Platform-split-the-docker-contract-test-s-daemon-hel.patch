@@ -1,0 +1,35 @@
+From 0a87521aa5a511624fee8bba296ed6ec38e6224c Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Fri, 18 Dec 2026 20:41:21 -0800
+Subject: [PATCH 10/10] Platform-split the docker contract test's daemon helper
+
+tests/contract.rs connected through bollard's connect_with_unix('/var/run/docker.sock') ungated, so the test target did not compile for x86_64-pc-windows-msvc (E0599) and the whole docker test suite was unreachable. The helper now picks the endpoint per platform: unix keeps the socket, Windows uses Docker Desktop's //./pipe/docker_engine via connect_with_named_pipe. The suite's tests are #[ignore] (require a live daemon) but must compile; with this, cargo test -p sandbox-driver-docker runs 81 tests green on Windows, including docker_provider_passes_conformance_over_the_wire against the live daemon.
+---
+ crates/sandbox-driver-docker/tests/contract.rs | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/crates/sandbox-driver-docker/tests/contract.rs b/crates/sandbox-driver-docker/tests/contract.rs
+index 71a6f9b..e11d827 100644
+--- a/crates/sandbox-driver-docker/tests/contract.rs
++++ b/crates/sandbox-driver-docker/tests/contract.rs
+@@ -66,8 +66,15 @@ fn catalog(environments: BTreeMap<&str, SandboxSpec>) -> Sandboxes {
+ /// The daemon the factory connects to by default, whatever `DOCKER_HOST`
+ /// says, so leftover checks look where the runtime worked.
+ fn daemon() -> Docker {
+-    Docker::connect_with_unix("/var/run/docker.sock", 120, bollard::API_DEFAULT_VERSION)
+-        .expect("docker")
++    #[cfg(unix)]
++    let docker = Docker::connect_with_unix("/var/run/docker.sock", 120, bollard::API_DEFAULT_VERSION);
++    #[cfg(windows)]
++    let docker = Docker::connect_with_named_pipe(
++        "//./pipe/docker_engine",
++        120,
++        bollard::API_DEFAULT_VERSION,
++    );
++    docker.expect("docker")
+ }
+ 
+ fn workload() -> SandboxSpec {
+-- 
+2.56.1.windows.2
+

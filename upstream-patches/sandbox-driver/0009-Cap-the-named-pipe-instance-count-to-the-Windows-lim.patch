@@ -1,7 +1,7 @@
 From 201d391b5285c552a5a098feb6ae8d3898147f3d Mon Sep 17 00:00:00 2001
 From: akashskypatel <akashskypatel@gmail.com>
 Date: Fri, 18 Dec 2026 20:23:30 -0800
-Subject: [PATCH 9/9] Cap the named-pipe instance count to the Windows limit
+Subject: [PATCH 09/10] Cap the named-pipe instance count to the Windows limit
 
 MAX_PIPE_INSTANCES was 2048, tied to the provider_requests budget, but Windows caps named-pipe instances: tokio's ServerOptions::max_instances asserts instances < 255 (max 254; the OS default PIPE_UNLIMITED_INSTANCES is 255), so every Windows bind panicked with 'cannot specify more than 254 instances' and 14 of 31 lib tests failed. Instances also are not the multiplexed request budget - one instance per live channel - so tracking provider_requests was the wrong axis. Set to 254 (the max tokio accepts), consistent across the initial bind and both accept-loop recreations, and correct the two comments that claimed the cap tracks the open budgets: it now bounds concurrent channels at the OS cap, and an open arriving with every instance held gets ERROR_PIPE_BUSY and is retried. With this, the lib suite goes 17/31 -> 30/31.
 ---

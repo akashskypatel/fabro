@@ -1,7 +1,7 @@
 From 0cab120cabbedfb5db5825e19e9d41bdb17707d1 Mon Sep 17 00:00:00 2001
 From: akashskypatel <akashskypatel@gmail.com>
 Date: Fri, 18 Dec 2026 20:03:25 -0800
-Subject: [PATCH 8/9] Port the Docker provider's endpoint dispatch to Windows
+Subject: [PATCH 08/10] Port the Docker provider's endpoint dispatch to Windows
  named pipes
 
 runtime.rs dispatched every endpoint through bollard's connect_with_unix, which is cfg(unix)-gated, so the crate did not compile for x86_64-pc-windows-msvc (E0599 at the connect site). The unix dispatch is unchanged under cfg(unix). Windows gains: DEFAULT_HOST is Docker Desktop's npipe:////./pipe/docker_engine instead of a unix path reinterpreted on Windows; npipe:// dispatches to connect_with_named_pipe (bollard's pipe feature is on by default); tcp:// and http:// keep connect_with_http. A unix:// endpoint on Windows, and any unknown scheme, fail with InvalidConfig naming the scheme and what Windows supports - never a silent fallback. The config schema's host property is platform-split too: its pattern is enforced at admission (Schemas::config validates against config_schema), so Windows must advertise and accept npipe:// or the endpoint would be rejected before activation. No unsafe, no wire-format change; Linux compile-verification can only happen in CI.
