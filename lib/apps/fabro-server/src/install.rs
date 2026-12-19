@@ -39,7 +39,9 @@ use object_store::aws::resolve_bucket_region;
 use object_store::path::Path as ObjectStorePath;
 use object_store::{ClientOptions, RetryConfig};
 use serde::{Deserialize, Serialize};
-use tokio::net::{TcpListener, UnixListener};
+use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::net::UnixListener;
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 use tower::service_fn;
@@ -721,6 +723,7 @@ where
     on_ready(&bind)?;
 
     match bound_listener.listener {
+        #[cfg(unix)]
         BoundInstallListener::Unix(listener) => {
             axum::serve(listener, router)
                 .with_graceful_shutdown(wait_for_shutdown(shutdown_rx.clone()))
@@ -2260,6 +2263,7 @@ struct InstallListener {
 }
 
 enum BoundInstallListener {
+    #[cfg(unix)]
     Unix(UnixListener),
     Tcp(TcpListener),
 }
@@ -2267,14 +2271,29 @@ enum BoundInstallListener {
 async fn bind_install_listener(requested: &BindRequest) -> anyhow::Result<InstallListener> {
     match requested {
         BindRequest::Unix(path) => {
-            if path.exists() {
-                std::fs::remove_file(path)?;
+            // W-A1c: the local server transport is Unix-socket-only today. On
+            // non-POSIX builds this arm refuses loudly instead of binding, so
+            // the install listener cannot run until W-A1c lands a Windows local
+            // transport (TCP loopback + secret-file bearer, or named pipes).
+            #[cfg(unix)]
+            {
+                if path.exists() {
+                    std::fs::remove_file(path)?;
+                }
+                let listener = UnixListener::bind(path)?;
+                Ok(InstallListener {
+                    listener: BoundInstallListener::Unix(listener),
+                    bind:     Bind::Unix(path.clone()),
+                })
             }
-            let listener = UnixListener::bind(path)?;
-            Ok(InstallListener {
-                listener: BoundInstallListener::Unix(listener),
-                bind:     Bind::Unix(path.clone()),
-            })
+            #[cfg(not(unix))]
+            {
+                let _ = path;
+                bail!(
+                    "the local server transport on Windows is not implemented yet (W-A1c): \
+                     fabro's server listens on a Unix domain socket, which does not exist on Windows"
+                );
+            }
         }
         BindRequest::Tcp(address) => {
             let listener = TcpListener::bind(address).await?;

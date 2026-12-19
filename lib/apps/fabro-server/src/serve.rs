@@ -24,7 +24,9 @@ use object_store::client::{HttpClient, HttpConnector};
 use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
 use object_store::{ClientOptions, ObjectStore, RetryConfig};
-use tokio::net::{TcpListener, UnixListener};
+use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::net::UnixListener;
 use tokio::task::JoinHandle;
 use tokio::time::{interval, sleep};
 use tokio_util::sync::CancellationToken;
@@ -892,6 +894,7 @@ where
     let cleanup_handle = spawn_shutdown_orchestrator(shutdown.clone(), Arc::clone(&state));
 
     let serve_result = match bound_listener.listener {
+        #[cfg(unix)]
         BoundListener::Unix(listener) => {
             announce_server_ready(&bind_addr, styles);
             serve_until_shutdown(
@@ -954,6 +957,7 @@ struct BoundServerListener {
 }
 
 enum BoundListener {
+    #[cfg(unix)]
     Unix(UnixListener),
     Tcp(TcpListener),
 }
@@ -961,18 +965,33 @@ enum BoundListener {
 async fn bind_listener(requested: &BindRequest) -> anyhow::Result<BoundServerListener> {
     match requested {
         BindRequest::Unix(path) => {
-            if path.exists() {
-                std::fs::remove_file(path)
-                    .with_context(|| format!("removing stale unix socket {}", path.display()))?;
-            }
+            // W-A1c: the local server transport is Unix-socket-only today. On
+            // non-POSIX builds this arm refuses loudly instead of binding, so
+            // `fabro server start` cannot run until W-A1c lands a Windows local
+            // transport (TCP loopback + secret-file bearer, or named pipes).
+            #[cfg(unix)]
+            {
+                if path.exists() {
+                    std::fs::remove_file(path)
+                        .with_context(|| format!("removing stale unix socket {}", path.display()))?;
+                }
 
-            let listener = UnixListener::bind(path)
-                .with_context(|| format!("binding unix socket {}", path.display()))?;
-            Ok(BoundServerListener {
-                listener: BoundListener::Unix(listener),
-                bind: Bind::Unix(path.clone()),
-                used_random_port_fallback: false,
-            })
+                let listener = UnixListener::bind(path)
+                    .with_context(|| format!("binding unix socket {}", path.display()))?;
+                Ok(BoundServerListener {
+                    listener: BoundListener::Unix(listener),
+                    bind: Bind::Unix(path.clone()),
+                    used_random_port_fallback: false,
+                })
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = path;
+                bail!(
+                    "the local server transport on Windows is not implemented yet (W-A1c): \
+                     fabro's server listens on a Unix domain socket, which does not exist on Windows"
+                );
+            }
         }
         BindRequest::Tcp(addr) => {
             let listener = TcpListener::bind(addr).await?;
