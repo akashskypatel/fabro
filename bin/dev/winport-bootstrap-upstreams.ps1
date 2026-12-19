@@ -19,7 +19,8 @@ $forks = Join-Path $root "upstream-forks"
 
 $upstreams = @(
   @{ name = "petri";          url = "https://github.com/lithoscomputer/petri";          rev = "6953f64718626bade77fe01238e3af5fce58494e" },
-  @{ name = "sandbox-driver"; url = "https://github.com/lithoscomputer/sandbox-driver"; rev = "2eb27bb8fd9bfbfb5f49bce8be419fe0eb1aa2c7" }
+  @{ name = "sandbox-driver"; url = "https://github.com/lithoscomputer/sandbox-driver"; rev = "2eb27bb8fd9bfbfb5f49bce8be419fe0eb1aa2c7" },
+  @{ name = "graphviz-sys";   url = "https://github.com/fabro-sh/graphviz-sys";         rev = "2b8248bab1c822715a0805385208e1d0d98d23d9" }
 )
 
 foreach ($u in $upstreams) {

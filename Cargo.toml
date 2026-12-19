@@ -234,3 +234,6 @@ opt-level = 2
   sandbox-driver-host = { path = "upstream-forks/sandbox-driver/crates/sandbox-driver-host" }
   sandbox-driver-protocol = { path = "upstream-forks/sandbox-driver/crates/sandbox-driver-protocol" }
   sandbox-driver-testing = { path = "upstream-forks/sandbox-driver/crates/sandbox-driver-testing" }
+
+[patch."https://github.com/fabro-sh/graphviz-sys"]
+  graphviz-sys = { path = "upstream-forks/graphviz-sys" }
