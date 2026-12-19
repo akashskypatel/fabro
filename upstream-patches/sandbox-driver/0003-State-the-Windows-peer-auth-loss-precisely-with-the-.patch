@@ -1,7 +1,7 @@
 From 2fc89a669efc0ffcafdcd1c61cb6697c4eb90ec1 Mon Sep 17 00:00:00 2001
 From: akashskypatel <akashskypatel@gmail.com>
 Date: Fri, 18 Dec 2026 19:36:58 -0800
-Subject: [PATCH 03/10] State the Windows peer-auth loss precisely, with the
+Subject: [PATCH 03/11] State the Windows peer-auth loss precisely, with the
  probed DACL
 
 The bind-time warn now names what is lost (the TrustedPeer PID pin) and what is still enforced (the one-use random token handshake). The doc comment records the probed default pipe DACL: creating account, SYSTEM and Administrators get full access; Everyone and Anonymous Logon get file-read. A read-only peer cannot write the Open frame, so it cannot authenticate or receive channel data, but it can occupy a waiting connection instance - an availability exposure bounded by the open retry and timeouts. The admit Windows comment carries the same fact.

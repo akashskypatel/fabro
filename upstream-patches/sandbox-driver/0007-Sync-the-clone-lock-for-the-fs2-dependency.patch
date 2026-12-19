@@ -1,7 +1,7 @@
 From 5aef9fa72bfc0972788577061acc6aa390027ea8 Mon Sep 17 00:00:00 2001
 From: akashskypatel <akashskypatel@gmail.com>
 Date: Fri, 18 Dec 2026 19:57:31 -0800
-Subject: [PATCH 07/10] Sync the clone lock for the fs2 dependency
+Subject: [PATCH 07/11] Sync the clone lock for the fs2 dependency
 
 cargo metadata inside the clone resolves fs2 0.4.3 (the same version Fabro's lock already carries) and adds the sandbox-driver-host edge. Keeps the clone self-consistent for standalone builds; Fabro's own resolution is unaffected.
 ---
