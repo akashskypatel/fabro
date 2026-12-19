@@ -1,0 +1,613 @@
+From b634a1557c423bd58f5adafe4f07b78a9b677ecb Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Sat, 19 Dec 2026 09:25:08 -0800
+Subject: [PATCH 12/11] Refuse silent WSL delegation in the host provider on Windows
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+ExecSpec::bash names the program "bash", which on Windows resolves through
+PATH to the WSL launcher (C:\WINDOWS\System32\bash.exe). Spawning it hands
+the command to a Linux VM — the silent delegation the Windows port exists to
+remove. The host provider now refuses it loudly, before any spawn side
+effect, via the new shell_guard module.
+
+Three outcomes, per the port's shared rule:
+1. WSL launcher — resolved final path under %WINDIR%\System32, SysWOW64 or
+   Sysnative, or wsl.exe, or WSL_DISTRO_NAME/WSL_INTEROP in the child env.
+   Never opt-in-able: the WSL checks run before the opt-in branch.
+2. A real user-installed POSIX shell (git-bash/msys) — refused with a
+   message naming the shell and the config key that enables it.
+3. Explicit opt-in — honoured only when the resolved path equals the
+   configured path (case-insensitive). The config mechanism that supplies
+   the path is a follow-up; opt_in is None today, so a user-installed shell
+   is refused by outcome 2.
+
+The final-path comparison strips the \\?\ volume-name prefix that
+GetFinalPathNameByHandleW returns, and the guard resolves the program with
+PATHEXT semantics in the spawn's order (current directory, then PATH) so it
+classifies the same executable CreateProcess would run.
+
+Unsafe Win32 (CreateFileW / GetFinalPathNameByHandleW / CloseHandle) is
+confined to the new narrow win32 module; the crate keeps deny(unsafe_code)
+everywhere else.
+
+Cargo.toml gains a direct windows-sys 0.61 dependency (it was only
+transitive before), so Cargo.lock gains one windows-sys 0.61.2 edge on the
+host crate. No new version enters the graph: 0.61 matches fabro-proc's win32
+module and 0.61.2 is already in the lock.
+---
+ Cargo.lock                                    |   1 +
+ crates/sandbox-driver-host/Cargo.toml         |   5 +
+ crates/sandbox-driver-host/src/exec.rs        |  21 +-
+ crates/sandbox-driver-host/src/lib.rs         |   3 +
+ crates/sandbox-driver-host/src/shell_guard.rs | 410 ++++++++++++++++++
+ crates/sandbox-driver-host/src/win32.rs       |  56 +++
+ 6 files changed, 494 insertions(+), 2 deletions(-)
+ create mode 100644 crates/sandbox-driver-host/src/shell_guard.rs
+ create mode 100644 crates/sandbox-driver-host/src/win32.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 40a5635..ecc9769 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2314,6 +2314,7 @@ dependencies = [
+  "tokio-util",
+  "tracing",
+  "tracing-subscriber",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+diff --git a/crates/sandbox-driver-host/Cargo.toml b/crates/sandbox-driver-host/Cargo.toml
+index ff29076..3dc19fc 100644
+--- a/crates/sandbox-driver-host/Cargo.toml
++++ b/crates/sandbox-driver-host/Cargo.toml
+@@ -30,6 +30,11 @@ nix = { workspace = true, features = ["fs", "hostname"] }
+ 
+ [target.'cfg(windows)'.dependencies]
+ fs2.workspace = true
++# Direct edge (windows-sys was only transitive before). Keep 0.61 to match
++# fabro-proc's win32 module; 0.61.2 is already in the lock, so no new version.
++# Features are exactly what the shell guard needs: GetFinalPathNameByHandleW +
++# CreateFileW (Storage_FileSystem) and HANDLE/CloseHandle/BOOL (Foundation).
++windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+ 
+ [dev-dependencies]
+ sandbox-driver-conformance.workspace = true
+diff --git a/crates/sandbox-driver-host/src/exec.rs b/crates/sandbox-driver-host/src/exec.rs
+index c1f6c3a..5ccf39b 100644
+--- a/crates/sandbox-driver-host/src/exec.rs
++++ b/crates/sandbox-driver-host/src/exec.rs
+@@ -184,6 +184,24 @@ impl HostExec {
+         env: &BTreeMap<String, String>,
+         stdin: Stdio,
+     ) -> Result<HostChild> {
++        // The child environment: inherited process env through the secret
++        // filter, base_env overlaid, then the spec env on top. Built once so
++        // the guard and the spawn see the same variables.
++        let mut child_env = effective_env(&self.base_env);
++        for (key, value) in env {
++            child_env.insert(key.clone(), value.clone());
++        }
++
++        // Refuse silent WSL delegation before any side effect: on Windows a
++        // `bash`/`sh` program resolves to the WSL launcher, and running it
++        // would hand the command to a Linux VM. Non-Windows platforms allow
++        // everything. The opt-in config mechanism is not wired yet (opt_in is
++        // None), so a user-installed shell is refused with the config-key
++        // message.
++        let decision = crate::shell_guard::decide(program, None, &child_env)?;
++        if decision != crate::shell_guard::ShellDecision::Allow {
++            return Err(crate::shell_guard::refusal(&decision));
++        }
+         if self.recreate_missing_workspace {
+             fs::create_dir_all(&self.working_dir)
+                 .await
+@@ -192,8 +210,7 @@ impl HostExec {
+         let configure = |command: &mut Command| {
+             command.current_dir(self.resolve_dir(working_dir));
+             command.env_clear();
+-            command.envs(effective_env(&self.base_env));
+-            command.envs(env);
++            command.envs(&child_env);
+             command
+                 .stdin(stdin)
+                 .stdout(Stdio::piped())
+diff --git a/crates/sandbox-driver-host/src/lib.rs b/crates/sandbox-driver-host/src/lib.rs
+index 733c53c..5e14bca 100644
+--- a/crates/sandbox-driver-host/src/lib.rs
++++ b/crates/sandbox-driver-host/src/lib.rs
+@@ -57,6 +57,9 @@ mod fence;
+ mod fs;
+ mod registry;
+ mod runtime;
++mod shell_guard;
++#[cfg(windows)]
++mod win32;
+ 
+ use std::collections::{BTreeMap, HashMap, HashSet};
+ use std::path::{Path, PathBuf};
+diff --git a/crates/sandbox-driver-host/src/shell_guard.rs b/crates/sandbox-driver-host/src/shell_guard.rs
+new file mode 100644
+index 0000000..5b9646d
+--- /dev/null
++++ b/crates/sandbox-driver-host/src/shell_guard.rs
+@@ -0,0 +1,410 @@
++//! Refuses silent delegation into WSL on Windows.
++//!
++//! `ExecSpec::bash` names the program `bash`, which the host provider spawns
++//! with `Command::new(program)`. On this machine `bash` resolves through PATH
++//! to `C:\WINDOWS\system32\bash.exe` — the WSL launcher — so the command is
++//! not run natively at all: it is handed to a Linux VM. That silent
++//! delegation is exactly the failure mode the Windows port exists to remove,
++//! so the guard refuses it loudly instead of letting it happen.
++//!
++//! Three outcomes, per the port's shared rule (the same rule and message
++//! shape the fabro side encodes in `fabro-util`):
++//!
++//! 1. **WSL launcher** — the resolved final path is under one of the OS's
++//!    Windows-directory views (`%WINDIR%\System32`, `SysWOW64`, `Sysnative`),
++//!    or is `wsl.exe`, or `WSL_DISTRO_NAME`/`WSL_INTEROP` is in the child
++//!    environment. Refuse: the command was not run because it would silently
++//!    enter WSL. **This outcome is never opt-in-able**: a user may opt into a
++//!    *real* POSIX shell, never into silent WSL delegation, so the WSL checks
++//!    run before the opt-in branch and refuse regardless of `opt_in`.
++//! 2. **A real user-installed POSIX shell** (git-bash / msys, found via PATH)
++//!    — refuse by default too, but with a different message that names the
++//!    shell it found, says it is not enabled, and names the config key that
++//!    enables it. Refusing with a bare "unsupported shell" when a perfectly
++//!    good shell is installed is the bad UX that gets the guard worked around
++//!    instead of configured.
++//! 3. **Explicit opt-in** — honour it, but only when the resolved path *equals*
++//!    the configured path (case-insensitive): the configured path is what gets
++//!    spawned, pinned, never a fresh PATH lookup a later install could shadow.
++//!    Pinning is enforced for the match case; the config *mechanism* that
++//!    supplies the path is a follow-up, so `opt_in` is `None` today and a
++//!    user-installed shell is refused by outcome 2.
++//!
++//! The comparison is against the **final** resolved path, not the PATH string:
++//! WSL's launcher is itself a stub and a reparse point / symlink into System32
++//! must count as outcome 1. `final_path` resolves through
++//! `GetFinalPathNameByHandleW`, which returns the volume-name form
++//! (`\\?\C:\...`); the prefix is stripped before comparing.
++
++use std::collections::BTreeMap;
++use std::path::{Path, PathBuf};
++
++use sandbox_driver::{Error, Result};
++
++/// What a program the host provider is about to spawn turns out to be.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) enum ShellDecision {
++    /// Not a shell, or a shell that is not a WSL delegation: spawn it.
++    Allow,
++    /// Resolves to the WSL launcher. Refuse.
++    Wsl { resolved: PathBuf },
++    /// A user-installed POSIX shell. Refuse unless the caller opted in.
++    UserInstalled { resolved: PathBuf },
++    /// The caller opted in, but the resolved path does not match the
++    /// configured path, so the pin cannot be honoured. Refuse.
++    OptInMismatch { resolved: PathBuf, configured: PathBuf },
++}
++
++/// The config key that enables a user-installed POSIX shell. Named in the
++/// refusal message so the user knows exactly what to set.
++pub(crate) const POSIX_SHELL_CONFIG_KEY: &str = "sandbox.host.posix_shell";
++
++/// Decide whether `program` may be spawned on this platform.
++///
++/// `opt_in` is the explicitly configured POSIX-shell path, if the caller
++/// opted in. It is honoured only when the resolved path equals it; the config
++/// mechanism that supplies it is a follow-up, so callers pass `None` today.
++/// `child_env` is the environment the child would actually see; its
++/// `WSL_DISTRO_NAME`/`WSL_INTEROP` markers are a case-1 signal.
++#[cfg(windows)]
++pub(crate) fn decide(
++    program: &str,
++    opt_in: Option<&Path>,
++    child_env: &BTreeMap<String, String>,
++) -> Result<ShellDecision> {
++    let name = program_name(program);
++    if !is_shell_name(&name) && !is_wsl_name(&name) {
++        return Ok(ShellDecision::Allow);
++    }
++
++    // wsl.exe is always the WSL launcher; refuse without resolving.
++    if is_wsl_name(&name) {
++        return Ok(ShellDecision::Wsl {
++            resolved: PathBuf::from(program),
++        });
++    }
++
++    // bash / sh: resolve the way the spawn will (PATHEXT, current dir first),
++    // then to a final path.
++    let Some(on_path) = resolve_on_path(program) else {
++        // Not found on PATH: let the spawn fail with its own io error rather
++        // than inventing a refusal for a program that does not exist.
++        return Ok(ShellDecision::Allow);
++    };
++    let resolved = final_path(&on_path);
++
++    // Case 1 signals, checked BEFORE the opt-in branch so silent WSL
++    // delegation is never opt-in-able: child-env WSL markers, or a final path
++    // under the OS's Windows-directory views.
++    if has_wsl_marker(child_env) {
++        return Ok(ShellDecision::Wsl { resolved });
++    }
++    if is_wsl_launcher(&resolved) {
++        return Ok(ShellDecision::Wsl { resolved });
++    }
++
++    // Case 3: explicit opt-in. Pinning is enforced for the match case: the
++    // resolved path must equal the configured path (case-insensitive). The
++    // config mechanism that supplies the path is a follow-up; `opt_in` is
++    // None today, so a user-installed shell falls through to outcome 2.
++    if let Some(configured) = opt_in {
++        if paths_equal(&resolved, configured) {
++            return Ok(ShellDecision::Allow);
++        }
++        return Ok(ShellDecision::OptInMismatch {
++            resolved,
++            configured: configured.to_path_buf(),
++        });
++    }
++
++    // Case 2: a real user-installed POSIX shell, not opted in. Refuse.
++    Ok(ShellDecision::UserInstalled { resolved })
++}
++
++/// Non-Windows platforms have no WSL delegation: everything is allowed.
++#[cfg(not(windows))]
++pub(crate) fn decide(
++    _program: &str,
++    _opt_in: Option<&Path>,
++    _child_env: &BTreeMap<String, String>,
++) -> Result<ShellDecision> {
++    Ok(ShellDecision::Allow)
++}
++
++/// Build the loud refusal for a decision, naming the resolved path and the
++/// alternative. Both branches report the resolved executable path.
++pub(crate) fn refusal(decision: &ShellDecision) -> Error {
++    match decision {
++        ShellDecision::Wsl { resolved } => Error::invalid_spec(
++            "program",
++            format!(
++                "{} would silently enter WSL; the command was not run. Install a native toolchain or set {} to a user-installed POSIX shell.",
++                resolved.display(),
++                POSIX_SHELL_CONFIG_KEY
++            ),
++        ),
++        ShellDecision::UserInstalled { resolved } => Error::invalid_spec(
++            "program",
++            format!(
++                "found the POSIX shell {} but it is not enabled; set {} to its path to use it. The command was not run.",
++                resolved.display(),
++                POSIX_SHELL_CONFIG_KEY
++            ),
++        ),
++        ShellDecision::OptInMismatch { resolved, configured } => Error::invalid_spec(
++            "program",
++            format!(
++                "{} is set to {} but the POSIX shell resolves to {}, which does not match; the command was not run.",
++                POSIX_SHELL_CONFIG_KEY,
++                configured.display(),
++                resolved.display()
++            ),
++        ),
++        ShellDecision::Allow => {
++            Error::invalid_spec("program", "unreachable: Allow is not refused")
++        }
++    }
++}
++
++#[cfg(windows)]
++fn program_name(program: &str) -> String {
++    Path::new(program)
++        .file_name()
++        .map(|n| n.to_string_lossy().to_lowercase())
++        .unwrap_or_else(|| program.to_lowercase())
++}
++
++#[cfg(windows)]
++fn is_shell_name(name: &str) -> bool {
++    name == "bash" || name == "sh" || name == "bash.exe" || name == "sh.exe"
++}
++
++#[cfg(windows)]
++fn is_wsl_name(name: &str) -> bool {
++    name == "wsl" || name == "wsl.exe"
++}
++
++/// Resolve `program` the way the spawn will, so the guard classifies the same
++/// executable CreateProcess would run. Windows searches the current directory
++/// first, then each `PATH` directory, and appends each `PATHEXT` extension to
++/// a bare name. The guard mirrors that order; a guard that resolves
++/// differently from the spawn is a bypass by construction.
++#[cfg(windows)]
++fn resolve_on_path(program: &str) -> Option<PathBuf> {
++    let direct = Path::new(program);
++    // A program written as a path is used as-is when it exists; CreateProcess
++    // does not append extensions to a path.
++    if direct.is_absolute() || has_separator(program) {
++        return direct.exists().then(|| direct.to_path_buf());
++    }
++    // Bare name: current directory, then PATH; each tried as-is and with every
++    // PATHEXT extension.
++    let mut dirs: Vec<PathBuf> = vec![PathBuf::from(".")];
++    if let Some(path) = std::env::var_os("PATH") {
++        dirs.extend(std::env::split_paths(&path));
++    }
++    resolve_in_dirs(program, &dirs, &pathext())
++}
++
++/// Try `program` in each `dir`, as-is and then with every extension. Pure so
++/// tests drive it without mutating the process environment (edition 2024 makes
++/// `std::env::set_var` unsafe).
++#[cfg(windows)]
++fn resolve_in_dirs(program: &str, dirs: &[PathBuf], extensions: &[String]) -> Option<PathBuf> {
++    for dir in dirs {
++        let bare = dir.join(program);
++        if bare.is_file() {
++            return Some(bare);
++        }
++        for ext in extensions {
++            let candidate = dir.join(format!("{}{}", program, ext));
++            if candidate.is_file() {
++                return Some(candidate);
++            }
++        }
++    }
++    None
++}
++
++/// The executable extensions Windows appends to a bare program name.
++#[cfg(windows)]
++fn pathext() -> Vec<String> {
++    std::env::var("PATHEXT")
++        .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string())
++        .split(';')
++        .map(|e| e.trim().to_string())
++        .filter(|e| !e.is_empty())
++        .collect()
++}
++
++#[cfg(windows)]
++fn has_separator(program: &str) -> bool {
++    program.contains('/') || program.contains('\\')
++}
++
++/// True when the child environment carries a WSL marker. Refusing on the
++/// marker is the safe direction: it means the command would run in a WSL
++/// context even if the resolved path does not look like the launcher.
++#[cfg(windows)]
++fn has_wsl_marker(child_env: &BTreeMap<String, String>) -> bool {
++    child_env.keys().any(|key| {
++        let lower = key.to_ascii_lowercase();
++        lower == "wsl_distro_name" || lower == "wsl_interop"
++    })
++}
++
++/// Case-insensitive path equality, ignoring the `\\?\` volume-name prefix that
++/// the final-path resolution adds.
++#[cfg(windows)]
++fn paths_equal(a: &Path, b: &Path) -> bool {
++    strip_verbatim_prefix(&a.to_string_lossy()) == strip_verbatim_prefix(&b.to_string_lossy())
++}
++
++/// Strip the `\\?\` volume-name prefix (and the `\\?\UNC\` network form) that
++/// `GetFinalPathNameByHandleW` returns, lowercased, so the path compares
++/// against ordinary Windows paths.
++#[cfg(windows)]
++fn strip_verbatim_prefix(path: &str) -> String {
++    let lower = path.to_lowercase();
++    if let Some(rest) = lower.strip_prefix("\\\\?\\unc\\") {
++        return format!("\\\\{}", rest);
++    }
++    if let Some(rest) = lower.strip_prefix("\\\\?\\") {
++        return rest.to_string();
++    }
++    lower
++}
++
++/// The final resolved path, following reparse points and symlinks.
++#[cfg(windows)]
++fn final_path(path: &Path) -> PathBuf {
++    crate::win32::final_path(path)
++}
++
++/// True when the final path is the WSL launcher: under one of the OS's
++/// Windows-directory views or `wsl.exe`.
++#[cfg(windows)]
++fn is_wsl_launcher(final_path: &Path) -> bool {
++    let windir = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
++    is_wsl_launcher_path(&final_path.to_string_lossy(), &windir.to_string_lossy())
++}
++
++/// Classify a final resolved path as the WSL launcher. Pure so tests run over
++/// fixture strings without depending on the machine's `WINDIR`.
++///
++/// `GetFinalPathNameByHandleW` with Flags=0 returns the volume-name form
++/// (`\\?\C:\...`), so the prefix is stripped before comparing. A 32-bit
++/// process sees `System32` redirected to `SysWOW64`, and the native launcher
++/// appears under `Sysnative`; all three views count.
++#[cfg(windows)]
++fn is_wsl_launcher_path(final_path: &str, windir: &str) -> bool {
++    if file_name_lower(final_path) == "wsl.exe" {
++        return true;
++    }
++    let stripped = strip_verbatim_prefix(final_path);
++    let windir_lower = windir.to_lowercase().trim_end_matches('\\').to_string();
++    for view in ["system32", "syswow64", "sysnative"] {
++        let prefix = format!("{}\\{}", windir_lower, view);
++        if stripped.starts_with(&prefix) {
++            return true;
++        }
++    }
++    false
++}
++
++#[cfg(windows)]
++fn file_name_lower(path: &str) -> String {
++    Path::new(path)
++        .file_name()
++        .map(|n| n.to_string_lossy().to_lowercase())
++        .unwrap_or_default()
++}
++
++#[cfg(all(test, windows))]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn classifier_over_fixture_strings() {
++        // Machine-independent: fixture strings plus a fixed WINDIR, no reliance
++        // on the test box's actual System32.
++        let windir = "C:\\Windows";
++        // WSL launcher views, including the volume-name form.
++        assert!(is_wsl_launcher_path("\\\\?\\C:\\WINDOWS\\System32\\bash.exe", windir));
++        assert!(is_wsl_launcher_path("C:\\Windows\\System32\\bash.exe", windir));
++        assert!(is_wsl_launcher_path("C:\\Windows\\Sysnative\\bash.exe", windir));
++        assert!(is_wsl_launcher_path("C:\\Windows\\SysWOW64\\bash.exe", windir));
++        assert!(is_wsl_launcher_path("\\\\?\\C:\\WINDOWS\\system32\\wsl.exe", windir));
++        // A real user-installed shell is NOT the WSL launcher.
++        assert!(!is_wsl_launcher_path("C:\\Program Files\\Git\\bin\\bash.exe", windir));
++        assert!(!is_wsl_launcher_path("\\\\?\\UNC\\fs\\share\\bash.exe", windir));
++    }
++
++    #[test]
++    fn pathext_resolution_finds_bare_name() {
++        // A temp dir holding a renamed .exe; the bare name must resolve via
++        // PATHEXT. Drives the pure resolver so the process env is untouched.
++        let dir = std::env::temp_dir().join(format!("sg-pathext-{}", std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        let exe = dir.join("bash.exe");
++        std::fs::write(&exe, b"").unwrap();
++        let resolved = resolve_in_dirs("bash", std::slice::from_ref(&dir), &[".EXE".to_string()]);
++        // Windows' filesystem is case-insensitive, so the resolver returns the
++        // candidate's case (`bash.EXE`) for the file `bash.exe`; compare
++        // case-insensitively.
++        assert_eq!(
++            resolved.map(|p| p.to_string_lossy().to_lowercase()),
++            Some(exe.to_string_lossy().to_lowercase())
++        );
++        std::fs::remove_dir_all(&dir).ok();
++    }
++
++    #[test]
++    fn decide_bash_is_wsl_where_launcher_exists() {
++        // On-machine: where System32\bash.exe exists, decide("bash") is Wsl.
++        // Branch inside on existence (not #[ignore]) so the guarantee is
++        // checked on this box.
++        let windir = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
++        let launcher = Path::new(&windir).join("System32").join("bash.exe");
++        if !launcher.is_file() {
++            return;
++        }
++        let decision = decide("bash", None, &BTreeMap::new()).unwrap();
++        assert!(
++            matches!(decision, ShellDecision::Wsl { .. }),
++            "expected Wsl, got {decision:?}"
++        );
++    }
++
++    #[test]
++    fn opt_in_pinning() {
++        // Opt-in while the resolved path is the WSL launcher still refuses:
++        // case 1 is checked before the opt-in branch.
++        let windir = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
++        let launcher = Path::new(&windir).join("System32").join("bash.exe");
++        if launcher.is_file() {
++            let decision = decide("bash", Some(Path::new("C:\\any")), &BTreeMap::new()).unwrap();
++            assert!(
++                matches!(decision, ShellDecision::Wsl { .. }),
++                "opt-in must not unlock the WSL launcher, got {decision:?}"
++            );
++        }
++
++        // Opt-in matching the configured path allows; a mismatch refuses.
++        let dir = std::env::temp_dir().join(format!("sg-optin-{}", std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        let shell = dir.join("bash.exe");
++        std::fs::write(&shell, b"").unwrap();
++        let decision = decide(shell.to_str().unwrap(), Some(&shell), &BTreeMap::new()).unwrap();
++        assert_eq!(decision, ShellDecision::Allow);
++
++        let other = dir.join("other.exe");
++        std::fs::write(&other, b"").unwrap();
++        let decision = decide(shell.to_str().unwrap(), Some(&other), &BTreeMap::new()).unwrap();
++        assert!(
++            matches!(decision, ShellDecision::OptInMismatch { .. }),
++            "mismatched opt-in must refuse, got {decision:?}"
++        );
++        std::fs::remove_dir_all(&dir).ok();
++    }
++}
+\ No newline at end of file
+diff --git a/crates/sandbox-driver-host/src/win32.rs b/crates/sandbox-driver-host/src/win32.rs
+new file mode 100644
+index 0000000..88c95eb
+--- /dev/null
++++ b/crates/sandbox-driver-host/src/win32.rs
+@@ -0,0 +1,56 @@
++//! The narrow, single-purpose Win32 surface the host provider needs.
++//!
++//! This is the only module allowed to contain `unsafe`; the crate denies
++//! `unsafe_code` everywhere else. Each function is a thin, audited wrapper
++//! over one Win32 call. Keep it small and keep the safety comments honest.
++
++#![allow(unsafe_code)]
++#![cfg(windows)]
++
++use std::os::windows::ffi::OsStrExt;
++use std::path::{Path, PathBuf};
++
++use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
++use windows_sys::Win32::Storage::FileSystem::{
++    CreateFileW, GetFinalPathNameByHandleW, FILE_SHARE_READ, OPEN_EXISTING,
++};
++
++const GENERIC_READ: u32 = 0x8000_0000;
++const FILE_ATTRIBUTE_NORMAL: u32 = 0x0080_0000;
++
++/// The final resolved path of `path`, following reparse points and symlinks.
++///
++/// WSL's launcher is itself a stub, and a reparse point / symlink into
++/// System32 must be recognised as the WSL launcher, so callers compare this
++/// final path rather than the PATH string. Falls back to the input path when
++/// the file cannot be opened or the buffer is too small.
++pub(crate) fn final_path(path: &Path) -> PathBuf {
++    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
++    // SAFETY: `wide` is a NUL-terminated buffer owned by this frame; opening an
++    // existing file read-only with no security attributes. The handle is closed
++    // below on every path that obtains one.
++    let handle = unsafe {
++        CreateFileW(
++            wide.as_ptr(),
++            GENERIC_READ,
++            FILE_SHARE_READ,
++            std::ptr::null(),
++            OPEN_EXISTING,
++            FILE_ATTRIBUTE_NORMAL,
++            std::ptr::null_mut(),
++        )
++    };
++    if handle == INVALID_HANDLE_VALUE {
++        return path.to_path_buf();
++    }
++    let mut buf = [0u16; 512];
++    // SAFETY: `buf` is a valid 512-u16 buffer and `handle` is open; the return
++    // length is checked before the slice is read.
++    let len = unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0) };
++    // SAFETY: `handle` was opened above and is closed exactly once here.
++    unsafe { CloseHandle(handle) };
++    if len == 0 || len as usize > buf.len() {
++        return path.to_path_buf();
++    }
++    PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]))
++}
+\ No newline at end of file
+-- 
+2.56.1.windows.2
+
