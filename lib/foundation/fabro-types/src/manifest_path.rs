@@ -57,6 +57,23 @@ impl ManifestPath {
         self.0.parent().unwrap_or_else(|| Path::new("."))
     }
 
+    /// The parent directory as a [`ManifestPath`], falling back to the package
+    /// root (the empty path, which renders as `.`) when there is no parent
+    /// component.
+    ///
+    /// Prefer this over `parent_or_dot().to_string_lossy()` when the result will
+    /// be re-parsed: `to_string_lossy` emits `\` separators on Windows, which
+    /// [`ManifestPath::from_wire`] rejects, so that round-trip fails there. This
+    /// rebuilds the parent from its components, so it is portable on every
+    /// platform.
+    #[must_use]
+    pub fn parent_manifest_or_dot(&self) -> Self {
+        let Some(parent) = self.0.parent() else {
+            return Self::default();
+        };
+        normalize_components(parent).map(Self).unwrap_or_default()
+    }
+
     #[must_use]
     pub fn starts_with(&self, base: &Self) -> bool {
         self.0.starts_with(base.as_path())
@@ -85,7 +102,29 @@ impl From<ManifestPath> for String {
 
 impl fmt::Display for ManifestPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0.display())
+        // Render with `/` separators regardless of the platform. `ManifestPath`
+        // is a manifest key, so its string form must be portable: `from_wire`
+        // rejects `\` (see `is_portable_logical_path`), and a Windows `Path`
+        // built by `normalize_components` stores `\` separators. Joining the
+        // components with `/` keeps `from_wire(p.to_string()) == Some(p)` true
+        // on every platform.
+        let mut segments: Vec<String> = Vec::new();
+        for component in self.0.components() {
+            match component {
+                Component::ParentDir => segments.push("..".to_owned()),
+                Component::Normal(part) => segments.push(part.to_string_lossy().into_owned()),
+                Component::CurDir => {}
+                Component::RootDir | Component::Prefix(_) => {
+                    // A normalized ManifestPath never carries these (normalize
+                    // rejects them); render them anyway to stay exhaustive.
+                    segments.push(component.as_os_str().to_string_lossy().into_owned());
+                }
+            }
+        }
+        if segments.is_empty() {
+            return f.write_str(".");
+        }
+        write!(f, "{}", segments.join("/"))
     }
 }
 
@@ -417,5 +456,58 @@ mod tests {
         let path: ManifestPath = serde_json::from_str("\"workflow.fabro\"").unwrap();
 
         assert_eq!(path.as_path(), Path::new("workflow.fabro"));
+    }
+
+    /// The string form is a manifest key, so it must be portable: the property
+    /// `from_wire(p.to_string()) == Some(p)` has to hold on every platform. A
+    /// Windows `Path` stores `\` separators, so a `display()`-based string form
+    /// would fail to re-parse here; the component-joined form must not.
+    #[test]
+    fn wire_round_trip_is_portable() {
+        for reference in [
+            "workflow.fabro",
+            "flows/workflow.fabro",
+            "a/b/c/d/workflow.fabro",
+            "../workflow.fabro",
+            "../../shared/workflows/file.md",
+            "../.fabro/workflows/demo/prompts/hello.md",
+        ] {
+            let path = ManifestPath::from_wire(reference).expect("path should parse");
+            let serialized = path.to_string();
+            assert!(
+                !serialized.contains('\\'),
+                "serialized form must not contain a backslash: {serialized:?}"
+            );
+            let reparsed = ManifestPath::from_wire(&serialized)
+                .unwrap_or_else(|| panic!("round-trip failed for {reference:?}: {serialized:?}"));
+            assert_eq!(reparsed, path, "round-trip mismatch for {reference:?}");
+        }
+    }
+
+    /// The parent must survive the same round-trip. `parent_or_dot().to_string_lossy()`
+    /// emits `\` on Windows and cannot be re-parsed; `parent_manifest_or_dot`
+    /// rebuilds from components instead.
+    #[test]
+    fn parent_manifest_or_dot_is_portable() {
+        let path = manifest_path("a/b/c/workflow.fabro");
+        let parent = path.parent_manifest_or_dot();
+        assert_eq!(parent.as_path(), Path::new("a/b/c"));
+        let serialized = parent.to_string();
+        assert!(
+            !serialized.contains('\\'),
+            "parent must not contain a backslash: {serialized:?}"
+        );
+        assert_eq!(
+            ManifestPath::from_wire(&serialized),
+            Some(parent),
+            "parent round-trip mismatch"
+        );
+
+        // A bare file name has no parent component: it falls back to the package
+        // root, which renders as `.` and re-parses to the empty path.
+        let bare = manifest_path("workflow.fabro");
+        let root = bare.parent_manifest_or_dot();
+        assert_eq!(root.to_string(), ".");
+        assert_eq!(ManifestPath::from_wire(&root.to_string()), Some(root));
     }
 }
