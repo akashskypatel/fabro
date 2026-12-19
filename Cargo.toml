@@ -37,6 +37,7 @@ futures = "0.3"
 tokio-stream = "0.1"
 async-trait = "0.1"
 async_zip = { version = "0.0.18", features = ["tokio", "deflate"] }
+flate2 = "1"
 fs2 = "0.4"
 base64 = "0.22"
 bytes = "1"
