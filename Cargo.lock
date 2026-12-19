@@ -2257,6 +2257,7 @@ dependencies = [
  "fabro-config",
  "fabro-options-metadata",
  "fabro-util",
+ "flate2",
  "quick-xml 0.36.2",
  "tempfile",
  "toml_edit",
