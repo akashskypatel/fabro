@@ -1,7 +1,7 @@
 From e1603966c2fae3b049cb4c64904706d1005f5fab Mon Sep 17 00:00:00 2001
 From: akashskypatel <akashskypatel@gmail.com>
 Date: Fri, 18 Dec 2026 19:40:34 -0800
-Subject: [PATCH 06/10] Gate the host fs2 dependency to Windows
+Subject: [PATCH 06/11] Gate the host fs2 dependency to Windows
 
 fs2 is only used behind cfg(windows) (the owner lock); gating the dependency keeps Unix builds from compiling an unused crate. The workspace-level fs2 entry stays for resolution.
 ---

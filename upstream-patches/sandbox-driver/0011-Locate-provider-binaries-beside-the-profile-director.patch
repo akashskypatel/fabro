@@ -1,0 +1,53 @@
+From a87f45e801b493734e198de7f3ab774cbc00a6ca Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Sat, 19 Dec 2026 07:35:31 -0800
+Subject: [PATCH 11/11] Locate provider binaries beside the profile directory
+ on Windows
+
+---
+ .../tests/supervisor.rs                       | 26 ++++++++++++++++---
+ 1 file changed, 22 insertions(+), 4 deletions(-)
+
+diff --git a/crates/sandbox-driver-protocol/tests/supervisor.rs b/crates/sandbox-driver-protocol/tests/supervisor.rs
+index c5481fa..30602c9 100644
+--- a/crates/sandbox-driver-protocol/tests/supervisor.rs
++++ b/crates/sandbox-driver-protocol/tests/supervisor.rs
+@@ -17,13 +17,31 @@ use tokio::{fs, time};
+ 
+ /// A provider executable `mise run plugins:build` put beside the tests.
+ fn provider_binary(name: &str) -> PathBuf {
+-    let binary = env::current_exe()
+-        .expect("test binary")
+-        .parent()
+-        .expect("deps directory")
++    let exe = env::current_exe().expect("test binary");
++    let exe_dir = exe.parent().expect("deps directory");
++    let mut binary = exe_dir
+         .parent()
+         .expect("profile directory")
+         .join(name);
++    // Windows executables carry the .exe suffix; unix names are bare.
++    if cfg!(windows) {
++        binary.set_extension("exe");
++        // Windows may place the test executable under
++        // target/debug/build/<pkg>/<hash>/out instead of target/debug/deps,
++        // so the profile directory is not two parents up. Walk ancestors to
++        // find the provider binary beside the profile directory.
++        if !binary.exists() {
++            binary = exe_dir
++                .ancestors()
++                .map(|dir| {
++                    let mut candidate = dir.join(name);
++                    candidate.set_extension("exe");
++                    candidate
++                })
++                .find(|candidate| candidate.exists())
++                .unwrap_or(binary);
++        }
++    }
+     assert!(
+         binary.exists(),
+         "build provider binaries with mise run plugins:build first"
+-- 
+2.56.1.windows.2
+

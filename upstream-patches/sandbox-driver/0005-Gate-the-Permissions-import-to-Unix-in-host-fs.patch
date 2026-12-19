@@ -1,7 +1,7 @@
 From 61e12a5153d25c6051d8953087b007cdf7e2c209 Mon Sep 17 00:00:00 2001
 From: akashskypatel <akashskypatel@gmail.com>
 Date: Fri, 18 Dec 2026 19:40:34 -0800
-Subject: [PATCH 05/10] Gate the Permissions import to Unix in host fs
+Subject: [PATCH 05/11] Gate the Permissions import to Unix in host fs
 
 Permissions is only used inside the cfg(unix) set_permissions block, so the top-level import was unused on Windows - a warning under CI's clippy -D warnings. The import moves into the cfg(unix) block; the non-unix set_permissions path already returns Error::unsupported(FsPermissions) loudly.
 ---
