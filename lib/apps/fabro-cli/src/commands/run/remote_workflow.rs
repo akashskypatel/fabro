@@ -569,6 +569,14 @@ mod tests {
         }
     }
 
+    /// A path embedded in Git configuration or a Git shell command uses `/`.
+    /// Git's config parser consumes backslashes as escapes, and a shell command
+    /// does not preserve a native Windows path in that context. Ordinary process
+    /// arguments and environment values deliberately keep their native form.
+    fn git_config_path(path: &Path) -> String {
+        path.to_str().unwrap().replace('\\', "/")
+    }
+
     struct Fixture {
         root: tempfile::TempDir,
         repo: git2::Repository,
@@ -592,7 +600,7 @@ mod tests {
                 &config,
                 format!(
                     "[url \"file://{}\"]\n    insteadOf = https://github.com/acme/workflows\n",
-                    repo_dir.display()
+                    git_config_path(&repo_dir)
                 ),
             )
             .unwrap();
@@ -635,7 +643,7 @@ mod tests {
         std::fs::create_dir(&hooks).unwrap();
         std::fs::write(
             hooks.join("post-checkout"),
-            format!("#!/bin/sh\ntouch '{}'\n", sentinel.display()),
+            format!("#!/bin/sh\ntouch '{}'\n", git_config_path(&sentinel)),
         )
         .unwrap();
         // The 0o755 is how Git on Unix decides a hook is runnable at all. There
@@ -658,7 +666,7 @@ mod tests {
             hooks.join("fsmonitor"),
             format!(
                 "#!/bin/sh\ntouch '{}'\nprintf 'token\\0/\\0'\n",
-                sentinel.display()
+                git_config_path(&sentinel)
             ),
         )
         .unwrap();
@@ -668,26 +676,21 @@ mod tests {
             std::fs::Permissions::from_mode(0o755),
         )
         .unwrap();
-        config.set_str("core.hooksPath", hooks.to_str().unwrap()).unwrap();
-        // The value is executed as a shell command by Git, so on Windows it is
-        // written with forward slashes: measured, a backslashed path in that
-        // value does not survive Git's own shell, and a fixture that cannot run
-        // is a fixture that proves nothing.
-        #[cfg(not(windows))]
         config
-            .set_str("core.fsmonitor", hooks.join("fsmonitor").to_str().unwrap())
+            .set_str("core.hooksPath", &git_config_path(&hooks))
             .unwrap();
-        #[cfg(windows)]
+        // The value is executed as a shell command by Git, so its path uses the
+        // same config-text form as the other fixtures.
         config
             .set_str(
                 "core.fsmonitor",
-                &hooks.join("fsmonitor").to_str().unwrap().replace('\\', "/"),
+                &git_config_path(&hooks.join("fsmonitor")),
             )
             .unwrap();
         config
             .set_str(
                 "filter.fixture.smudge",
-                &format!("touch '{}'; cat", sentinel.display()),
+                &format!("touch '{}'; cat", git_config_path(&sentinel)),
             )
             .unwrap();
         let sha = commit_all(&fixture.repo, "update workflow");
