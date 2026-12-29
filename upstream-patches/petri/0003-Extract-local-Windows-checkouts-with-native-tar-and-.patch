@@ -1,0 +1,54 @@
+From 7ae00feffa87f2ec639d3f71dbed9c7c37554f76 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Mon, 28 Dec 2026 23:10:07 -0800
+Subject: [PATCH] Extract local Windows checkouts with native tar and remove
+ the archive without sh
+
+---
+ crates/attractor/steps/src/checkout.rs | 30 +++++++++++++++++++-------
+ 1 file changed, 22 insertions(+), 8 deletions(-)
+
+diff --git a/crates/attractor/steps/src/checkout.rs b/crates/attractor/steps/src/checkout.rs
+index 07f6c4dd..76d43bb5 100644
+--- a/crates/attractor/steps/src/checkout.rs
++++ b/crates/attractor/steps/src/checkout.rs
+@@ -289,12 +289,21 @@ fn run(command: &mut Command, what: &str) -> Result<String, String> {
+ async fn unpack(ctx: &StepCtx) -> Result<(), CheckoutError> {
+     let workspace = ctx.env.workspace_path().to_string();
+-    let archive = format!("{workspace}/{ARCHIVE}");
+-    let spec = ProcessSpec::new("sh", &[
+-        "-c",
+-        "tar --no-same-owner -xf \"$1\" -C \"$2\" && rm -f \"$1\"",
+-        "petri-checkout",
+-        &archive,
+-        &workspace,
+-    ]);
++    // Only a native Windows host shares the driver's filesystem. A Linux
++    // container still needs its own tar and must remove its own archive.
++    let windows_host = cfg!(windows) && ctx.env.shares_host_filesystem();
++    let spec = if windows_host {
++        // The executor starts in the workspace. A relative name avoids
++        // mixing separators in a Windows verbatim path.
++        ProcessSpec::new("tar.exe", &["--no-same-owner", "-xf", ARCHIVE])
++    } else {
++        let archive = format!("{workspace}/{ARCHIVE}");
++        ProcessSpec::new("sh", &[
++            "-c",
++            "tar --no-same-owner -xf \"$1\" -C \"$2\" && rm -f \"$1\"",
++            "petri-checkout",
++            &archive,
++            &workspace,
++        ])
++    };
+     let mut handle = ctx
+         .env
+@@ -321,4 +330,9 @@ async fn unpack(ctx: &StepCtx) -> Result<(), CheckoutError> {
+         )));
+     }
++    if windows_host {
++        tokio::fs::remove_file(Path::new(&workspace).join(ARCHIVE))
++            .await
++            .map_err(|error| CheckoutError(format!("could not remove checkout archive: {error}")))?;
++    }
+     Ok(())
+ }

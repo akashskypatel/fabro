@@ -1,6 +1,14 @@
 use std::path::Path;
 
+#[expect(clippy::disallowed_methods, reason = "Read Cargo's build-script target configuration.")]
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        // The worker's Petri startup overflows the 1 MiB MSVC main stack.
+        println!("cargo:rustc-link-arg-bin=fabro=/STACK:8388608");
+    }
+
     let metadata = fabro_build_support::collect_from(Path::new("."));
 
     for path in metadata.rerun_paths {

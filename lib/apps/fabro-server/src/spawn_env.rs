@@ -5,8 +5,16 @@ use tokio::process::Command;
 
 const WORKER_ENV_ALLOWLIST: &[&str] = &[
     EnvVars::PATH,
+    // Winsock uses SystemRoot to load its service providers after env_clear.
+    #[cfg(windows)]
+    "SystemRoot",
     EnvVars::HOME,
     EnvVars::TMPDIR,
+    // Without a writable temp root Windows falls back to the system directory.
+    #[cfg(windows)]
+    "TMP",
+    #[cfg(windows)]
+    "TEMP",
     EnvVars::USER,
     EnvVars::RUST_LOG,
     EnvVars::RUST_BACKTRACE,
@@ -101,6 +109,41 @@ fn apply_allowlist(cmd: &mut Command, keys: &[&str], lookup: &dyn Fn(&str) -> Op
         if let Some(value) = lookup(key) {
             cmd.env(key, value);
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::collections::HashMap;
+    use std::ffi::{OsStr, OsString};
+
+    use tokio::process::Command;
+
+    use super::{WORKER_ENV_ALLOWLIST, apply_allowlist};
+
+    #[test]
+    fn worker_allowlist_retains_system_root_and_scrubs_server_credentials() {
+        let mut worker = Command::new("fabro.exe");
+        worker.env("UNLISTED", "discard");
+        apply_allowlist(&mut worker, WORKER_ENV_ALLOWLIST, &|name| {
+            match name {
+                "SystemRoot" => Some(OsString::from(r"C:\Windows")),
+                "TMP" => Some(OsString::from(r"C:\Worker Temp")),
+                "TEMP" => Some(OsString::from(r"D:\Fallback")),
+                "SESSION_SECRET" | "FABRO_DEV_TOKEN" | "OPENAI_API_KEY" => {
+                    Some(OsString::from("fixture-secret"))
+                }
+                _ => None,
+            }
+        });
+        assert_eq!(
+            worker.as_std().get_envs().collect::<HashMap<_, _>>(),
+            HashMap::from([
+                (OsStr::new("SystemRoot"), Some(OsStr::new(r"C:\Windows"))),
+                (OsStr::new("TMP"), Some(OsStr::new(r"C:\Worker Temp"))),
+                (OsStr::new("TEMP"), Some(OsStr::new(r"D:\Fallback"))),
+            ])
+        );
     }
 }
 
