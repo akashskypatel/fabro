@@ -238,12 +238,17 @@ fn checked_in_workflows_keep_their_shape_and_references() {
             .expect("workflow paths sit under the repository root");
         let text = std::fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
-        let graph = WorkflowGraph::parse(&relative.display().to_string(), &text)
+        let relative = relative
+            .iter()
+            .map(|part| part.to_str().expect("UTF-8 workflow path"))
+            .collect::<Vec<_>>()
+            .join("/");
+        let graph = WorkflowGraph::parse(&relative, &text)
             .unwrap_or_else(|error| panic!("{error}"));
         writeln!(
             report,
             "{}: {} nodes={} edges={}",
-            relative.display(),
+            relative,
             graph.name(),
             graph.node_count(),
             graph.edge_count()

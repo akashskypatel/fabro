@@ -106,7 +106,9 @@ async fn create_get_replace_delete_and_reload_round_trip_sql_rows() -> anyhow::R
     );
 
     let mut replacement = settings(SandboxProviderKind::LOCAL);
-    replacement.cwd = Some("/workspace/custom".to_string());
+    let cwd = test.dir.path().join("custom");
+    let cwd = cwd.to_str().unwrap();
+    replacement.cwd = Some(cwd.to_owned());
     replacement
         .labels
         .insert("tier".to_string(), "dev".to_string());
@@ -115,7 +117,7 @@ async fn create_get_replace_delete_and_reload_round_trip_sql_rows() -> anyhow::R
         .replace(&created.id, &created.revision, replacement)
         .await?;
     assert_ne!(replaced.revision, created.revision);
-    assert_eq!(replaced.settings.cwd.as_deref(), Some("/workspace/custom"));
+    assert_eq!(replaced.settings.cwd.as_deref(), Some(cwd));
 
     let stale = test
         .store

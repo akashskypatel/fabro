@@ -65,6 +65,9 @@ pub(crate) fn resolve_goal_file_path(path_str: &str, base_dir: &Path) -> PathBuf
     if path.is_absolute() {
         path.to_path_buf()
     } else {
+        // Goal paths in portable workflow files use slash separators.
+        #[cfg(windows)]
+        let path = path_str.replace('/', std::path::MAIN_SEPARATOR_STR);
         base_dir.join(path)
     }
 }

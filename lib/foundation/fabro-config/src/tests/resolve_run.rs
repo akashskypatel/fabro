@@ -217,6 +217,8 @@ NODE_ENV = "development"
 
 #[test]
 fn resolves_environment_cwd_from_injected_server_catalog() {
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_str().unwrap();
     let settings = workflow_settings_from_toml_with_catalog(
         r#"
 _version = 1
@@ -224,18 +226,18 @@ _version = 1
 [run.environment]
 id = "host"
 "#,
-        r#"
+        &format!(
+            r#"
 [environments.host]
 provider = "local"
-cwd = "/srv/fabro/workspaces/team-a"
+cwd = {}
 "#,
+            toml::Value::String(cwd.to_owned())
+        ),
     )
     .expect("server-managed environment cwd should resolve");
 
-    assert_eq!(
-        settings.run.environment.cwd.as_deref(),
-        Some("/srv/fabro/workspaces/team-a")
-    );
+    assert_eq!(settings.run.environment.cwd.as_deref(), Some(cwd));
 }
 
 #[test]

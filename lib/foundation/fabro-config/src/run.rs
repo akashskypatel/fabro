@@ -210,13 +210,14 @@ file = "prompts/goal.md"
     fn load_run_config_leaves_absolute_goal_file_untouched() {
         let tmp = tempfile::tempdir().unwrap();
         let workflow_toml = tmp.path().join("workflow.toml");
+        let goal = tmp.path().join("goal.md");
+        let goal = goal.to_str().unwrap();
         std::fs::write(
             &workflow_toml,
-            r#"_version = 1
-
-[run.goal]
-file = "/etc/fabro/goal.md"
-"#,
+            format!(
+                "_version = 1\n\n[run.goal]\nfile = {}\n",
+                toml::Value::String(goal.to_owned())
+            ),
         )
         .unwrap();
 
@@ -226,7 +227,7 @@ file = "/etc/fabro/goal.md"
         else {
             panic!("expected file variant");
         };
-        assert_eq!(file.as_source(), "/etc/fabro/goal.md");
+        assert_eq!(file.as_source(), goal);
     }
 
     #[test]
