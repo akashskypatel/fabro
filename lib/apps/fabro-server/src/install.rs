@@ -15,6 +15,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
 use fabro_config::Storage;
 use fabro_config::bind::{Bind, BindRequest};
+#[cfg(not(unix))]
+use fabro_config::bind;
 use fabro_config::envfile::{EnvFileRemoval, EnvFileUpdate};
 use fabro_install::{
     GITHUB_APP_VAULT_KEYS, GITHUB_INSTALL_SECRET_KEYS, InstallListenConfig, InstallPersistencePlan,
@@ -751,6 +753,8 @@ fn lock_unpoisoned<'a, T>(mutex: &'a Mutex<T>, label: &'static str) -> MutexGuar
 
 fn install_listen_config(bind: &Bind) -> InstallListenConfig {
     match bind {
+        #[cfg(windows)]
+        Bind::LocalLoopback(address) => InstallListenConfig::Tcp(address.to_string()),
         Bind::Tcp(address) => InstallListenConfig::Tcp(address.to_string()),
         Bind::Unix(path) => InstallListenConfig::Unix(path.clone()),
     }
@@ -2271,10 +2275,6 @@ enum BoundInstallListener {
 async fn bind_install_listener(requested: &BindRequest) -> anyhow::Result<InstallListener> {
     match requested {
         BindRequest::Unix(path) => {
-            // W-A1c: the local server transport is Unix-socket-only today. On
-            // non-POSIX builds this arm refuses loudly instead of binding, so
-            // the install listener cannot run until W-A1c lands a Windows local
-            // transport (TCP loopback + secret-file bearer, or named pipes).
             #[cfg(unix)]
             {
                 if path.exists() {
@@ -2289,11 +2289,16 @@ async fn bind_install_listener(requested: &BindRequest) -> anyhow::Result<Instal
             #[cfg(not(unix))]
             {
                 let _ = path;
-                bail!(
-                    "the local server transport on Windows is not implemented yet (W-A1c): \
-                     fabro's server listens on a Unix domain socket, which does not exist on Windows"
-                );
+                bail!("{}", bind::WINDOWS_UNIX_BIND_ERROR);
             }
+        }
+        #[cfg(windows)]
+        BindRequest::LocalLoopback => {
+            let listener = TcpListener::bind(bind::LOCAL_LOOPBACK_BIND_ADDR).await?;
+            Ok(InstallListener {
+                bind:     Bind::Tcp(listener.local_addr()?),
+                listener: BoundInstallListener::Tcp(listener),
+            })
         }
         BindRequest::Tcp(address) => {
             let listener = TcpListener::bind(address).await?;

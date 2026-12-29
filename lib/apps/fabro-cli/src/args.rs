@@ -25,6 +25,7 @@ pub(crate) const LONG_VERSION: &str = concat!(
 
 #[derive(Parser)]
 #[command(name = "fabro", version, long_version = LONG_VERSION)]
+#[cfg_attr(windows, command(bin_name = "fabro"))]
 pub(crate) struct Cli {
     #[command(flatten)]
     pub(crate) globals: GlobalArgs,

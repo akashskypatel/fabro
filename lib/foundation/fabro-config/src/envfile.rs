@@ -5,7 +5,9 @@
 )]
 
 use std::collections::HashMap;
-use std::io::{self, Write as _};
+use std::io;
+#[cfg(not(windows))]
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,12 +221,6 @@ fn write_env_records(path: &Path, records: &[EnvFileRecord]) -> io::Result<()> {
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     std::fs::create_dir_all(&parent)?;
 
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("server.env");
-    let tmp_path = parent.join(format!(".{file_name}.tmp-{}", ulid::Ulid::new()));
-
     let mut data = records.to_vec();
     data.sort_by(|left, right| left.key.cmp(&right.key));
     let mut contents = String::new();
@@ -246,13 +242,24 @@ fn write_env_records(path: &Path, records: &[EnvFileRecord]) -> io::Result<()> {
         contents.push('\n');
     }
 
-    let mut file = std::fs::File::create(&tmp_path)?;
-    file.write_all(contents.as_bytes())?;
-    set_private_permissions(&tmp_path)?;
-    file.sync_all()?;
-    std::fs::rename(&tmp_path, path)?;
-    sync_parent_directory(&parent)?;
-    Ok(())
+    #[cfg(windows)]
+    return fabro_util::private_file::write_atomic(path, contents.as_bytes());
+
+    #[cfg(not(windows))]
+    {
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("server.env");
+        let tmp_path = parent.join(format!(".{file_name}.tmp-{}", ulid::Ulid::new()));
+        let mut file = std::fs::File::create(&tmp_path)?;
+        file.write_all(contents.as_bytes())?;
+        set_private_permissions(&tmp_path)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp_path, path)?;
+        sync_parent_directory(&parent)?;
+        Ok(())
+    }
 }
 
 fn records_to_entries(records: &[EnvFileRecord]) -> HashMap<String, EnvFileEntry> {
@@ -334,7 +341,7 @@ fn set_private_permissions(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn set_private_permissions(_path: &Path) -> io::Result<()> {
     Ok(())
 }

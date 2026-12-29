@@ -73,6 +73,23 @@ impl LocalServerConfig {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn discover_loopback_target(
+    storage_dir: &Path,
+    expected_bind: Option<&fabro_config::bind::Bind>,
+) -> Result<fabro_client::ServerTarget> {
+    let runtime = fabro_config::RuntimeDirectory::new(storage_dir);
+    let bind = fabro_config::daemon::ServerDaemon::discover_local_loopback(&runtime)?
+        .with_context(|| {
+            format!("No running local loopback server found for {}", storage_dir.display())
+        })?;
+    anyhow::ensure!(
+        expected_bind.is_none_or(|expected| *expected == bind),
+        "Local server changed during connection setup"
+    );
+    bind.to_target().parse()
+}
+
 pub(crate) fn storage_dir_from_toml(source: &str) -> Result<PathBuf> {
     let document: toml::Value = toml::from_str(source).context("failed to parse settings file")?;
     Ok(user_config::storage_dir_from_document(&document, None))

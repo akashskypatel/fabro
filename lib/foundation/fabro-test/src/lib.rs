@@ -223,25 +223,40 @@ pub fn apply_test_isolation(cmd: &mut std::process::Command, home_dir: &Path) {
 
 #[must_use]
 pub fn isolated_env(home_dir: &Path) -> HashMap<String, String> {
+    isolated_env_with_lookup(home_dir, |name| std::env::var_os(name))
+}
+
+fn isolated_env_with_lookup(
+    home_dir: &Path,
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> HashMap<String, String> {
     let mut env = HashMap::new();
     if let Some(coverage) =
-        std::env::var_os(EnvVars::LLVM_PROFILE_FILE).and_then(|value| value.into_string().ok())
+        lookup(EnvVars::LLVM_PROFILE_FILE).and_then(|value| value.into_string().ok())
     {
         env.insert(EnvVars::LLVM_PROFILE_FILE.to_string(), coverage);
     }
-    if let Some(path) = std::env::var_os(EnvVars::PATH).and_then(|value| value.into_string().ok()) {
+    if let Some(path) = lookup(EnvVars::PATH).and_then(|value| value.into_string().ok()) {
         env.insert(EnvVars::PATH.to_string(), path);
+    }
+    #[cfg(windows)]
+    if let Some(value) = lookup("SystemRoot").and_then(|value| value.into_string().ok()) {
+        env.insert("SystemRoot".to_string(), value);
     }
     for name in EnvVars::PETRI_SANDBOX_PLUGIN_VARS
         .iter()
         .chain(EnvVars::DOCKER_VARS)
     {
-        if let Some(value) = std::env::var_os(name).and_then(|value| value.into_string().ok()) {
+        if let Some(value) = lookup(name).and_then(|value| value.into_string().ok()) {
             env.insert((*name).to_string(), value);
         }
     }
     env.insert(EnvVars::NO_COLOR.to_string(), "1".to_string());
     env.insert(EnvVars::HOME.to_string(), home_dir.display().to_string());
+    #[cfg(windows)]
+    for key in ["TMP", "TEMP"] {
+        env.insert(key.to_owned(), home_dir.display().to_string());
+    }
     env.insert(
         EnvVars::FABRO_NO_UPGRADE_CHECK.to_string(),
         "true".to_string(),
@@ -279,6 +294,10 @@ fn apply_test_isolation_with_lookup(
     if let Some(path) = lookup(EnvVars::PATH) {
         cmd.env(EnvVars::PATH, path);
     }
+    #[cfg(windows)]
+    if let Some(value) = lookup("SystemRoot") {
+        cmd.env("SystemRoot", value);
+    }
     // Petri reads its sandbox settings from these, in the server a test
     // starts and in the workers that server launches; a developer's
     // override reaches them like `PATH` does, and so does the Docker daemon
@@ -293,6 +312,8 @@ fn apply_test_isolation_with_lookup(
     }
     cmd.env(EnvVars::NO_COLOR, "1");
     cmd.env(EnvVars::HOME, home_dir);
+    #[cfg(windows)]
+    cmd.env("TMP", home_dir).env("TEMP", home_dir);
     cmd.env(EnvVars::FABRO_NO_UPGRADE_CHECK, "true")
         .env(EnvVars::FABRO_HTTP_PROXY_POLICY, "disabled")
         .env(EnvVars::FABRO_TELEMETRY, "off")
@@ -404,7 +425,7 @@ pub struct TestContext {
     active_socket_path:   PathBuf,
     isolated_server:      Option<ServerPaths>,
     managed_storage_dirs: Vec<PathBuf>,
-    _context_root:        tempfile::TempDir,
+    _context_root:        Option<tempfile::TempDir>,
 }
 
 #[derive(Debug, Clone)]
@@ -593,7 +614,13 @@ fn with_session_lock<T>(root: &Path, f: impl FnOnce() -> T) -> T {
             continue;
         }
         ensure_parent_dir(&lock_path);
-        match File::create(&lock_path) {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+        {
             Ok(f) => break f,
             Err(_) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(10));
@@ -615,6 +642,28 @@ fn with_session_lock<T>(root: &Path, f: impl FnOnce() -> T) -> T {
     fabro_proc::flock_unlock(&lock_file)
         .unwrap_or_else(|err| panic!("failed to unlock {}: {err}", lock_path.display()));
     result
+}
+
+// Stale collection is opportunistic: another session may be initializing
+// while it holds this lock, and must not delay an unrelated test context.
+fn try_with_stale_session_lock<T>(root: &Path, f: impl FnOnce() -> T) -> Option<T> {
+    let lock_path = session_lock_path(root);
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent).ok()?;
+    }
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)
+        .ok()?;
+    if !fabro_proc::try_flock_exclusive(&lock_file).ok()? {
+        return None;
+    }
+    let result = f();
+    let _ = fabro_proc::flock_unlock(&lock_file);
+    Some(result)
 }
 
 // Iterate `<root>/clients/` and for each marker file attempt a
@@ -809,8 +858,7 @@ fn write_test_server_dev_token(storage_dir: &Path) {
     ])
     .unwrap_or_else(|err| panic!("failed to write {}: {err}", server_env_path.display()));
     let dev_token_path = runtime_directory.dev_token_path();
-    ensure_parent_dir(&dev_token_path);
-    std::fs::write(&dev_token_path, TEST_DEV_TOKEN)
+    fabro_util::dev_token::write_dev_token(&dev_token_path, TEST_DEV_TOKEN)
         .unwrap_or_else(|err| panic!("failed to write {}: {err}", dev_token_path.display()));
 }
 
@@ -846,6 +894,7 @@ fn server_target_from_table(table: &TomlMap<String, TomlValue>) -> Option<String
         .map(ToOwned::to_owned)
 }
 
+#[cfg(not(windows))]
 fn set_server_target(table: &mut TomlMap<String, TomlValue>, socket_path: &Path) {
     let cli_entry = table
         .entry("cli".to_string())
@@ -900,6 +949,8 @@ fn sync_home_settings(
             }
             Err(err) => panic!("failed to read {}: {err}", settings_path.display()),
         };
+    #[cfg(windows)]
+    let _ = had_explicit_target;
 
     table
         .entry("_version".to_string())
@@ -909,9 +960,14 @@ fn sync_home_settings(
         set_server_storage_root(&mut table, storage_dir);
     }
 
+    #[cfg(not(windows))]
     if force_server_target || (!had_explicit_storage && !had_explicit_target) {
         set_server_target(&mut table, socket_path);
     } else if had_explicit_storage && !had_explicit_target {
+        clear_server_target(&mut table);
+    }
+    #[cfg(windows)]
+    if force_server_target {
         clear_server_target(&mut table);
     }
 
@@ -919,7 +975,10 @@ fn sync_home_settings(
         let mut rest = table.clone();
         clear_server_storage(&mut rest);
         rest.remove("_version");
+        #[cfg(not(windows))]
         let managed_target = !had_explicit_target && !force_server_target;
+        #[cfg(windows)]
+        let managed_target = false;
         if managed_target {
             clear_server_target(&mut rest);
         }
@@ -1048,6 +1107,14 @@ fn server_runtime_directory(server: &ServerPaths) -> RuntimeDirectory {
 }
 
 fn server_running(server: &ServerPaths) -> bool {
+    #[cfg(windows)]
+    {
+        return ServerDaemon::discover_local_loopback(&server_runtime_directory(server))
+            .ok()
+            .flatten()
+            .is_some();
+    }
+    #[cfg(not(windows))]
     ServerDaemon::load_running(&server_runtime_directory(server))
         .ok()
         .flatten()
@@ -1090,23 +1157,46 @@ fn ensure_server_running(fabro_bin: &Path, server: &ServerPaths, config_path: &P
         .unwrap_or_else(|err| panic!("failed to create {}: {err}", server.storage_dir.display()));
     seed_storage_environments(&server.storage_dir);
     write_test_server_dev_token(&server.storage_dir);
-    ServerDaemon::remove(&server_runtime_directory(server));
-    let _ = std::fs::remove_file(&server.socket_path);
+    #[cfg(not(windows))]
+    {
+        ServerDaemon::remove(&server_runtime_directory(server));
+        let _ = std::fs::remove_file(&server.socket_path);
+    }
 
     let mut bootstrap = std::process::Command::new(fabro_bin);
     apply_test_isolation(&mut bootstrap, &server.root);
-    let output = bootstrap
-        .env("SESSION_SECRET", TEST_SESSION_SECRET)
+    bootstrap.env("SESSION_SECRET", TEST_SESSION_SECRET)
         .env("FABRO_HOME", &server.root)
         .args(["server", "start"])
         .arg("--storage-dir")
         .arg(&server.storage_dir)
-        .arg("--bind")
-        .arg(&server.socket_path)
-        .arg("--config")
-        .arg(config_path)
+        .arg("--bind");
+    #[cfg(windows)]
+    bootstrap.arg("local-loopback");
+    #[cfg(not(windows))]
+    bootstrap.arg(&server.socket_path);
+    bootstrap.arg("--config").arg(config_path);
+    #[cfg(not(windows))]
+    let output = bootstrap
         .output()
         .unwrap_or_else(|err| panic!("failed to execute {}: {err}", fabro_bin.display()));
+    // A detached Windows daemon can inherit the launcher's output pipes.
+    // Wait for the launcher only, keeping diagnostics without waiting for EOF.
+    #[cfg(windows)]
+    let output = {
+        let log = tempfile::NamedTempFile::new_in(&server.root).expect("server startup log");
+        let status = bootstrap
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(log.reopen().expect("open startup log"))
+            .status()
+            .unwrap_or_else(|err| panic!("failed to execute {}: {err}", fabro_bin.display()));
+        Output {
+            status,
+            stdout: Vec::new(),
+            stderr: std::fs::read(log.path()).expect("read server startup log"),
+        }
+    };
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -1119,16 +1209,17 @@ fn ensure_server_running(fabro_bin: &Path, server: &ServerPaths, config_path: &P
     wait_for_server_running(server);
 }
 
+#[cfg(not(windows))]
 #[expect(
     clippy::disallowed_methods,
     reason = "This sync test helper polls child shutdown during cleanup without requiring a Tokio runtime."
 )]
-fn stop_test_server(server: &ServerPaths) {
+fn stop_test_server(server: &ServerPaths) -> bool {
     let runtime_directory = server_runtime_directory(server);
     let Some(daemon) = ServerDaemon::read(&runtime_directory).ok().flatten() else {
         let _ = std::fs::remove_file(&server.socket_path);
         ServerDaemon::remove(&runtime_directory);
-        return;
+        return true;
     };
 
     fabro_proc::sigterm(daemon.pid);
@@ -1136,16 +1227,37 @@ fn stop_test_server(server: &ServerPaths) {
     let poll = std::time::Duration::from_millis(50);
     let timeout = test_server_stop_timeout();
     let mut elapsed = std::time::Duration::ZERO;
-    while elapsed < timeout && fabro_proc::process_running(daemon.pid) {
+    let still_running = || fabro_proc::process_running(daemon.pid);
+    while elapsed < timeout && still_running() {
         std::thread::sleep(poll);
         elapsed += poll;
     }
-    if fabro_proc::process_running(daemon.pid) {
+    if still_running() {
         fabro_proc::sigkill(daemon.pid);
     }
 
     let _ = std::fs::remove_file(&server.socket_path);
     ServerDaemon::remove(&runtime_directory);
+    true
+}
+
+#[cfg(windows)]
+fn stop_test_server(server: &ServerPaths) -> bool {
+    let dir = server_runtime_directory(server);
+    match ServerDaemon::load_running(&dir) {
+        Ok(Some(daemon)) => {
+            if let Err(err) = daemon.stop_managed(&dir, test_server_stop_timeout()) {
+                eprintln!("failed to stop test server in {}: {err:#}", server.storage_dir.display());
+                return false;
+            }
+            true
+        }
+        Ok(None) => !dir.record_path().exists(),
+        Err(err) => {
+            eprintln!("failed to inspect test server in {}: {err:#}", server.storage_dir.display());
+            false
+        }
+    }
 }
 
 fn test_server_stop_timeout() -> std::time::Duration {
@@ -1179,47 +1291,111 @@ fn isolated_server_paths(
     }
 }
 
-fn reap_isolated_servers(root: &Path) {
+#[cfg(windows)]
+fn cleanup_failed(root: &Path) -> bool {
+    root.join("cleanup-failed").try_exists().unwrap_or(true)
+}
+
+#[cfg(not(windows))]
+fn cleanup_failed(_root: &Path) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn reap_isolated_servers(root: &Path) -> bool {
     let isolated_root = root.join("isolated");
-    let Ok(entries) = std::fs::read_dir(&isolated_root) else {
-        return;
+    let entries = match std::fs::read_dir(&isolated_root) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
     };
 
-    for entry in entries.filter_map(Result::ok) {
+    let mut stopped = true;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            stopped = false;
+            continue;
+        };
         let server_root = entry.path();
-        if !server_root.is_dir() {
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => {}
+            Ok(_) => continue,
+            Err(_) => {
+                stopped = false;
+                continue;
+            }
+        }
+        // A custom storage path is intentionally never read from disk by the
+        // reaper. Its owner must stop it; after a crash, preserve the tree.
+        if server_root.join("custom-storage").try_exists().unwrap_or(true) {
+            stopped = false;
             continue;
         }
-        stop_test_server(&ServerPaths {
+        if stop_test_server(&ServerPaths {
             root:        server_root.clone(),
             storage_dir: server_root.join("storage"),
             socket_path: server_root.join("fabro.sock"),
             config_path: server_root.join("settings.toml"),
-        });
-        let _ = std::fs::remove_dir_all(server_root);
+        }) {
+            let _ = std::fs::remove_dir_all(server_root);
+        } else {
+            stopped = false;
+        }
+    }
+    stopped
+}
+
+#[cfg(not(windows))]
+fn reap_isolated_servers(root: &Path) -> bool {
+    let isolated_root = root.join("isolated");
+    let Ok(entries) = std::fs::read_dir(&isolated_root) else {
+        return true;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let server_root = entry.path();
+        if server_root.is_dir() {
+            stop_test_server(&ServerPaths {
+                root: server_root.clone(),
+                storage_dir: server_root.join("storage"),
+                socket_path: server_root.join("fabro.sock"),
+                config_path: server_root.join("settings.toml"),
+            });
+            let _ = std::fs::remove_dir_all(server_root);
+        }
+    }
+    true
+}
+
+fn release_session_marker(slot: &Mutex<Option<(PathBuf, File)>>, root: &Path) {
+    let marker_path = session_marker_path(root, current_pid());
+    let mut marker = slot.lock().expect("MARKER_HANDLE lock poisoned");
+    if marker.as_ref().is_some_and(|(path, _)| *path == marker_path) {
+        marker.take();
+        let _ = std::fs::remove_file(marker_path);
     }
 }
 
 fn cleanup_session_root(root: &Path) {
     with_session_lock(root, || {
+        // A new context may have registered after the last drop released the
+        // refcount lock but before cleanup acquired the session lock.
+        if session_refs().lock().expect("session refs lock poisoned").contains_key(root) {
+            return;
+        }
         // Release our own advisory lock first so `live_marker_count`
         // below can observe that no one is holding the marker file,
         // then remove the file. Order matters: if we unlinked before
         // dropping the handle, peers would still see our LOCK_SH on
         // the (now-unlinked but still open) inode and count us as
         // live, preventing the server teardown.
-        {
-            let mut slot = MARKER_HANDLE.lock().expect("MARKER_HANDLE lock poisoned");
-            // Dropping the File closes the FD and releases LOCK_SH.
-            slot.take();
-        }
-        let marker_path = session_marker_path(root, current_pid());
-        let _ = std::fs::remove_file(&marker_path);
+        release_session_marker(&MARKER_HANDLE, root);
         let live_count = live_marker_count(root);
         if live_count == 0 {
-            stop_test_server(&shared_server_paths(root));
-            reap_isolated_servers(root);
-            let _ = std::fs::remove_dir_all(root);
+            let shared_stopped = stop_test_server(&shared_server_paths(root));
+            let isolated_stopped = reap_isolated_servers(root);
+            if shared_stopped && isolated_stopped && !cleanup_failed(root) {
+                let _ = std::fs::remove_dir_all(root);
+            }
         }
     });
 }
@@ -1246,11 +1422,13 @@ fn reap_stale_session_roots(mode: SessionMode) {
         if !file_name.starts_with(expected_prefix) {
             continue;
         }
-        with_session_lock(&root, || {
+        try_with_stale_session_lock(&root, || {
             if live_marker_count(&root) == 0 {
-                stop_test_server(&shared_server_paths(&root));
-                reap_isolated_servers(&root);
-                let _ = std::fs::remove_dir_all(&root);
+                let shared_stopped = stop_test_server(&shared_server_paths(&root));
+                let isolated_stopped = reap_isolated_servers(&root);
+                if shared_stopped && isolated_stopped && !cleanup_failed(&root) {
+                    let _ = std::fs::remove_dir_all(&root);
+                }
             }
         });
     }
@@ -1427,6 +1605,8 @@ impl TestContext {
                 );
             }
             write_marker(&session_paths.root);
+            let mut refs = session_refs().lock().expect("session refs lock poisoned");
+            *refs.entry(session_paths.root.clone()).or_default() += 1;
         });
 
         let temp_dir = root_path.join("temp");
@@ -1472,11 +1652,6 @@ impl TestContext {
             (regex::escape(&test_run_id), "[TEST_RUN]".to_string()),
         ];
 
-        {
-            let mut refs = session_refs().lock().expect("session refs lock poisoned");
-            *refs.entry(session_paths.root.clone()).or_default() += 1;
-        }
-
         Self {
             temp_dir,
             home_dir,
@@ -1489,7 +1664,7 @@ impl TestContext {
             active_socket_path: session_paths.server.socket_path,
             isolated_server: None,
             managed_storage_dirs: Vec::new(),
-            _context_root: context_root,
+            _context_root: Some(context_root),
         }
     }
 
@@ -1787,6 +1962,16 @@ impl TestContext {
     }
 
     pub fn server_target(&self) -> String {
+        #[cfg(windows)]
+        {
+            return ServerDaemon::discover_local_loopback(
+                &Storage::new(&self.storage_dir).runtime_directory(),
+            )
+            .expect("test server discovery should succeed")
+            .expect("test server should be running")
+            .to_target();
+        }
+        #[cfg(not(windows))]
         self.active_socket_path.display().to_string()
     }
 
@@ -1801,6 +1986,11 @@ impl TestContext {
             isolated_server_paths(&self.session_root, &self.test_case_id, storage_dir_override);
         std::fs::create_dir_all(&server.root)
             .unwrap_or_else(|err| panic!("failed to create {}: {err}", server.root.display()));
+        #[cfg(windows)]
+        if server.storage_dir != server.root.join("storage") {
+            std::fs::write(server.root.join("custom-storage"), b"")
+                .expect("mark custom test server storage");
+        }
         sync_home_settings(
             &settings_path,
             &server.storage_dir,
@@ -1899,8 +2089,9 @@ impl TestContext {
 
 impl Drop for TestContext {
     fn drop(&mut self) {
+        let mut stopped = true;
         for storage_dir in &self.managed_storage_dirs {
-            stop_test_server(&ServerPaths {
+            stopped &= stop_test_server(&ServerPaths {
                 root:        storage_dir.clone(),
                 storage_dir: storage_dir.clone(),
                 socket_path: PathBuf::new(),
@@ -1909,9 +2100,24 @@ impl Drop for TestContext {
         }
 
         if let Some(server) = &self.isolated_server {
-            stop_test_server(server);
-            let _ = std::fs::remove_dir_all(&server.root);
+            if stop_test_server(server) {
+                let _ = std::fs::remove_dir_all(&server.root);
+            } else {
+                stopped = false;
+            }
         }
+
+        #[cfg(windows)]
+        if !stopped {
+            if let Some(context_root) = self._context_root.take() {
+                let _ = context_root.keep();
+            }
+            if let Err(err) = std::fs::write(self.session_root.join("cleanup-failed"), b"") {
+                eprintln!("failed to mark test cleanup failure in {}: {err}", self.session_root.display());
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = stopped;
 
         let is_last_ref = {
             let mut refs = session_refs().lock().expect("session refs lock poisoned");
@@ -2635,6 +2841,30 @@ macro_rules! e2e_openai {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_isolation_keeps_system_root_and_scrubs_credentials() {
+        let lookup = |name: &str| match name {
+            "SystemRoot" => Some(std::ffi::OsString::from(r"C:\Windows")),
+            "GITHUB_TOKEN" => Some(std::ffi::OsString::from("must-not-leak")),
+            _ => None,
+        };
+        let root = Path::new(r"C:\test-home");
+        let env = isolated_env_with_lookup(root, lookup);
+        assert_eq!(env.get("SystemRoot").map(String::as_str), Some(r"C:\Windows"));
+        assert!(!env.contains_key("GITHUB_TOKEN"));
+
+        let mut cmd = std::process::Command::new("fabro");
+        apply_test_isolation_with_lookup(&mut cmd, root, lookup);
+        let values: HashMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(values.get(std::ffi::OsStr::new("SystemRoot")), Some(&Some(std::ffi::OsStr::new(r"C:\Windows"))));
+        assert!(!values.contains_key(std::ffi::OsStr::new("GITHUB_TOKEN")));
+        for name in ["TMP", "TEMP"] {
+            assert_eq!(env.get(name).map(String::as_str), root.to_str());
+            assert_eq!(values.get(std::ffi::OsStr::new(name)), Some(&Some(root.as_os_str())));
+        }
+    }
+
     #[test]
     fn shared_twin_survives_successive_test_runtimes() {
         let first = tokio::runtime::Builder::new_current_thread()
@@ -2824,6 +3054,141 @@ mod tests {
         assert_eq!(parsed["server"]["storage"]["root"].as_str(), Some(root));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn managed_windows_settings_follow_storage_and_preserve_explicit_target() {
+        let root = tempfile::tempdir().unwrap();
+        let settings = root.path().join("home/settings.toml");
+        let shared = root.path().join("shared");
+        let isolated = root.path().join("isolated");
+        let socket = root.path().join("unused.sock");
+        sync_home_settings(&settings, &shared, &socket, false);
+        let table = parse_settings_table(&std::fs::read_to_string(&settings).unwrap(), &settings);
+        assert_eq!(server_storage_root_from_table(&table), Some(shared));
+        assert_eq!(server_target_from_table(&table), None);
+
+        sync_home_settings(&settings, &isolated, &socket, true);
+        let table = parse_settings_table(&std::fs::read_to_string(&settings).unwrap(), &settings);
+        assert_eq!(server_storage_root_from_table(&table), Some(isolated.clone()));
+        assert_eq!(server_target_from_table(&table), None);
+
+        let mut table = table;
+        let target = "https://example.invalid/api/v1";
+        let explicit: TomlValue = "[target]\ntype = 'http'\nurl = 'https://example.invalid/api/v1'"
+            .parse()
+            .unwrap();
+        table.insert("cli".into(), explicit);
+        write_settings_table(&settings, &table);
+        sync_home_settings(&settings, &isolated, &socket, false);
+        let table = parse_settings_table(&std::fs::read_to_string(&settings).unwrap(), &settings);
+        assert_eq!(server_target_from_table(&table).as_deref(), Some(target));
+
+        sync_home_settings(&settings, &isolated, &socket, true);
+        let table = parse_settings_table(&std::fs::read_to_string(&settings).unwrap(), &settings);
+        assert_eq!(server_target_from_table(&table), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_server_token_is_private() {
+        let root = tempfile::tempdir().unwrap();
+        write_test_server_dev_token(root.path());
+        let path = Storage::new(root.path()).runtime_directory().dev_token_path();
+        assert_eq!(fabro_util::private_file::read(&path).unwrap(), TEST_DEV_TOKEN.as_bytes());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_custom_server_cleanup_preserves_context_across_multiple_refs() {
+        let session = tempfile::tempdir().unwrap();
+        let session_root = session.path().join("session");
+        std::fs::create_dir_all(&session_root).unwrap();
+        let context_root = tempfile::tempdir().unwrap();
+        let retained_path = context_root.path().to_path_buf();
+        let storage = retained_path.join("custom-storage");
+        let server = isolated_server_paths(&session_root, "case", Some(storage.clone()));
+        std::fs::create_dir_all(&server.root).unwrap();
+        std::fs::write(server.root.join("custom-storage"), b"").unwrap();
+        let record = Storage::new(&storage).runtime_directory().record_path();
+        ensure_parent_dir(&record);
+        std::fs::write(&record, b"invalid record").unwrap();
+        let make_context = |root: tempfile::TempDir, server: Option<ServerPaths>| TestContext {
+            temp_dir: root.path().join("temp"),
+            home_dir: root.path().join("home"),
+            storage_dir: storage.clone(),
+            test_case_id: "case".into(),
+            test_run_id: "run".into(),
+            session_root: session_root.clone(),
+            fabro_bin: PathBuf::new(),
+            filters: Vec::new(),
+            active_socket_path: PathBuf::new(),
+            isolated_server: server,
+            managed_storage_dirs: Vec::new(),
+            _context_root: Some(root),
+        };
+        session_refs().lock().unwrap().insert(session_root.clone(), 2);
+        let first = make_context(context_root, Some(server));
+        let last = make_context(tempfile::tempdir().unwrap(), None);
+        drop(first);
+        assert!(record.exists());
+        assert!(cleanup_failed(&session_root));
+        drop(last);
+        assert!(record.exists());
+        assert!(session_root.exists());
+        std::fs::remove_dir_all(retained_path).unwrap();
+    }
+
+    #[test]
+    fn session_marker_release_only_touches_the_matching_session() {
+        let root = tempfile::tempdir().unwrap();
+        let held = root.path().join("held");
+        let other = root.path().join("other");
+        let marker = session_marker_path(&held, current_pid());
+        ensure_parent_dir(&marker);
+        let file = File::create(&marker).unwrap();
+        let slot = Mutex::new(Some((marker.clone(), file)));
+        release_session_marker(&slot, &other);
+        assert!(slot.lock().unwrap().is_some());
+        assert!(marker.exists());
+        release_session_marker(&slot, &held);
+        assert!(slot.lock().unwrap().is_none());
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn session_cleanup_rechecks_registration_after_last_drop() {
+        let root = tempfile::tempdir().unwrap();
+        let session_root = root.path().join("session");
+        std::fs::create_dir_all(&session_root).unwrap();
+        let marker = session_marker_path(&session_root, current_pid());
+        ensure_parent_dir(&marker);
+        std::fs::write(&marker, b"active").unwrap();
+
+        // Model a new registration that wins the session lock after a prior
+        // last drop decided to clean up, but before cleanup acquires the lock.
+        with_session_lock(&session_root, || {
+            session_refs().lock().unwrap().insert(session_root.clone(), 1);
+        });
+        cleanup_session_root(&session_root);
+        assert!(marker.exists());
+        assert!(session_root.exists());
+        session_refs().lock().unwrap().remove(&session_root);
+    }
+
+    #[test]
+    fn stale_collection_skips_a_locked_session_without_truncating_its_lock_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("session");
+        let lock_path = session_lock_path(&session);
+        ensure_parent_dir(&lock_path);
+        std::fs::write(&lock_path, b"preserve").unwrap();
+        with_session_lock(&session, || {
+            assert_eq!(try_with_stale_session_lock(&session, || 1), None);
+        });
+        assert_eq!(std::fs::read(&lock_path).unwrap(), b"preserve");
+        assert_eq!(try_with_stale_session_lock(&session, || 2), Some(2));
+    }
+
     #[test]
     fn session_paths_share_nextest_storage_dir() {
         let (_, run_id, paths) = session_paths_for_run_id(Some("nextest-run-123"));
@@ -2941,7 +3306,7 @@ mod tests {
             active_socket_path:   context_root.path().join("fabro.sock"),
             isolated_server:      None,
             managed_storage_dirs: Vec::new(),
-            _context_root:        context_root,
+            _context_root:        Some(context_root),
         };
 
         let run_args = context

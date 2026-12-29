@@ -868,8 +868,9 @@ fn start_with_malformed_default_settings_errors_without_entering_install_mode() 
     ");
 }
 
+#[cfg(not(windows))]
 #[test]
-fn start_without_bind_uses_home_socket_instead_of_storage_socket() {
+fn start_without_bind_uses_platform_local_endpoint() {
     let context = test_context!();
     let storage_root = isolated_storage_dir();
     let storage_dir = storage_root.path().join("storage");
@@ -908,6 +909,68 @@ fn start_without_bind_uses_home_socket_instead_of_storage_socket() {
         .args(["server", "stop"])
         .assert()
         .success();
+}
+
+#[cfg(windows)]
+#[test]
+fn start_without_bind_uses_platform_local_endpoint() {
+    use fabro_config::bind::Bind;
+    use fabro_config::daemon::ServerDaemon;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let storage = dir.path().join("storage");
+    let config = dir.path().join("settings.toml");
+    std::fs::create_dir_all(&home).unwrap();
+    write_dev_token_server_settings(
+        &config,
+        &format!(
+            "[server.storage]\nroot = {}\n",
+            toml::Value::String(storage.to_string_lossy().into_owned())
+        ),
+    );
+    provision_dev_token_auth(&home, &storage);
+
+    let process = || {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_fabro"));
+        apply_test_isolation(&mut cmd, &home);
+        cmd.current_dir(dir.path()).env(EnvVars::FABRO_CONFIG, &config);
+        cmd
+    };
+    let command = || assert_cmd::Command::from_std(process());
+    // Wait for the launcher, without waiting for EOF on a captured stream
+    // that the detached Windows daemon could still have open.
+    let launched = process()
+        .args(["server", "start", "--no-web"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(
+        launched.success(),
+        "server launch failed with {launched}: {}",
+        std::fs::read_to_string(storage.join("logs/server.log")).unwrap_or_default()
+    );
+    let cleanup = scopeguard::guard((), |()| {
+        let _ = command().args(["server", "stop", "--timeout", "5"]).output();
+    });
+
+    let runtime = Storage::new(&storage).runtime_directory();
+    let discovered = ServerDaemon::discover_local_loopback(&runtime).unwrap().unwrap();
+    let Bind::LocalLoopback(addr) = discovered else {
+        panic!("expected a managed loopback bind");
+    };
+    assert_eq!(addr.ip(), std::net::Ipv4Addr::LOCALHOST);
+    assert_ne!(addr.port(), 0);
+
+    let output = command().args(["server", "status", "--json"]).assert().success();
+    let json: serde_json::Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    assert_eq!(json["bind"].as_str(), Some(addr.to_string().as_str()));
+    command().args(["ps", "--json"]).assert().success();
+
+    command().args(["server", "stop", "--timeout", "5"]).assert().success();
+    scopeguard::ScopeGuard::into_inner(cleanup);
+    assert!(ServerDaemon::read(&runtime).unwrap().is_none());
 }
 
 #[test]

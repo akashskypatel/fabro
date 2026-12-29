@@ -4,7 +4,6 @@ use fabro_http::header::AUTHORIZATION;
 
 use crate::args::AuthLogoutArgs;
 use crate::command_context::CommandContext;
-use crate::user_config;
 use crate::user_config::ServerTarget;
 
 pub(super) async fn logout_command(args: AuthLogoutArgs, base_ctx: &CommandContext) -> Result<()> {
@@ -36,7 +35,7 @@ pub(super) async fn logout_command(args: AuthLogoutArgs, base_ctx: &CommandConte
         return Ok(());
     }
 
-    let target = user_config::resolve_server_target(&args.server, base_ctx.user_settings())?;
+    let target = super::resolve_auth_target(&args.server, base_ctx)?;
     let Some(entry) = store.get(&target)? else {
         fabro_util::printerr!(printer, "Not logged in to {}.", target);
         return Ok(());

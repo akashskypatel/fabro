@@ -95,6 +95,18 @@ impl RuntimeDirectory {
     }
 
     #[must_use]
+    #[cfg(windows)]
+    pub fn endpoint_path(&self) -> PathBuf {
+        self.root.join("fabro.endpoint")
+    }
+
+    #[must_use]
+    #[cfg(windows)]
+    pub(crate) fn record_lock_path(&self) -> PathBuf {
+        self.root.join("server-record.lock")
+    }
+
+    #[must_use]
     pub fn lock_path(&self) -> PathBuf {
         self.root.join("server.lock")
     }

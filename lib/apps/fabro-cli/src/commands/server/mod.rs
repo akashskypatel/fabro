@@ -329,9 +329,7 @@ fn install_url_hint(bind: &Bind, token: &str) -> Option<String> {
 }
 
 pub(super) fn bind_to_browser_url(bind: &Bind) -> Option<String> {
-    let Bind::Tcp(addr) = bind else {
-        return None;
-    };
+    let addr = bind.tcp_address()?;
 
     let browser_addr = match addr.ip() {
         IpAddr::V4(ip) if ip.is_unspecified() => {
@@ -340,7 +338,7 @@ pub(super) fn bind_to_browser_url(bind: &Bind) -> Option<String> {
         IpAddr::V6(ip) if ip.is_unspecified() => {
             SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), addr.port())
         }
-        _ => *addr,
+        _ => addr,
     };
     Some(format!("http://{browser_addr}"))
 }

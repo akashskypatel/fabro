@@ -95,9 +95,13 @@ where
 fn spawn_shutdown_orchestrator(
     shutdown: CancellationToken,
     state: Arc<AppState>,
+    #[cfg(windows)] stop: Option<fabro_proc::win32::ServerShutdown>,
 ) -> JoinHandle<()> {
-    let signal = async {
-        shutdown_signal().await;
+    let signal = async move {
+        shutdown_signal(
+            #[cfg(windows)]
+            stop,
+        ).await;
         set_server_title(ServerTitlePhase::Stopping, None);
     };
     let cleanup = async move {
@@ -536,15 +540,24 @@ pub fn resolve_bind_request_from_server_settings(
 ) -> anyhow::Result<BindRequest> {
     match explicit_bind.map(bind::parse_bind).transpose()? {
         Some(bind) => Ok(bind),
-        None => Ok(resolved_bind_request(&settings.server)),
+        None => resolved_bind_request(&settings.server),
     }
 }
 
-fn resolved_bind_request(resolved_server_settings: &ServerNamespace) -> BindRequest {
-    match &resolved_server_settings.listen {
+fn resolved_bind_request(
+    resolved_server_settings: &ServerNamespace,
+) -> anyhow::Result<BindRequest> {
+    Ok(match &resolved_server_settings.listen {
+        #[cfg(windows)]
+        ServerListenSettings::Tcp {
+            managed_local: true, ..
+        } => BindRequest::LocalLoopback,
+        #[cfg(windows)]
+        ServerListenSettings::Unix { .. } => bail!("{}", bind::WINDOWS_UNIX_BIND_ERROR),
+        #[cfg(not(windows))]
         ServerListenSettings::Unix { path } => BindRequest::Unix(PathBuf::from(path)),
         ServerListenSettings::Tcp { address, .. } => BindRequest::Tcp(*address),
-    }
+    })
 }
 
 fn absolute_path(path: PathBuf) -> anyhow::Result<PathBuf> {
@@ -869,6 +882,11 @@ where
         );
     }
 
+    #[cfg(windows)]
+    let stop = match &bind_addr {
+        Bind::Tcp(addr) => Some(fabro_proc::win32::ServerShutdown::listen(addr.port())?),
+        _ => None,
+    };
     on_ready(&bind_addr)?;
 
     #[cfg(debug_assertions)]
@@ -891,7 +909,12 @@ where
         None
     };
 
-    let cleanup_handle = spawn_shutdown_orchestrator(shutdown.clone(), Arc::clone(&state));
+    let cleanup_handle = spawn_shutdown_orchestrator(
+        shutdown.clone(),
+        Arc::clone(&state),
+        #[cfg(windows)]
+        stop,
+    );
 
     let serve_result = match bound_listener.listener {
         #[cfg(unix)]
@@ -965,10 +988,6 @@ enum BoundListener {
 async fn bind_listener(requested: &BindRequest) -> anyhow::Result<BoundServerListener> {
     match requested {
         BindRequest::Unix(path) => {
-            // W-A1c: the local server transport is Unix-socket-only today. On
-            // non-POSIX builds this arm refuses loudly instead of binding, so
-            // `fabro server start` cannot run until W-A1c lands a Windows local
-            // transport (TCP loopback + secret-file bearer, or named pipes).
             #[cfg(unix)]
             {
                 if path.exists() {
@@ -987,11 +1006,19 @@ async fn bind_listener(requested: &BindRequest) -> anyhow::Result<BoundServerLis
             #[cfg(not(unix))]
             {
                 let _ = path;
-                bail!(
-                    "the local server transport on Windows is not implemented yet (W-A1c): \
-                     fabro's server listens on a Unix domain socket, which does not exist on Windows"
-                );
+                bail!("{}", bind::WINDOWS_UNIX_BIND_ERROR);
             }
+        }
+        #[cfg(windows)]
+        BindRequest::LocalLoopback => {
+            // Loopback is machine-wide. Local-server confidentiality relies on
+            // the configured credentials, not socket filesystem permissions.
+            let listener = TcpListener::bind(bind::LOCAL_LOOPBACK_BIND_ADDR).await?;
+            Ok(BoundServerListener {
+                bind: Bind::LocalLoopback(listener.local_addr()?),
+                listener: BoundListener::Tcp(listener),
+                used_random_port_fallback: false,
+            })
         }
         BindRequest::Tcp(addr) => {
             let listener = TcpListener::bind(addr).await?;
@@ -1033,7 +1060,9 @@ async fn bind_tcp_host_with_fallback(
     }
 }
 
-async fn shutdown_signal() {
+async fn shutdown_signal(
+    #[cfg(windows)] stop: Option<fabro_proc::win32::ServerShutdown>,
+) {
     use tokio::signal;
 
     let ctrl_c = async {
@@ -1056,7 +1085,17 @@ async fn shutdown_signal() {
         }
     };
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let terminate = async {
+        if let Some(stop) = stop {
+            match stop.wait().await {
+                Ok(()) => return,
+                Err(err) => warn!(%err, "Windows server stop event failed"),
+            }
+        }
+        std::future::pending::<()>().await;
+    };
+    #[cfg(not(any(unix, windows)))]
     let terminate = std::future::pending::<()>();
 
     tokio::select! {
@@ -1154,6 +1193,8 @@ fn server_title(phase: ServerTitlePhase, bind: Option<&Bind>) -> String {
 fn server_bind_title(bind: &Bind) -> String {
     match bind {
         Bind::Unix(path) => format!("unix:{}", path.display()),
+        #[cfg(windows)]
+        Bind::LocalLoopback(addr) => format!("tcp:{addr}"),
         Bind::Tcp(addr) => format!("tcp:{addr}"),
     }
 }
@@ -1176,6 +1217,7 @@ mod tests {
     use fabro_config::bind::{Bind, BindRequest};
     use fabro_types::ServerSettings;
     use fabro_types::settings::server::{LogDestination, ObjectStoreSettings};
+    #[cfg(not(windows))]
     use fabro_util::Home;
     use tokio::time::sleep;
     use tokio_util::sync::CancellationToken;
@@ -1514,11 +1556,14 @@ destination = "file"
     }
 
     #[test]
-    fn resolve_bind_request_from_server_settings_defaults_to_socket_when_listen_is_absent() {
+    fn resolve_bind_request_defaults_to_platform_local_transport() {
         let bind =
             resolve_bind_request_from_server_settings(&server_settings("_version = 1\n"), None)
                 .expect("bind");
 
+        #[cfg(windows)]
+        assert_eq!(bind, BindRequest::LocalLoopback);
+        #[cfg(not(windows))]
         assert_eq!(bind, BindRequest::Unix(Home::from_env().socket_path()));
     }
 
@@ -1552,10 +1597,11 @@ address = "127.0.0.1:32276"
 "#,
         );
 
-        let bind = resolve_bind_request_from_server_settings(&settings, Some("/tmp/fabro.sock"))
-            .expect("bind");
-
-        assert_eq!(bind, BindRequest::Unix(PathBuf::from("/tmp/fabro.sock")));
+        let bind = resolve_bind_request_from_server_settings(&settings, Some("/tmp/fabro.sock"));
+        #[cfg(windows)]
+        assert!(bind.unwrap_err().to_string().contains("default local loopback bind"));
+        #[cfg(not(windows))]
+        assert_eq!(bind.unwrap(), BindRequest::Unix(PathBuf::from("/tmp/fabro.sock")));
     }
 
     #[test]
@@ -1718,7 +1764,7 @@ strategy = "token"
             .unwrap();
         let resolved = match bound.bind {
             Bind::Tcp(addr) => addr,
-            Bind::Unix(_) => panic!("expected tcp bind"),
+            _ => panic!("expected explicit TCP bind"),
         };
         assert_eq!(
             resolved,
@@ -1740,7 +1786,7 @@ strategy = "token"
 
         let resolved = match bound.bind {
             Bind::Tcp(addr) => addr,
-            Bind::Unix(_) => panic!("expected tcp bind"),
+            _ => panic!("expected explicit TCP bind"),
         };
 
         assert_ne!(resolved.port(), occupied_port);

@@ -842,13 +842,13 @@ pub(crate) fn server_endpoint(storage_dir: &Path) -> Option<(fabro_http::HttpCli
             "http://fabro".to_string(),
         )),
         Bind::Unix(_) => None,
-        Bind::Tcp(addr) => Some((
+        bind => Some((
             fabro_http::HttpClientBuilder::new()
                 .no_proxy()
                 .default_headers(headers)
                 .build()
                 .expect("test TCP HTTP client should build"),
-            format!("http://{addr}"),
+            bind.to_target(),
         )),
     }
 }

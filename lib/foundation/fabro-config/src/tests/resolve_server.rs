@@ -8,6 +8,7 @@ use fabro_types::settings::server::{
     GithubIntegrationStrategy, LogDestination, ObjectStoreSettings, ServerAuthMethod,
     ServerListenSettings, ServerNamespace,
 };
+#[cfg(not(windows))]
 use fabro_util::Home;
 use temp_env::with_var;
 
@@ -69,12 +70,21 @@ fn resolves_server_defaults_from_empty_settings() {
     assert_eq!(settings.scheduler.max_concurrent_runs, 5);
     assert_eq!(settings.logging.destination, LogDestination::File);
 
-    match settings.listen {
-        ServerListenSettings::Unix { path } => {
-            assert_eq!(path, Home::from_env().socket_path().to_string_lossy());
+    #[cfg(windows)]
+    assert_eq!(
+        settings.listen,
+        ServerListenSettings::Tcp {
+            address: "127.0.0.1:0".parse().unwrap(),
+            managed_local: true,
         }
-        ServerListenSettings::Tcp { .. } => panic!("expected default listen transport to be unix"),
-    }
+    );
+    #[cfg(not(windows))]
+    assert_eq!(
+        settings.listen,
+        ServerListenSettings::Unix {
+            path: Home::from_env().socket_path().to_string_lossy().into_owned(),
+        }
+    );
 
     match settings.artifacts.store {
         ObjectStoreSettings::Local { root } => {

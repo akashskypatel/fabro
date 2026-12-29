@@ -14,6 +14,25 @@ pub(crate) async fn stop_server(storage_dir: &Path, timeout: Duration) -> Result
         return Ok(false);
     };
 
+    #[cfg(windows)]
+    if matches!(daemon.bind, Bind::LocalLoopback(_)) {
+        tokio::task::spawn_blocking(move || daemon.stop_managed(&runtime_directory, timeout))
+            .await??;
+        return Ok(true);
+    }
+
+    #[cfg(windows)]
+    if let Bind::Tcp(addr) = &daemon.bind
+        && let Some(identity) = daemon.creation_identity()
+    {
+        // Leave the publication lock free while the foreground server
+        // drains workers and removes its own record.
+        fabro_proc::win32::ServerShutdown::request(daemon.pid, identity, addr.port(), timeout)
+            .await?;
+        daemon.remove_if_owned(&runtime_directory)?;
+        return Ok(true);
+    }
+
     fabro_proc::sigterm(daemon.pid);
 
     // Use the zombie-aware predicate here: this loop is commonly driven
@@ -38,6 +57,9 @@ pub(crate) async fn stop_server(storage_dir: &Path, timeout: Duration) -> Result
         time::sleep(Duration::from_millis(100)).await;
     }
 
+    #[cfg(windows)]
+    daemon.remove_if_owned(&runtime_directory)?;
+    #[cfg(not(windows))]
     ServerDaemon::remove(&runtime_directory);
 
     if let Bind::Unix(ref path) = daemon.bind {

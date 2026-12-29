@@ -107,7 +107,16 @@ pub(crate) async fn ensure_server_running_for_storage(
         config_path,
         &default_settings_path(),
     )?;
-    ensure_server_running_with_bind(None, config_path, storage_dir).await
+    // Resolve the managed Windows default before looking at any running
+    // daemon, including one that may have been started with an explicit bind.
+    #[cfg(windows)]
+    let bind_request = Some(
+        local_server::LocalServerConfig::load(Some(config_path), Some(storage_dir))?
+            .bind_request(None)?,
+    );
+    #[cfg(not(windows))]
+    let bind_request = None;
+    ensure_server_running_with_bind(bind_request, config_path, storage_dir).await
 }
 
 pub(crate) async fn ensure_server_running_on_socket(
@@ -162,7 +171,7 @@ async fn ensure_server_running_with_bind(
         local_server::LocalServerConfig::load(Some(config_path), None)?.bind_request(None)?
     };
 
-    match execute_daemon(
+    let start_result = execute_daemon(
         &bind_request,
         &serve_args,
         storage_dir,
@@ -170,24 +179,24 @@ async fn ensure_server_running_with_bind(
         None,
         Printer::Silent,
     )
-    .await
-    {
-        Ok(()) => ServerDaemon::load_running(&runtime_directory)?
-            .map(|server| server.bind)
-            .ok_or_else(|| {
-                anyhow!(
-                    "Server started but no active record was found for {}",
-                    storage_dir.display()
-                )
-            }),
-        Err(err) => {
-            if let Some(existing) = ServerDaemon::load_running(&runtime_directory)? {
-                Ok(existing.bind)
-            } else {
-                Err(err)
-            }
-        }
+    .await;
+    if let Some(existing) = ServerDaemon::load_running(&runtime_directory)? {
+        #[cfg(windows)]
+        anyhow::ensure!(
+            bind_matches_request(&existing.bind, &bind_request),
+            "Server already running (pid {}) on {}, but {} was requested",
+            existing.pid,
+            existing.bind,
+            bind_request
+        );
+        return Ok(existing.bind);
     }
+
+    start_result?;
+    Err(anyhow!(
+        "Server started but no active record was found for {}",
+        storage_dir.display()
+    ))
 }
 
 fn ensure_storage_server_autostart_allowed(
@@ -205,8 +214,16 @@ fn ensure_storage_server_autostart_allowed(
 
 fn bind_matches_request(existing: &Bind, requested: &BindRequest) -> bool {
     match (existing, requested) {
+        #[cfg(windows)]
+        (Bind::LocalLoopback(_), BindRequest::LocalLoopback) => true,
         (Bind::Unix(existing_path), BindRequest::Unix(requested_path)) => {
             existing_path == requested_path
+        }
+        #[cfg(windows)]
+        (Bind::Tcp(existing_addr), BindRequest::Tcp(requested_addr))
+            if requested_addr.port() == 0 =>
+        {
+            existing_addr.ip() == requested_addr.ip() && existing_addr.port() != 0
         }
         (Bind::Tcp(existing_addr), BindRequest::Tcp(requested_addr)) => {
             existing_addr == requested_addr
@@ -360,6 +377,7 @@ async fn execute_daemon(
         .with_context(|| format!("spawning fabro server subprocess {}", exe.display()))?;
 
     if let Ok(Some(status)) = child.try_wait() {
+        #[cfg(not(windows))]
         ServerDaemon::remove(&runtime_directory);
         let tail = read_log_tail(&log_path, 20);
         if !tail.is_empty() {
@@ -376,12 +394,17 @@ async fn execute_daemon(
         let daemon = match ServerDaemon::read(&runtime_directory) {
             Ok(daemon) => daemon,
             Err(err) => {
+                #[cfg(not(windows))]
                 ServerDaemon::remove(&runtime_directory);
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 return Err(err);
             }
         };
+        #[cfg(windows)]
+        let daemon = daemon.filter(|daemon| {
+            Some(daemon.pid) == child.id() && bind_matches_request(&daemon.bind, bind)
+        });
         if let Some(daemon) = daemon
             && try_health(&daemon.bind).await
         {
@@ -402,6 +425,7 @@ async fn execute_daemon(
         }
 
         if let Ok(Some(status)) = child.try_wait() {
+            #[cfg(not(windows))]
             ServerDaemon::remove(&runtime_directory);
             let tail = read_log_tail(&log_path, 20);
             if !tail.is_empty() {
@@ -417,6 +441,7 @@ async fn execute_daemon(
         time::sleep(poll_interval.min(remaining)).await;
     }
 
+    #[cfg(not(windows))]
     ServerDaemon::remove(&runtime_directory);
     let _ = child.kill().await;
     let _ = child.wait().await;
@@ -491,6 +516,8 @@ async fn try_health(bind: &Bind) -> bool {
 
 fn build_health_client(bind: &Bind) -> Result<(String, fabro_http::HttpClient)> {
     match bind {
+        #[cfg(windows)]
+        Bind::LocalLoopback(addr) => build_health_client(&Bind::Tcp(*addr)),
         Bind::Tcp(addr) => Ok((
             format!("http://{addr}"),
             fabro_http::HttpClientBuilder::new()

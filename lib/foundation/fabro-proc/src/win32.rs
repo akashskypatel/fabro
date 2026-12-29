@@ -55,7 +55,7 @@
 pub(crate) mod capture;
 mod daemon_stop;
 mod listener;
-pub use daemon_stop::terminate_process_with_identity;
+pub use daemon_stop::{ServerShutdown, terminate_process_with_identity};
 pub use listener::process_owns_ipv4_listener;
 
 use std::ffi::c_void;

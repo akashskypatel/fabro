@@ -260,6 +260,8 @@ fabro attach [OPTIONS] <RUN>
 
 Manage CLI authentication state
 
+On Windows, the CLI automatically uses the runtime dev token for managed local servers. To log in or log out of an HTTP(S) server, pass `--server <URL>` or configure `[cli.target]`. `fabro auth logout --all` clears the stored sessions for those targets.
+
 ```bash
 fabro auth [OPTIONS] <COMMAND>
 ```

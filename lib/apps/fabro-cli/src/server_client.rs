@@ -161,6 +161,18 @@ async fn connect_local_api_client_bundle_with_dev_token(
                 .connect()
                 .await?)
         }
+        #[cfg(windows)]
+        bind @ Bind::LocalLoopback(_) => {
+            let runtime_token_path = Storage::new(storage_dir)
+                .runtime_directory()
+                .dev_token_path();
+            let token = match bootstrap_dev_token {
+                Some(token) => token.to_string(),
+                None => wait_for_runtime_dev_token(&runtime_token_path).await?,
+            };
+            let target = crate::local_server::discover_loopback_target(storage_dir, Some(&bind))?;
+            build_client(target, Some(Credential::DevToken(token)), None, None).await
+        }
         Bind::Tcp(addr) => {
             let target = ServerTarget::http_url(format!("http://{addr}"))?;
             let credential = match bootstrap_dev_token {
@@ -255,7 +267,11 @@ async fn wait_for_runtime_dev_token(path: &Path) -> Result<String> {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
 
     while std::time::Instant::now() < deadline {
-        if let Some(token) = dev_token::read_dev_token_file(path) {
+        #[cfg(windows)]
+        let token = read_private_runtime_dev_token(path)?;
+        #[cfg(not(windows))]
+        let token = dev_token::read_dev_token_file(path);
+        if let Some(token) = token {
             return Ok(token);
         }
         sleep(Duration::from_millis(50)).await;
@@ -265,6 +281,24 @@ async fn wait_for_runtime_dev_token(path: &Path) -> Result<String> {
         "runtime dev token did not become available at {}",
         path.display()
     );
+}
+
+#[cfg(windows)]
+fn read_private_runtime_dev_token(path: &Path) -> Result<Option<String>> {
+    let bytes = match fabro_util::private_file::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("reading private runtime dev token {}", path.display()));
+        }
+    };
+    // Never include token bytes in a decoding or format error.
+    let token = std::str::from_utf8(&bytes).ok().map(str::trim);
+    let token = token
+        .filter(|token| dev_token::validate_dev_token_format(token))
+        .with_context(|| format!("invalid runtime dev token format in {}", path.display()))?;
+    Ok(Some(token.to_owned()))
 }
 
 fn build_authed_unix_socket_http_client(

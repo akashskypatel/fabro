@@ -5,7 +5,9 @@ use anyhow::{Context, Result, anyhow};
 pub(crate) use fabro_client::ServerTarget;
 use fabro_config::parse::{SettingsSource, validate_settings_source};
 pub(crate) use fabro_config::user::{active_settings_path, default_storage_dir};
-use fabro_config::user::{default_settings_path, default_socket_path};
+use fabro_config::user::default_settings_path;
+#[cfg(not(windows))]
+use fabro_config::user::default_socket_path;
 use fabro_config::{
     CliLayer, LogFilter, ParseError, RunSettingsBuilder, ServerSettingsBuilder, SettingsLayer,
     UserSettingsBuilder,
@@ -250,13 +252,25 @@ fn value_at_path<'a>(document: &'a toml::Value, path: &[&str]) -> Option<&'a tom
 fn configured_server_target(settings: &UserSettings) -> Result<Option<ServerTarget>> {
     match settings.cli.target.as_ref() {
         Some(CliTargetSettings::Http { url }) => ServerTarget::http_url(url).map(Some),
+        #[cfg(windows)]
+        Some(CliTargetSettings::Unix { .. }) => anyhow::bail!(
+            "Unix socket server targets are not supported on Windows. Use an http(s) URL server target instead."
+        ),
+        #[cfg(not(windows))]
         Some(CliTargetSettings::Unix { path }) => ServerTarget::unix_socket_path(path).map(Some),
         None => Ok(None),
     }
 }
 
-pub(crate) fn default_server_target() -> ServerTarget {
-    ServerTarget::unix_socket_path(default_socket_path()).expect("default socket path is absolute")
+fn default_server_target(storage_dir: &Path) -> Result<ServerTarget> {
+    #[cfg(windows)]
+    return crate::local_server::discover_loopback_target(storage_dir, None);
+
+    #[cfg(not(windows))]
+    {
+        let _ = storage_dir;
+        ServerTarget::unix_socket_path(default_socket_path())
+    }
 }
 
 fn parse_server_target(value: &str) -> Result<ServerTarget> {
@@ -271,14 +285,21 @@ pub(crate) fn resolve_nondefault_server_target(
     args: &ServerTargetArgs,
     settings: &UserSettings,
 ) -> Result<Option<ServerTarget>> {
-    Ok(explicit_server_target(args)?.or(configured_server_target(settings)?))
+    if let Some(target) = explicit_server_target(args)? {
+        return Ok(Some(target));
+    }
+    configured_server_target(settings)
 }
 
 pub(crate) fn resolve_server_target(
     args: &ServerTargetArgs,
     settings: &UserSettings,
+    storage_dir: &Path,
 ) -> Result<ServerTarget> {
-    Ok(resolve_nondefault_server_target(args, settings)?.unwrap_or_else(default_server_target))
+    match resolve_nondefault_server_target(args, settings)? {
+        Some(target) => Ok(target),
+        None => default_server_target(storage_dir),
+    }
 }
 
 #[expect(
@@ -409,7 +430,7 @@ pub(crate) fn load_resolved_settings_from_toml(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use fabro_config::UserSettingsBuilder;
     use fabro_config::user::default_storage_dir;
@@ -510,8 +531,12 @@ mod tests {
 
     #[test]
     fn exec_supports_explicit_unix_socket_target() {
+        let target = exec_server_target(&server_target_args(Some("/tmp/fabro.sock")));
+        #[cfg(windows)]
+        assert!(target.unwrap_err().to_string().contains("http(s) URL server target"));
+        #[cfg(not(windows))]
         assert_eq!(
-            exec_server_target(&server_target_args(Some("/tmp/fabro.sock"))).unwrap(),
+            target.unwrap(),
             Some(ServerTarget::unix_socket_path("/tmp/fabro.sock").unwrap())
         );
     }
@@ -533,7 +558,7 @@ url = "https://config.example.com"
 "#,
         );
         assert_eq!(
-            resolve_server_target(&server_target_args(None), &settings).unwrap(),
+            resolve_server_target(&server_target_args(None), &settings, Path::new("unused")).unwrap(),
             ServerTarget::http_url("https://config.example.com").unwrap()
         );
     }
@@ -552,7 +577,8 @@ url = "https://config.example.com"
         assert_eq!(
             resolve_server_target(
                 &server_target_args(Some("https://cli.example.com")),
-                &settings
+                &settings,
+                Path::new("unused")
             )
             .unwrap(),
             ServerTarget::http_url("https://cli.example.com").unwrap()
@@ -560,13 +586,36 @@ url = "https://config.example.com"
     }
 
     #[test]
-    fn resolve_server_target_defaults_to_default_unix_socket_target() {
+    fn resolve_server_target_defaults_to_platform_local_discovery() {
         let settings = UserSettings::default();
-        assert_eq!(
-            resolve_server_target(&server_target_args(None), &settings).unwrap(),
-            ServerTarget::unix_socket_path(dirs::home_dir().unwrap().join(".fabro/fabro.sock"))
-                .unwrap()
-        );
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        {
+            let runtime = fabro_config::RuntimeDirectory::new(dir.path());
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            fabro_config::daemon::ServerDaemon::new(
+                std::process::id(),
+                fabro_config::bind::Bind::LocalLoopback(address),
+                runtime.log_path(),
+            )
+            .write(&runtime)
+            .unwrap();
+            assert_eq!(
+                resolve_server_target(&server_target_args(None), &settings, dir.path()).unwrap(),
+                ServerTarget::http_url(format!("http://{address}")).unwrap()
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            let expected =
+                ServerTarget::unix_socket_path(dirs::home_dir().unwrap().join(".fabro/fabro.sock"))
+                    .unwrap();
+            assert_eq!(
+                resolve_server_target(&server_target_args(None), &settings, dir.path()).unwrap(),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -583,7 +632,8 @@ url = "https://config.example.com"
         assert_eq!(
             resolve_server_target(
                 &server_target_args(Some("https://cli.example.com")),
-                &settings
+                &settings,
+                Path::new("unused")
             )
             .unwrap(),
             ServerTarget::http_url("https://cli.example.com").unwrap()
@@ -622,7 +672,7 @@ url = "https://config.example.com"
         "#);
         let settings = UserSettingsBuilder::load_from(&config_path).unwrap();
         assert_eq!(
-            resolve_server_target(&server_target_args(None), &settings).unwrap(),
+            resolve_server_target(&server_target_args(None), &settings, Path::new("unused")).unwrap(),
             target
         );
     }

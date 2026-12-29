@@ -159,6 +159,9 @@ fn resolve_listen(
     errors: &mut Vec<ResolveError>,
 ) -> ServerListenSettings {
     match layer {
+        #[cfg(windows)]
+        None => ServerListenSettings::default(),
+        #[cfg(not(windows))]
         None => ServerListenSettings::Unix {
             path: default_string(Home::from_env().socket_path()),
         },
@@ -176,7 +179,11 @@ fn resolve_listen(
                 "server.listen.address",
                 errors,
             );
-            ServerListenSettings::Tcp { address }
+            ServerListenSettings::Tcp {
+                address,
+                #[cfg(windows)]
+                managed_local: false,
+            }
         }
     }
 }

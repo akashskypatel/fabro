@@ -4,7 +4,9 @@
 )]
 
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use axum::http::StatusCode;
@@ -69,6 +71,8 @@ async fn spawn_served_listener(
     let (tx, rx) = tokio::sync::oneshot::channel();
     let mut tx = Some(tx);
     let storage_dir = tempdir.path().to_path_buf();
+    #[cfg(windows)]
+    let runtime = RuntimeDirectory::new(&storage_dir);
 
     let handle = tokio::spawn(async move {
         Box::pin(serve_command(
@@ -88,6 +92,15 @@ async fn spawn_served_listener(
             Some(storage_dir),
             None,
             move |bind| {
+                #[cfg(windows)]
+                if matches!(bind, Bind::LocalLoopback(_)) {
+                    fabro_config::daemon::ServerDaemon::new(
+                        std::process::id(),
+                        bind.clone(),
+                        runtime.log_path(),
+                    )
+                    .write(&runtime)?;
+                }
                 let sender = tx.take().expect("server should only report readiness once");
                 sender.send(bind.clone()).ok();
                 Ok(())
@@ -136,7 +149,7 @@ methods = ["dev-token"]
     .await;
     let addr = match bind {
         Bind::Tcp(addr) => addr,
-        Bind::Unix(path) => panic!("expected TCP bind, got unix socket at {}", path.display()),
+        other => panic!("expected explicit TCP bind, got {other}"),
     };
     let client = fabro_http::test_http_client().unwrap();
     wait_for_health(&client, &format!("http://127.0.0.1:{}/health", addr.port())).await;
@@ -184,6 +197,40 @@ methods = ["dev-token"]
         .await
         .unwrap();
     reqwest_status(authorized, StatusCode::OK, "GET /api/v1/runs").await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn default_loopback_endpoint_accepts_only_authenticated_api_requests() {
+    let (handle, bind, tempdir) = spawn_served_listener(
+        r#"
+_version = 1
+
+[server.auth]
+methods = ["dev-token"]
+"#,
+    )
+    .await;
+    let Bind::LocalLoopback(addr) = bind else {
+        panic!("expected a managed loopback bind, got {bind}");
+    };
+    assert_eq!(addr.ip(), std::net::Ipv4Addr::LOCALHOST);
+    assert_ne!(addr.port(), 0);
+
+    let runtime = RuntimeDirectory::new(tempdir.path());
+    let discovered = fabro_config::daemon::ServerDaemon::discover_local_loopback(&runtime)
+        .unwrap()
+        .expect("live loopback endpoint");
+    assert_eq!(discovered, bind);
+
+    let client = fabro_http::test_http_client().unwrap();
+    let url = format!("{}{}", discovered.to_target(), api("/runs"));
+    let unauthorized = client.get(&url).send().await.unwrap();
+    reqwest_status(unauthorized, StatusCode::UNAUTHORIZED, "GET /api/v1/runs").await;
+
+    let authorized = client.get(url).bearer_auth(TEST_DEV_TOKEN).send().await.unwrap();
+    reqwest_status(authorized, StatusCode::OK, "GET /api/v1/runs").await;
+    handle.abort();
 }
 
 #[cfg(unix)]

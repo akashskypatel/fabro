@@ -42,7 +42,7 @@ pub(super) async fn login_command(args: AuthLoginArgs, base_ctx: &CommandContext
         if !validate_dev_token_format(token) {
             bail!("invalid dev-token format");
         }
-        let target = user_config::resolve_server_target(&args.server, base_ctx.user_settings())?;
+        let target = super::resolve_auth_target(&args.server, base_ctx)?;
         AuthStore::default().put(
             &target,
             AuthEntry::DevToken(DevTokenEntry {
@@ -55,17 +55,17 @@ pub(super) async fn login_command(args: AuthLoginArgs, base_ctx: &CommandContext
         return Ok(());
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (args, printer);
         bail!(
-            "CLI OAuth login is not supported on Windows in this release. Use WSL, or use a dev-token server."
+            "CLI OAuth login is not supported on this platform."
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
-        let target = user_config::resolve_server_target(&args.server, base_ctx.user_settings())?;
+        let target = super::resolve_auth_target(&args.server, base_ctx)?;
         let web_url = browser_origin(&target)?;
         let pkce = fabro_oauth::generate_pkce();
         let state = fabro_oauth::generate_state();
@@ -139,7 +139,7 @@ fn configure_cli_target_after_login(
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn browser_origin(target: &ServerTarget) -> Result<&str> {
     if target.as_unix_socket_path().is_some() {
         bail!(
@@ -152,7 +152,7 @@ fn browser_origin(target: &ServerTarget) -> Result<&str> {
         .ok_or_else(|| anyhow::anyhow!("server target must be an http(s) URL"))
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 async fn exchange_cli_token(
     target: &ServerTarget,
     code: &str,
@@ -386,7 +386,7 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn auth_login_accepts_http_target() {
         let target = ServerTarget::http_url("http://fabro.example.com/api/v1").unwrap();

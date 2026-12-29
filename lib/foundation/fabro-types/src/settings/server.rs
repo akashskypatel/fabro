@@ -65,14 +65,33 @@ pub enum ServerListenSettings {
             deserialize_with = "deserialize_socket_addr"
         )]
         address: SocketAddr,
+        // Local discovery is runtime metadata, outside the settings wire schema.
+        #[cfg(windows)]
+        #[serde(skip)]
+        managed_local: bool,
     },
     Unix {
         path: String,
     },
 }
 
+#[cfg(windows)]
+impl ServerListenSettings {
+    pub const LOCAL_LOOPBACK_ADDR: SocketAddr = SocketAddr::new(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        0,
+    );
+}
+
 impl Default for ServerListenSettings {
     fn default() -> Self {
+        #[cfg(windows)]
+        return Self::Tcp {
+            address: Self::LOCAL_LOOPBACK_ADDR,
+            managed_local: true,
+        };
+
+        #[cfg(not(windows))]
         Self::Unix {
             path: String::new(),
         }

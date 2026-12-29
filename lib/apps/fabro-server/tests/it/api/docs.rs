@@ -1,17 +1,22 @@
 use crate::helpers::read_repo_file as read_doc;
 
 #[test]
-fn active_server_docs_describe_the_unix_socket_default() {
+fn active_server_docs_describe_platform_local_defaults() {
+    #[cfg(windows)]
+    let transport = "127.0.0.1:0";
+    #[cfg(not(windows))]
+    let transport = "~/.fabro/fabro.sock";
+
     let architecture = read_doc("docs/public/reference/architecture.mdx");
     assert!(
-        architecture.contains("~/.fabro/fabro.sock"),
-        "architecture doc should mention the default Unix socket bind"
+        architecture.contains(transport),
+        "architecture doc should mention the default local bind"
     );
 
     let api_overview = read_doc("docs/public/api-reference/overview.mdx");
     assert!(
-        api_overview.contains("~/.fabro/fabro.sock"),
-        "API overview should mention the default Unix socket bind"
+        api_overview.contains(transport),
+        "API overview should mention the default local bind"
     );
 }
 

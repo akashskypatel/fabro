@@ -7,24 +7,46 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Bind {
+    #[cfg(windows)]
+    LocalLoopback(SocketAddr),
     Unix(PathBuf),
     Tcp(SocketAddr),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum BindRequest {
+    #[cfg(windows)]
+    LocalLoopback,
     Unix(PathBuf),
     Tcp(SocketAddr),
     TcpHost(IpAddr),
 }
 
+#[cfg(windows)]
+pub const LOCAL_LOOPBACK_BIND_ADDR: SocketAddr =
+    fabro_types::settings::server::ServerListenSettings::LOCAL_LOOPBACK_ADDR;
+
+#[cfg(windows)]
+const LOCAL_LOOPBACK_BIND_NAME: &str = "local-loopback";
+
+#[cfg(not(unix))]
+pub const WINDOWS_UNIX_BIND_ERROR: &str =
+    "Unix socket binds are not supported on this platform. Use the default local loopback bind or an explicit IP:port.";
+
 impl Bind {
-    /// Port of a TCP bind, or `None` for a Unix socket.
-    pub fn tcp_port(&self) -> Option<u16> {
+    #[must_use]
+    pub fn tcp_address(&self) -> Option<SocketAddr> {
         match self {
-            Self::Tcp(addr) => Some(addr.port()),
+            #[cfg(windows)]
+            Self::LocalLoopback(addr) => Some(*addr),
+            Self::Tcp(addr) => Some(*addr),
             Self::Unix(_) => None,
         }
+    }
+
+    /// Port of a TCP bind, or `None` for a Unix socket.
+    pub fn tcp_port(&self) -> Option<u16> {
+        self.tcp_address().map(|addr| addr.port())
     }
 
     /// Fabro server target string — an `http://` URL for TCP or a socket path
@@ -33,6 +55,8 @@ impl Bind {
     pub fn to_target(&self) -> String {
         match self {
             Self::Unix(path) => path.to_string_lossy().into_owned(),
+            #[cfg(windows)]
+            Self::LocalLoopback(addr) => format!("http://{addr}"),
             Self::Tcp(addr) => format!("http://{addr}"),
         }
     }
@@ -42,6 +66,8 @@ impl fmt::Display for Bind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unix(path) => write!(f, "{}", path.display()),
+            #[cfg(windows)]
+            Self::LocalLoopback(addr) => write!(f, "{addr}"),
             Self::Tcp(addr) => write!(f, "{addr}"),
         }
     }
@@ -53,6 +79,8 @@ impl fmt::Display for BindRequest {
             Self::Unix(path) => write!(f, "{}", path.display()),
             Self::Tcp(addr) => write!(f, "{addr}"),
             Self::TcpHost(host) => write!(f, "{host}"),
+            #[cfg(windows)]
+            Self::LocalLoopback => f.write_str(LOCAL_LOOPBACK_BIND_NAME),
         }
     }
 }
@@ -67,6 +95,14 @@ impl fmt::Display for BindRequest {
 /// Returns an error if the TCP address cannot be parsed, or if a Unix socket
 /// path exceeds the OS limit (104 bytes on macOS, 108 on Linux).
 pub fn parse_bind(s: &str) -> anyhow::Result<BindRequest> {
+    #[cfg(windows)]
+    if s == LOCAL_LOOPBACK_BIND_NAME {
+        return Ok(BindRequest::LocalLoopback);
+    }
+    #[cfg(windows)]
+    if s.contains(['/', '\\']) {
+        anyhow::bail!("{WINDOWS_UNIX_BIND_ERROR}");
+    }
     if s.contains('/') {
         let path = PathBuf::from(s);
         validate_unix_path_length(&path)?;
@@ -116,6 +152,18 @@ mod tests {
         assert_eq!(bind, BindRequest::TcpHost(IpAddr::V4(Ipv4Addr::LOCALHOST)));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_local_bind_round_trips_and_explicit_socket_paths_fail() {
+        let request = BindRequest::LocalLoopback;
+        assert_eq!(parse_bind(&request.to_string()).unwrap(), request);
+        for path in ["/tmp/fabro.sock", r"C:\fabro\fabro.sock"] {
+            let err = parse_bind(path).unwrap_err();
+            assert!(err.to_string().contains("default local loopback bind"));
+        }
+    }
+
+    #[cfg(not(windows))]
     #[test]
     fn parse_unix_socket_path() {
         let bind = parse_bind("/tmp/fabro.sock").unwrap();
@@ -128,6 +176,7 @@ mod tests {
         assert!(result.is_err());
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn parse_unix_path_exceeding_limit() {
         // Build a path that exceeds the OS limit

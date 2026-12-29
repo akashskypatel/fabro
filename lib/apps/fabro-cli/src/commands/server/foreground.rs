@@ -22,6 +22,7 @@ pub(crate) async fn serve_with_daemon_record(
     serve_args.bind = Some(bind.to_string());
 
     let runtime_directory = RuntimeDirectory::new(&storage_dir);
+    #[cfg(not(windows))]
     let _record_guard = scopeguard::guard(runtime_directory.clone(), |dir| {
         ServerDaemon::remove(&dir);
     });
@@ -39,13 +40,30 @@ pub(crate) async fn serve_with_daemon_record(
     let pid = std::process::id();
     let daemon_dir = runtime_directory;
 
+    #[cfg(windows)]
+    let mut publication = scopeguard::guard(None::<ServerDaemon>, |record| {
+        if let Some(record) = record
+            && let Err(err) = record.remove_if_owned(&daemon_dir)
+        {
+            tracing::warn!(error = %err, "Failed to remove owned server record");
+        }
+    });
+
     Box::pin(serve::serve_command(
         serve_args,
         styles,
         Some(storage_dir),
         effective_log_destination,
-        move |resolved_bind| {
-            ServerDaemon::new(pid, resolved_bind.clone(), log_path.clone()).write(&daemon_dir)
+        |resolved_bind| {
+            let record = ServerDaemon::new(pid, resolved_bind.clone(), log_path.clone());
+            #[cfg(windows)]
+            let record = record.with_current_process_identity()?;
+            record.write(&daemon_dir)?;
+            #[cfg(windows)]
+            {
+                *publication = Some(record);
+            }
+            Ok(())
         },
     ))
     .await

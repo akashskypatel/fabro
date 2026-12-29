@@ -11,7 +11,7 @@ The Fabro API is a REST API for managing workflow runs, interactive sessions, an
 
 ## Base URL
 
-By default, `fabro server start` listens on the Unix socket `~/.fabro/fabro.sock`. If you bind Fabro to TCP instead, the versioned API is served at a URL like:
+By default, `fabro server start` listens on `~/.fabro/fabro.sock` on Unix and `127.0.0.1:0` on Windows. On Windows, `fabro.endpoint` in the server storage directory records the assigned loopback URL. Protected routes still require authentication. For a TCP listener, the versioned API is served at a URL like:
 
 ```
 http://localhost:3000/api/v1

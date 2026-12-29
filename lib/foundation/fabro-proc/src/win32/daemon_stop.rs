@@ -1,15 +1,67 @@
 //! Identity-bound termination of a Windows process.
 
 use std::io;
-use std::os::windows::io::AsRawHandle;
-use std::time::Instant;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Threading::{
-    PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+    EVENT_MODIFY_STATE, OpenEventW, PROCESS_TERMINATE, SetEvent, TerminateProcess, WaitForSingleObject,
 };
 
 use super::{creation_identity_from_handle, is_unsignaled, open_identity_process};
+
+/// Cooperative stop for an explicit TCP server. Creation time separates
+/// successive servers when Windows reuses a PID and port.
+pub struct ServerShutdown(OwnedHandle);
+
+impl ServerShutdown {
+    fn name(pid: u32, identity: u64, port: u16) -> Vec<u16> {
+        super::wide_name(&format!(r"Local\fabro-server-{pid}-{identity}-{port}"))
+    }
+
+    /// Register before publishing the listener.
+    pub fn listen(port: u16) -> io::Result<Self> {
+        let pid = std::process::id();
+        let name = Self::name(pid, super::process_creation_identity(pid)?, port);
+        super::create_event(&name).map(Self)
+    }
+
+    pub async fn wait(&self) -> io::Result<()> {
+        while is_unsignaled(&self.0)? {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        Ok(())
+    }
+
+    /// Signal the original process and retain its handle through exit.
+    pub async fn request(pid: u32, identity: u64, port: u16, timeout: Duration) -> io::Result<()> {
+        let process = open_identity_process(pid, 0)?;
+        if creation_identity_from_handle(&process)? != identity {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "server process changed"));
+        }
+        let name = Self::name(pid, identity, port);
+        // SAFETY: The name is NUL-terminated and lives through the call.
+        let raw = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: OpenEventW returned an owned, non-null event handle.
+        let event = unsafe { OwnedHandle::from_raw_handle(raw) };
+        // SAFETY: This event has EVENT_MODIFY_STATE access.
+        if unsafe { SetEvent(event.as_raw_handle()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        tokio::time::timeout(timeout, async {
+            while is_unsignaled(&process)? {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "server shutdown timed out"))?
+    }
+}
 
 /// Terminate a process only if its creation identity matches the supplied value.
 ///
