@@ -3193,7 +3193,11 @@ mod tests {
     fn session_paths_share_nextest_storage_dir() {
         let (_, run_id, paths) = session_paths_for_run_id(Some("nextest-run-123"));
         assert_eq!(run_id, "nextest-run-123");
-        assert!(paths.root.ends_with(Path::new("fx").join("n-nextestrun12")));
+        #[cfg(unix)]
+        let expected_base = PathBuf::from("/tmp/fx");
+        #[cfg(not(unix))]
+        let expected_base = std::env::temp_dir().join("fabro-test");
+        assert_eq!(paths.root, expected_base.join("n-nextestrun12"));
         assert_eq!(paths.server.storage_dir, paths.root.join("storage"));
         assert_eq!(paths.server.socket_path, paths.root.join("fabro.sock"));
     }
@@ -3202,11 +3206,11 @@ mod tests {
     fn session_paths_fall_back_to_process_storage_dir() {
         let (_, run_id, paths) = session_paths_for_run_id(None);
         assert_eq!(run_id, format!("process-{}", current_pid()));
-        assert!(
-            paths
-                .root
-                .ends_with(Path::new("fx").join(format!("p-{}", current_pid())))
-        );
+        #[cfg(unix)]
+        let expected_base = PathBuf::from("/tmp/fx");
+        #[cfg(not(unix))]
+        let expected_base = std::env::temp_dir().join("fabro-test");
+        assert_eq!(paths.root, expected_base.join(format!("p-{}", current_pid())));
         assert_eq!(paths.server.storage_dir, paths.root.join("storage"));
         assert_eq!(paths.server.socket_path, paths.root.join("fabro.sock"));
     }
