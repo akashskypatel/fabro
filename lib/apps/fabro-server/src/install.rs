@@ -72,6 +72,8 @@ pub struct InstallAppState {
     static_asset_root:  Option<Arc<Path>>,
     on_finish:          Option<Arc<dyn Fn() + Send + Sync>>,
     finish_hook:        Option<InstallFinishHook>,
+    #[cfg(any(test, feature = "test-support"))]
+    metadata_store_override: Option<Arc<dyn object_store::ObjectStore>>,
 }
 
 pub struct InstallFinishInfo {
@@ -122,49 +124,40 @@ impl InstallAppState {
             static_asset_root:  None,
             on_finish:          None,
             finish_hook:        None,
+            #[cfg(any(test, feature = "test-support"))]
+            metadata_store_override: None,
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn for_test(token: &str) -> Self {
         let temp_root = std::env::temp_dir().join("fabro-install-test");
         Self::for_test_with_paths(token, &temp_root, &temp_root.join("settings.toml"))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
-    #[expect(
-        unsafe_code,
-        reason = "test-only: set FABRO_TEST_IN_MEMORY_STORE to a constant so install tests \
-                  don't hang on real S3; parallel tests race on the same value"
-    )]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "test-only: forces the in-memory object store for install tests so they \
-                  don't contact real S3"
-    )]
     pub fn for_test_with_paths(token: &str, storage_dir: &Path, config_path: &Path) -> Self {
-        // Install-flow tests verify persistence and redaction, not S3
-        // reachability. Force the in-memory object store shortcut so
-        // /install/finish can't hang on an unreachable bucket.
-        unsafe {
-            std::env::set_var(EnvVars::FABRO_TEST_IN_MEMORY_STORE, "1");
-        }
         Self {
-            install_token:      Arc::from(token),
-            pending_install:    Arc::new(Mutex::new(PendingInstall::default())),
-            storage_dir:        Arc::from(storage_dir),
-            config_path:        Arc::from(config_path),
-            home:               None,
-            install_listen:     Arc::new(Mutex::new(InstallListenConfig::Tcp(
-                DEFAULT_INSTALL_TCP_LISTEN_ADDRESS.to_string(),
-            ))),
-            first_operator:     Arc::new(Mutex::new(None)),
-            finish_in_progress: Arc::new(AtomicBool::new(false)),
-            upstreams:          InstallUpstreamConfig::default(),
-            static_asset_root:  None,
-            on_finish:          None,
-            finish_hook:        None,
+            // Exercise metadata writing without contacting real S3.
+            metadata_store_override: Some(Arc::new(object_store::memory::InMemory::new())),
+            ..Self::new(token.to_owned(), storage_dir, config_path)
         }
+    }
+
+    async fn write_artifact_store_metadata(&self, settings: &ServerSettings) -> anyhow::Result<()> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(store) = &self.metadata_store_override {
+            let artifacts = ArtifactStore::new(
+                Arc::clone(store),
+                settings.server.artifacts.prefix.clone(),
+            );
+            artifacts.write_metadata(FABRO_VERSION).await?;
+            return Ok(());
+        }
+
+        write_artifact_store_metadata(settings, self.storage_dir.as_ref()).await
     }
 
     #[must_use]
@@ -1750,7 +1743,7 @@ async fn post_install_finish(
     }
 
     if let Ok(settings) = fabro_config::ServerSettingsBuilder::from_toml(&settings_toml)
-        && let Err(err) = write_artifact_store_metadata(&settings, state.storage_dir.as_ref()).await
+        && let Err(err) = state.write_artifact_store_metadata(&settings).await
     {
         warn!(error = %err, "failed to write artifact store metadata after install");
     }
