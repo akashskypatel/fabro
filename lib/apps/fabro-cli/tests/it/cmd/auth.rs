@@ -164,3 +164,26 @@ fn status_json_ignores_env_dev_token() {
     ----- stderr -----
     "#);
 }
+
+#[cfg(windows)]
+#[test]
+fn browser_login_reports_unsupported_with_no_browser() {
+    let context = test_context!();
+    let output = context
+        .command()
+        .args([
+            "auth",
+            "login",
+            "--server",
+            "http://127.0.0.1:32276",
+            "--no-browser",
+        ])
+        .output()
+        .expect("run auth login");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("CLI OAuth login is not supported on Windows"),
+        "{stderr}"
+    );
+}

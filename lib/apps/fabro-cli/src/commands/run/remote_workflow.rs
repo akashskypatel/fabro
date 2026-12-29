@@ -835,6 +835,9 @@ mod tests {
         );
     }
 
+    // Publish a complete, newline-free PID before cancellation can kill the writer.
+    const WINDOWS_SLEEPER: &str = "powershell -NoProfile -Command \"[IO.File]::WriteAllText((Join-Path $PWD pid.tmp), [string]$PID); Rename-Item pid.tmp pid; Start-Sleep -Seconds 60\"";
+
     #[tokio::test]
     async fn remote_workflow_dropped_waiter_cancels_child_before_checkout_cleanup() {
         // Same fixture shape as `remote_workflow_timeout_and_cancel_reap_owned_
@@ -842,7 +845,7 @@ mod tests {
         // is about the whole tree, which is Fabro's job-object work in progress.
         let (fake, git) = fake_git(
             "printf '%s' $$ > pid; exec /bin/sleep 60",
-            "powershell -NoProfile -Command \"$PID | Out-File -Encoding ascii pid; Start-Sleep -Seconds 60\"",
+            WINDOWS_SLEEPER,
         );
         let checkout = tempfile::tempdir().unwrap();
         let path = checkout.path().to_path_buf();
@@ -1210,7 +1213,7 @@ mod tests {
     async fn remote_workflow_caps_drains_diagnostics_and_preserves_safe_status() {
         let (root, git) = fake_git(
             "i=0; while [ $i -lt 9000 ]; do printf 'sentinel-secret-plain-text\\n'; printf 'sentinel-secret-plain-text\\n' >&2; i=$((i+1)); done; exit 42",
-            "for /L %i in (1,1,9000) do (echo sentinel-secret-plain-text& echo sentinel-secret-plain-text 1>&2)\r\nexit /b 42",
+            "for /L %%i in (1,1,9000) do (echo sentinel-secret-plain-text& echo sentinel-secret-plain-text 1>&2)\r\nexit /b 42",
         );
         let error = git
             .command("fetch", root.path(), &["fetch"], &CancellationToken::new())
@@ -1222,7 +1225,7 @@ mod tests {
         assert!(!format!("{error:?} {error}").contains("sentinel-secret"));
         let (root, git) = fake_git(
             "i=0; while [ $i -lt 9000 ]; do printf 'metadata-output\\n'; i=$((i+1)); done",
-            "for /L %i in (1,1,9000) do echo metadata-output",
+            "for /L %%i in (1,1,9000) do echo metadata-output",
         );
         assert!(matches!(
             git.command(
@@ -1269,6 +1272,10 @@ mod tests {
             .unwrap()
             .downcast_ref::<std::io::Error>()
             .unwrap();
+        // CreateProcess reports ERROR_DIRECTORY for a missing working directory.
+        #[cfg(windows)]
+        assert_eq!(source.kind(), std::io::ErrorKind::NotADirectory);
+        #[cfg(not(windows))]
         assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
     }
 
@@ -1287,7 +1294,7 @@ mod tests {
             // reporting itself, not a fixture fault, and it must not be gated out.
             let (root, mut git) = fake_git(
                 "printf '%s' $$ > pid; exec /bin/sleep 60",
-                "powershell -NoProfile -Command \"$PID | Out-File -Encoding ascii pid; Start-Sleep -Seconds 60\"",
+                WINDOWS_SLEEPER,
             );
             git.timeout = Duration::from_secs(2);
             let cancel = CancellationToken::new();
