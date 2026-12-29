@@ -26,7 +26,12 @@ use fabro_test::{
 };
 use serde_json::json;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::{
+    ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
+};
 
 use super::petri::{
     RUN_TIMEOUT, RunningServer, crash, run_detached_in, run_json, wait_for_status,
@@ -454,10 +459,15 @@ async fn docker_failed_cleanup_preserves_success_across_server_restarts() {
     wait_for_success(&server, &run_id).await;
     let before = run_json(&server, &format!("runs/{run_id}/state")).await;
     let container = container_of(&run_id).expect("the completed run retains its container");
-    let absent_socket = format!("unix://{}", context.temp_dir.join("absent.sock").display());
+    // The absent endpoint: Unix keeps the short path in the unique
+    // temp_dir; a Windows pipe is machine-wide, so its name is unique too.
+    let absent_socket = DockerProxy::unbound_url(
+        &context.temp_dir.join("absent.sock"),
+        &unique_pipe_name("fabro-absent-docker"),
+    );
     server.kill();
     server
-        .launch_with_env(&[(EnvVars::DOCKER_HOST, &absent_socket)])
+        .launch_with_env(&[(EnvVars::DOCKER_HOST, absent_socket.as_str())])
         .await;
     let client = fabro_test::test_http_client();
     // Force bypasses only the active-run check: the run stays for a retry.
@@ -522,19 +532,309 @@ async fn docker_failed_cleanup_preserves_success_across_server_restarts() {
     server.shutdown();
 }
 
+/// A pipe name, machine-wide like every named pipe: distinct per fixture,
+/// so two tests, runs or agents never share one. The suffix is the random
+/// tail of a ULID (its 128 bits rendered as base32): short, and unique
+/// without a registry. The fixtures pass it as the Windows pipe name and
+/// reuse it as the short Unix file name, one value, two transports.
+fn unique_pipe_name(base: &str) -> String {
+    let ulid = ulid::Ulid::new().to_string();
+    format!("{base}-{}", &ulid[14..])
+}
+
+/// The `npipe://` URL of a pipe, in the canonical form Docker itself
+/// publishes: Bollard strips `npipe://` and opens what remains, so the
+/// absolute device prefix `//./pipe/` must be in the URL for every real
+/// and absent fixture endpoint.
+#[cfg(windows)]
+fn npipe_url(pipe: &str) -> String {
+    format!("npipe:////./pipe/{pipe}")
+}
+
+/// The Win32 device path of the named pipe a bare pipe name or an
+/// `npipe://` URL names. A pure string rule, so it is testable anywhere:
+/// the device namespace ignores `/` versus `\` and collapses repeated
+/// separators, but it does not resolve a *relative* path, so the device
+/// prefix `\\.\pipe\` is mandatory - forms like Docker Desktop's own
+/// default `npipe:////./pipe/docker_engine` must normalize to it, and a
+/// pipe's own name never contains a `:` that could confuse the scheme.
+fn win32_pipe_path(name: &str) -> String {
+    let name = name.strip_prefix("npipe://").unwrap_or(name).replace('\\', "/");
+    let name = name.trim_start_matches('/').trim_start_matches("./");
+    let bare = name.strip_prefix("pipe/").unwrap_or(&name);
+    let bare = if bare.is_empty() { name } else { bare };
+    format!(r"\\.\pipe\{}", bare.replace('/', "\\"))
+}
+
+/// The real daemon's endpoint the proxy forwards to, in the same native
+/// transport the driver's Docker client uses: `DOCKER_HOST`'s URL, else
+/// the platform's default endpoint.
+fn daemon_endpoint() -> std::io::Result<DockerEndpoint> {
+    match env::var(EnvVars::DOCKER_HOST) {
+        Err(_) => Ok(DockerEndpoint::platform_default()),
+        Ok(host) if host.starts_with("unix://") => DockerEndpoint::unix(&host),
+        #[cfg(windows)]
+        Ok(host) if host.starts_with("npipe://") => Ok(DockerEndpoint::Npipe(host)),
+        // The value itself never enters the message: an unsupported
+        // DOCKER_HOST can hold anything, including credentials.
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "DOCKER_HOST uses an unsupported scheme; this proxy follows the daemon only \
+             over its native socket transport (npipe:// on Windows)",
+        )),
+    }
+}
+
+/// The daemon endpoint, per platform: `unix://` is a Unix transport and
+/// `npipe://` a Windows one, each refused where the OS has it not.
+enum DockerEndpoint {
+    // Its only constructor is the `#[cfg(unix)]` arm of `unix()`, so on
+    // Windows the variant is reachable only through the match's arm.
+    #[allow(dead_code, reason = "constructed only on unix; the match shape is shared")]
+    Unix(String),
+    #[cfg(windows)]
+    Npipe(String),
+}
+
+impl DockerEndpoint {
+    fn unix(url: &str) -> std::io::Result<Self> {
+        #[cfg(windows)]
+        {
+            let _ = url;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "DOCKER_HOST names a unix:// socket, which Windows does not \
+                 have; expected an npipe:// URL or no DOCKER_HOST",
+            ))
+        }
+        #[cfg(unix)]
+        Ok(Self::Unix(url.to_owned()))
+    }
+
+    /// The platform's default daemon endpoint, as Docker itself names it.
+    fn platform_default() -> Self {
+        #[cfg(unix)]
+        return Self::Unix("unix:///var/run/docker.sock".to_string());
+        #[cfg(windows)]
+        return Self::Npipe(r"npipe:////./pipe/docker_engine".to_string());
+    }
+
+    /// The transport's connect target: the socket path, or the pipe's
+    /// Win32 path normalized from the `npipe://` URL.
+    fn target(&self) -> String {
+        match self {
+            Self::Unix(url) => url.trim_start_matches("unix://").to_owned(),
+            #[cfg(windows)]
+            Self::Npipe(url) => win32_pipe_path(url),
+        }
+    }
+}
+
+/// One local-only instance of the fixture pipe: every instance rejects
+/// remote clients, the first is also exclusive. A free function so the
+/// relay task can call it without borrowing `DockerProxy`.
+#[cfg(windows)]
+fn local_pipe_instance(pipe: &str, first: bool) -> std::io::Result<NamedPipeServer> {
+    ServerOptions::new()
+        .first_pipe_instance(first)
+        .reject_remote_clients(true)
+        .create(&win32_pipe_path(pipe))
+}
+
+/// The slow-start proxy, bound before its URL is handed out so a server
+/// launched with that URL always finds a live endpoint. On Unix the
+/// endpoint is the socket at `socket`; on Windows it is the named pipe
+/// `pipe`, machine-wide, so its name must be distinct per fixture.
+struct DockerProxy {
+    #[cfg(unix)]
+    socket: PathBuf,
+    #[cfg(windows)]
+    first: NamedPipeServer,
+    #[cfg(windows)]
+    pipe: String,
+}
+
+impl DockerProxy {
+    /// Binds the proxy's first endpoint instance synchronously: every
+    /// instance is local-only, the first also exclusive. `socket` is the
+    /// endpoint on Unix; a Windows pipe is not a path, so only `pipe` is
+    /// read there.
+    fn bind(
+        #[cfg(unix)] socket: &Path,
+        #[cfg(windows)] _socket: &Path,
+        pipe: &str,
+    ) -> Self {
+        #[cfg(unix)]
+        return Self {
+            socket: socket.to_owned(),
+        };
+        #[cfg(windows)]
+        {
+            // Created here, before `url` can be handed to a server.
+            let first = local_pipe_instance(pipe, true).expect("the proxy pipe binds");
+            Self {
+                first,
+                pipe: pipe.to_owned(),
+            }
+        }
+    }
+
+    /// The `DOCKER_HOST` value the server under test gets for this proxy.
+    fn url(&self) -> String {
+        #[cfg(unix)]
+        return format!("unix://{}", self.socket.display());
+        #[cfg(windows)]
+        return npipe_url(&self.pipe);
+    }
+
+    /// The `DOCKER_HOST` value naming an endpoint that is deliberately
+    /// never bound: the absent-daemon fixture. `path` is that endpoint
+    /// (absolute, short, inside `context.temp_dir`) and only read on
+    /// Unix; on Windows a pipe is not a path, so `pipe` names it.
+    fn unbound_url(path: &Path, pipe: &str) -> String {
+        #[cfg(unix)]
+        {
+            let _ = pipe;
+            return format!("unix://{}", path.display());
+        }
+        #[cfg(windows)]
+        {
+            let _ = path;
+            return npipe_url(pipe);
+        }
+    }
+
+    #[cfg(unix)]
+    fn start(self, delay: Duration) -> tokio::task::JoinHandle<()> {
+        self.start_on(String::new(), delay)
+    }
+
+    #[cfg(windows)]
+    fn start(self, delay: Duration) -> tokio::task::JoinHandle<()> {
+        let daemon = daemon_endpoint().expect("the daemon endpoint is usable").target();
+        // Live workers hold proxied connections idle between requests far
+        // longer than any fixture needs, so the production bound is
+        // generous; the loopback test tightens it deliberately.
+        self.start_on(daemon, delay, delay + Duration::from_secs(120))
+    }
+
+    /// The accept loop over an explicit daemon connect target: the real
+    /// endpoint in production fixtures, a private local pipe in the
+    /// loopback test, so the loop's churn and teardown run tested.
+    #[cfg(windows)]
+    fn start_on(
+        self,
+        daemon: String,
+        delay: Duration,
+        bound: Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        let pipe = self.pipe;
+        let mut next = Some(self.first);
+        tokio::spawn(async move {
+            let mut relays = tokio::task::JoinSet::new();
+            loop {
+                let server = match next.take() {
+                    Some(server) => server,
+                    None => match local_pipe_instance(&pipe, false) {
+                        Ok(server) => server,
+                        Err(_) => break,
+                    },
+                };
+                if server.connect().await.is_err() {
+                    break;
+                }
+                next = local_pipe_instance(&pipe, false).ok();
+                let daemon = daemon.clone();
+                relays.spawn(async move {
+                    let Ok(daemon_side) = ClientOptions::new().open(&daemon) else {
+                        return;
+                    };
+                    let (client_read, client_write) = tokio::io::split(server);
+                    let (daemon_read, daemon_write) = tokio::io::split(daemon_side);
+                    win32_relay_connection(
+                        client_read, client_write, daemon_read, daemon_write, delay, bound,
+                    )
+                    .await;
+                });
+                // Reap finished relays without ever waiting for one: a
+                // slow relay must not stall accepting the next client.
+                while let Some(done) = relays.try_join_next() {
+                    if done.is_err() {
+                        return;
+                    }
+                }
+            }
+            // The loop is done (bound hit or connect failed): no relay
+            // outlives it.
+            relays.shutdown().await;
+        })
+    }
+
+    #[cfg(unix)]
+    fn start_on(
+        self,
+        _daemon_target: String,
+        delay: Duration,
+        _bound: Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        slow_start_proxy(&self.socket, delay)
+    }
+}
+
+/// One proxied connection: requests toward the daemon, responses back,
+/// each in its own task. Whichever direction ends first (disconnect, EOF,
+/// write failure) aborts the other immediately, so a stalled opposite
+/// pipe can never extend a disconnect's teardown; the relay only needs
+/// `bound` when neither direction ever ends, and dropping the aborted
+/// tasks' halves closes both pipes.
+#[cfg(windows)]
+async fn win32_relay_connection(
+    mut client_read: tokio::io::ReadHalf<NamedPipeServer>,
+    mut client_write: tokio::io::WriteHalf<NamedPipeServer>,
+    mut daemon_read: tokio::io::ReadHalf<NamedPipeClient>,
+    mut daemon_write: tokio::io::WriteHalf<NamedPipeClient>,
+    delay: Duration,
+    bound: Duration,
+) {
+    let requests = async move {
+        let mut buf = vec![0_u8; 64 * 1024];
+        while let Ok(read) = client_read.read(&mut buf).await {
+            if read == 0 {
+                break;
+            }
+            let chunk = &buf[..read];
+            if is_container_start(chunk) {
+                tokio::time::sleep(delay).await;
+            }
+            if daemon_write.write_all(chunk).await.is_err() {
+                break;
+            }
+        }
+        drop(daemon_write);
+    };
+    let responses = async move {
+        let _ = tokio::io::copy(&mut daemon_read, &mut client_write).await;
+    };
+    let mut directions = tokio::task::JoinSet::new();
+    directions.spawn(requests);
+    directions.spawn(responses);
+    let _ = tokio::time::timeout(bound, directions.join_next()).await;
+    // A finished direction leaves its pair pending on a dead or idle
+    // peer: abort it and let both joins drop the pipe halves.
+    directions.shutdown().await;
+}
+
 /// A Docker socket in front of the daemon that holds every container start
 /// for `delay`, as a slow daemon does: a create completes and its start
 /// stalls, so the run's worker is inside the provider's create, its lease
 /// recorded as allocating with no resource id yet.
+#[cfg(unix)]
 fn slow_start_proxy(socket: &Path, delay: Duration) -> tokio::task::JoinHandle<()> {
-    let daemon = env::var(EnvVars::DOCKER_HOST)
-        .ok()
-        .and_then(|host| host.strip_prefix("unix://").map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("/var/run/docker.sock"));
+    let daemon = daemon_endpoint().expect("the daemon endpoint is usable");
     let listener = UnixListener::bind(socket).expect("the proxy socket binds");
     tokio::spawn(async move {
         while let Ok((client, _)) = listener.accept().await {
-            let daemon = daemon.clone();
+            let daemon = daemon.target().to_owned();
             tokio::spawn(async move {
                 let Ok(upstream) = UnixStream::connect(&daemon).await else {
                     return;
@@ -590,8 +890,10 @@ async fn docker_forced_delete_mid_create_deletes_the_container() {
     );
     let context = test_context!();
     let socket = context.temp_dir.join("slow-docker.sock");
-    let proxy = slow_start_proxy(&socket, Duration::from_secs(20));
-    let docker_host = format!("unix://{}", socket.display());
+    let proxy = DockerProxy::bind(&socket, &unique_pipe_name("fabro-slow-docker"));
+    // The URL is read before the proxy is moved into its relay task.
+    let docker_host = proxy.url();
+    let relay = proxy.start(Duration::from_secs(20));
     let server = docker_server_with("", &[], &[(EnvVars::DOCKER_HOST, &docker_host)]).await;
     let workspace = hello_file_bundle(&context);
     let run_id = run_detached_in(&context, &server, &workspace, ENVIRONMENT, &[
@@ -633,8 +935,182 @@ async fn docker_forced_delete_mid_create_deletes_the_container() {
         None,
         "the interrupted create's container {container} is deleted"
     );
-    proxy.abort();
+    relay.abort();
     server.shutdown();
+}
+
+/// The pipe-name rule behind every Windows fixture endpoint.
+#[test]
+fn win32_pipe_path_normalizes_every_npipe_form() {
+    let expected = r"\\.\pipe\docker_engine";
+    // Docker Desktop's own default endpoint is relative until normalized.
+    assert_eq!(win32_pipe_path(r"npipe:////./pipe/docker_engine"), expected);
+    assert_eq!(win32_pipe_path("npipe://./pipe/docker_engine"), expected);
+    assert_eq!(win32_pipe_path("npipe://pipe/docker_engine"), expected);
+    assert_eq!(win32_pipe_path("fabro-slow-docker"), r"\\.\pipe\fabro-slow-docker");
+    // Normalizing the device path again changes nothing.
+    assert_eq!(win32_pipe_path(expected), expected);
+}
+
+/// A synthetic daemon: serves one proxied request, framing every response
+/// as exactly one line - the status plus a label naming which request it
+/// actually received. The test reads that line buffered, so a
+/// forwarded-but-wrong request fails the label. `ready` signals that the
+/// pipe instance exists, before any client is allowed to open it.
+#[cfg(windows)]
+async fn fake_daemon(pipe: String, ready: tokio::sync::oneshot::Sender<()>) {
+    let Ok(server) = local_pipe_instance(&pipe, false) else {
+        return;
+    };
+    let _ = ready.send(());
+    if server.connect().await.is_err() {
+        return;
+    }
+    let mut server = server;
+    let mut buf = vec![0_u8; 64 * 1024];
+    let read = server.read(&mut buf).await.unwrap_or(0);
+    let head = String::from_utf8_lossy(&buf[..read]).lines().next().unwrap_or_default().to_owned();
+    let label = if is_container_start(head.as_bytes()) {
+        "start"
+    } else if head.contains("/version") {
+        "version"
+    } else {
+        "unknown"
+    };
+    let response = format!("HTTP/1.1 200 OK X-Fabro-Test-Request: {label}\r\n\r\n");
+    let _ = server.write_all(response.as_bytes()).await;
+}
+
+/// A stalled daemon: joins the connection and then never reads, writes or
+/// closes, so the relay's response direction stays pending forever while
+/// its client disconnects.
+#[cfg(windows)]
+async fn stalled_daemon(pipe: String, ready: tokio::sync::oneshot::Sender<()>) {
+    let Ok(server) = local_pipe_instance(&pipe, false) else {
+        return;
+    };
+    let _ = ready.send(());
+    if server.connect().await.is_err() {
+        return;
+    }
+    let mut server = server;
+    let mut buf = [0_u8; 16];
+    let _ = server.read(&mut buf).await;
+}
+
+/// Connects a test client to the fixture proxy pipe. Safe once an
+/// instance exists, which `DockerProxy::bind` and the accept loop's
+/// pre-creation guarantee.
+#[cfg(windows)]
+fn connect_proxy_client(proxy_pipe: &str) -> tokio::io::BufReader<NamedPipeClient> {
+    tokio::io::BufReader::new(
+        ClientOptions::new()
+            .open(&win32_pipe_path(proxy_pipe))
+            .expect("the proxy pipe accepts a client"),
+    )
+}
+
+/// Exercises the Windows fixture transport end to end on two private
+/// local pipes: the proxy's real accept loop and its real per-connection
+/// relay, with a synthetic daemon. No Docker, no WSL, nothing outside the
+/// two pipes.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn windows_named_pipe_proxy_relay_round_trips_and_closes() {
+    use tokio::io::AsyncBufReadExt as _;
+
+    let daemon_pipe = unique_pipe_name("fabro-test-daemon");
+    let proxy_pipe = unique_pipe_name("fabro-test-proxy");
+    let delay = Duration::from_millis(300);
+
+    // Connection one: GET /version through the real accept loop.
+    let proxy = DockerProxy::bind(Path::new("<unused>: a Windows pipe is not a path"), &proxy_pipe);
+    let url = proxy.url();
+    assert_eq!(url, npipe_url(&proxy_pipe));
+    let relay = proxy.start_on(
+        win32_pipe_path(&daemon_pipe),
+        delay,
+        delay + Duration::from_secs(30),
+    );
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let daemon_task = tokio::spawn(fake_daemon(daemon_pipe.clone(), ready_tx));
+    ready_rx.await.expect("the fake daemon pipe exists");
+    let mut client = connect_proxy_client(&proxy_pipe);
+    client
+        .get_mut()
+        .write_all(b"GET /version HTTP/1.1\r\nHost: docker\r\n\r\n")
+        .await
+        .expect("the request writes");
+    let mut response = Vec::new();
+    client.read_until(b'\n', &mut response).await.expect("the response reads");
+    let text = String::from_utf8_lossy(&response).into_owned();
+    assert!(text.contains("200 OK") && text.contains("version"), "response: {text}");
+    daemon_task.await.expect("the fake daemon served its connection");
+    drop(client);
+
+    // A reconnect finds the next instance pre-created: this open would
+    // fail outright if the accept loop lagged.
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let daemon_task = tokio::spawn(fake_daemon(daemon_pipe.clone(), ready_tx));
+    ready_rx.await.expect("the fake daemon pipe exists");
+    let mut client = connect_proxy_client(&proxy_pipe);
+
+    // The real relay's stall: this connection's request is a container
+    // start, and the round trip takes at least the delay.
+    let started = Instant::now();
+    client
+        .get_mut()
+        .write_all(b"POST /containers/test/start HTTP/1.1\r\nHost: docker\r\n\r\n")
+        .await
+        .expect("the start request writes");
+    response.clear();
+    client.read_until(b'\n', &mut response).await.expect("the start response reads");
+    let text = String::from_utf8_lossy(&response).into_owned();
+    assert!(text.contains("start"), "response: {text}");
+    assert!(started.elapsed() >= delay, "the real relay must stall a container start");
+    daemon_task.await.expect("the fake daemon served the start");
+    drop(client);
+
+    // Disconnect with the opposite pipe stalled: the daemon side joins
+    // the connection and then goes silent forever, so only the client's
+    // hangup and the relay's own bound can end it - and the bound here
+    // (2 s) is far inside the 10 s the test allows. The phase gets its
+    // own pipe pair: the accept loop keeps a pre-created spare instance,
+    // and CreateFile could otherwise connect this client to that relay.
+    let relay_bound = Duration::from_secs(2);
+    let direct_proxy = unique_pipe_name("fabro-test-direct-proxy");
+    let direct_daemon = unique_pipe_name("fabro-test-direct-daemon");
+    let (stalled_tx, stalled_rx) = tokio::sync::oneshot::channel();
+    let stalled_task = tokio::spawn(stalled_daemon(direct_daemon.clone(), stalled_tx));
+    stalled_rx.await.expect("the stalled daemon pipe exists");
+    let relay_server =
+        local_pipe_instance(&direct_proxy, false).expect("a direct proxy instance binds");
+    let relay_join = tokio::spawn({
+        let daemon_target = win32_pipe_path(&direct_daemon);
+        async move {
+            let daemon_side = ClientOptions::new()
+                .open(&daemon_target)
+                .expect("the relay joins the daemon pipe");
+            relay_server.connect().await.expect("the direct client joins the proxy pipe");
+            let (client_read, client_write) = tokio::io::split(relay_server);
+            let (daemon_read, daemon_write) = tokio::io::split(daemon_side);
+            win32_relay_connection(
+                client_read, client_write, daemon_read, daemon_write, delay, relay_bound,
+            )
+            .await;
+        }
+    });
+    let direct_client = ClientOptions::new()
+        .open(&win32_pipe_path(&direct_proxy))
+        .expect("the direct relay accepts its client");
+    drop(direct_client);
+    tokio::time::timeout(Duration::from_secs(10), relay_join)
+        .await
+        .expect("the relay ends within its bound even with the daemon side stalled")
+        .expect("the relay task succeeds");
+    stalled_task.abort();
+
+    relay.abort();
 }
 
 /// Remove the disposable run's container even if its regression fails.
