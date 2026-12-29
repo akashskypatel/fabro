@@ -1,0 +1,285 @@
+From 70ef21d126d6dbbb8da7f02309c2c328044e6d96 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Tue, 29 Dec 2026 14:36:04 -0800
+Subject: [PATCH] Verify native Windows host plugin crash recovery
+
+---
+ crates/sandbox-driver-host/tests/recovery.rs | 157 +++++++++++++++++--
+ 1 file changed, 143 insertions(+), 14 deletions(-)
+
+diff --git a/crates/sandbox-driver-host/tests/recovery.rs b/crates/sandbox-driver-host/tests/recovery.rs
+index f495b05..a956eec 100644
+--- a/crates/sandbox-driver-host/tests/recovery.rs
++++ b/crates/sandbox-driver-host/tests/recovery.rs
+@@ -1,6 +1,6 @@
+ //! Real plugin crashes must leave recoverable records and must never make a
+ //! saved, recycled process-group id safe to signal.
+-#![cfg(any(target_os = "linux", target_os = "macos"))]
++#![cfg(any(windows, target_os = "linux", target_os = "macos"))]
+
+ use std::env;
+ use std::path::{Path, PathBuf};
+@@ -8,17 +8,20 @@ use std::process::{self, Stdio};
+ use std::sync::Arc;
+ use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+-use nix::errno::Errno;
+-use nix::sys::signal::kill;
+-use nix::unistd::Pid;
+-use sandbox_driver::{
+-    Error, ExecSpec, SandboxFilter, SandboxId, SandboxProvider, SandboxSource, SandboxSpec,
+-};
++#[cfg(not(windows))]
++use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
++#[cfg(not(windows))]
++use sandbox_driver::{Error, SandboxId};
++use sandbox_driver::{ExecSpec, SandboxFilter, SandboxProvider, SandboxSource, SandboxSpec};
+ use sandbox_driver_protocol::channel::TrustedPeer;
+ use sandbox_driver_protocol::{PluginProvider, TransportLimits};
+ use tokio::process::{Child, Command};
+ use tokio::{fs, time};
+
++#[cfg(windows)]
++#[path = "support/native_exec.rs"]
++mod native_exec;
++
+ fn registry() -> PathBuf {
+     env::temp_dir().join(format!(
+         "host-plugin-recovery-{}-{}",
+@@ -52,7 +55,11 @@ async fn connect(root: &Path) -> (PluginProvider, Child) {
+ }
+
+ async fn wait_for_file(path: &Path) {
+-    time::timeout(Duration::from_secs(10), async {
++    #[cfg(windows)]
++    let startup = Duration::from_secs(30);
++    #[cfg(not(windows))]
++    let startup = Duration::from_secs(10);
++    time::timeout(startup, async {
+         loop {
+             if fs::metadata(path).await.is_ok_and(|m| m.len() > 0) {
+                 break;
+@@ -66,6 +73,7 @@ async fn wait_for_file(path: &Path) {
+
+ /// The process-group id the sandbox's single saved generation recorded for
+ /// the exec with sequence number `seq`.
++#[cfg(not(windows))]
+ async fn saved_pgid(root: &Path, id: &SandboxId, seq: usize) -> i32 {
+     let mut generations = fs::read_dir(root.join(id.as_str()).join("groups"))
+         .await
+@@ -87,10 +95,12 @@ async fn saved_pgid(root: &Path, id: &SandboxId, seq: usize) -> i32 {
+ /// Whether the sentinel leading `pgid` still exists. A sentinel is never
+ /// reaped while its owner lives, so a vanished pid means its owner is gone and
+ /// the sentinel ended and was reaped by init.
++#[cfg(not(windows))]
+ fn sentinel_exists(pgid: i32) -> bool {
+     !matches!(kill(Pid::from_raw(pgid), None), Err(Errno::ESRCH))
+ }
+
++#[cfg(not(windows))]
+ async fn wait_for_sentinel_exit(pgid: i32) {
+     time::timeout(Duration::from_secs(10), async {
+         while sentinel_exists(pgid) {
+@@ -103,6 +113,15 @@ async fn wait_for_sentinel_exit(pgid: i32) {
+
+ #[tokio::test(flavor = "multi_thread")]
+ async fn a_plugin_crash_stops_work_and_preserves_recoverable_identity() {
++    #[cfg(windows)]
++    time::timeout(Duration::from_secs(75), plugin_crash())
++        .await
++        .expect("plugin recovery completed before the deadline");
++    #[cfg(not(windows))]
++    plugin_crash().await;
++}
++
++async fn plugin_crash() {
+     let root = registry();
+     let (provider, mut child) = connect(&root).await;
+     let sandbox = provider
+@@ -125,32 +144,60 @@ async fn a_plugin_crash_stops_work_and_preserves_recoverable_identity() {
+         .write("binary", &[0, 255, 128, 10])
+         .await
+         .expect("binary write");
++    #[cfg(not(windows))]
++    let old_status = ExecSpec::bash("exit 5");
++    #[cfg(windows)]
++    let old_status = native_exec::powershell("exit 5");
+     let old = sandbox
+         .exec()
+-        .run(&ExecSpec::bash("exit 5"))
++        .run(&old_status)
+         .await
+         .expect("old status");
+     assert_eq!(old.exit_code, Some(5));
+     let running = Arc::clone(&sandbox);
++    #[cfg(not(windows))]
++    let heartbeat_spec = ExecSpec::bash("while :; do echo tick >> heartbeat; sleep 0.05; done");
++    #[cfg(windows)]
++    let heartbeat_spec = ExecSpec::new(env::current_exe().expect("fixture executable").to_string_lossy())
++        .args(["--exact", "native_heartbeat", "--ignored", "--nocapture"])
++        .env_var("SANDBOX_DRIVER_RECOVERY_FIXTURE_ROOT", workspace.to_string_lossy());
+     let pending = tokio::spawn(async move {
+         running
+             .exec()
+-            .run(
+-                &ExecSpec::bash("while :; do echo tick >> heartbeat; sleep 0.05; done")
+-                    .no_timeout(),
+-            )
++            .run(&heartbeat_spec.no_timeout())
+             .await
+     });
+     let heartbeat = workspace.join("heartbeat");
+     wait_for_file(&heartbeat).await;
++    #[cfg(not(windows))]
+     let running_pgid = saved_pgid(&root, &id, 1).await;
++    #[cfg(windows)]
++    let workload = {
++        let path = workspace.join("heartbeat.pid");
++        wait_for_file(&path).await;
++        let pid = fs::read_to_string(path)
++            .await
++            .expect("heartbeat identity")
++            .parse()
++            .expect("heartbeat process ID");
++        let workload = observation::Process::open(pid).expect("observe heartbeat process");
++        assert!(!workload.exited().expect("check heartbeat process"));
++        assert!(child.try_wait().expect("observe live plugin").is_none());
++        workload
++    };
+     child
+         .kill()
+         .await
+         .expect("crash plugin and reap its owned child");
+     // No replacement provider has fenced this generation: the watcher must
+     // end live work itself when its owning plugin dies.
++    #[cfg(not(windows))]
+     wait_for_sentinel_exit(running_pgid).await;
++    #[cfg(windows)]
++    time::timeout(Duration::from_secs(5), workload.wait())
++        .await
++        .expect("heartbeat process exits before any replacement plugin connects")
++        .expect("wait for heartbeat process");
+     let crashed_size = fs::metadata(&heartbeat).await.expect("heartbeat").len();
+     time::sleep(Duration::from_millis(350)).await;
+     let final_crashed_size = fs::metadata(&heartbeat).await.expect("heartbeat").len();
+@@ -170,6 +217,11 @@ async fn a_plugin_crash_stops_work_and_preserves_recoverable_identity() {
+         .insert("run".to_owned(), "recovery".to_owned());
+     let found = fresh.list(&filter).await.expect("durable list");
+     let attached = fresh.attach(&id, None).await.expect("durable attach");
++    #[cfg(windows)]
++    {
++        assert_eq!(attached.id(), &id);
++        assert_eq!(Path::new(attached.working_directory()), workspace.as_path());
++    }
+     attached.stop().await.expect("fence old work");
+     let stopped_size = fs::metadata(&heartbeat).await.expect("heartbeat").len();
+     time::sleep(Duration::from_millis(350)).await;
+@@ -180,9 +232,13 @@ async fn a_plugin_crash_stops_work_and_preserves_recoverable_identity() {
+         .read("binary")
+         .await
+         .expect("retained workspace");
++    #[cfg(not(windows))]
++    let new_status = ExecSpec::bash("sleep 0.2; exit 7");
++    #[cfg(windows)]
++    let new_status = native_exec::powershell("exit 7");
+     let result = attached
+         .exec()
+-        .run(&ExecSpec::bash("sleep 0.2; exit 7"))
++        .run(&new_status)
+         .await
+         .expect("new status");
+     attached
+@@ -219,6 +275,77 @@ async fn a_plugin_crash_stops_work_and_preserves_recoverable_identity() {
+     assert!(!workspace.exists());
+ }
+
++#[cfg(windows)]
++#[test]
++#[ignore = "subprocess helper for the native plugin recovery test"]
++fn native_heartbeat() {
++    use std::fs::{self, OpenOptions};
++    use std::io::Write as _;
++    use std::thread;
++    use std::time::Instant;
++
++    let root = env::var_os("SANDBOX_DRIVER_RECOVERY_FIXTURE_ROOT").expect("fixture workspace");
++    let root = Path::new(&root);
++    let pending = root.join("heartbeat.pending");
++    fs::write(&pending, process::id().to_string()).expect("write fixture identity");
++    fs::rename(pending, root.join("heartbeat.pid")).expect("publish fixture identity");
++    let mut heartbeat = OpenOptions::new()
++        .create_new(true)
++        .append(true)
++        .open(root.join("heartbeat"))
++        .expect("open heartbeat");
++    let deadline = Instant::now() + Duration::from_secs(15);
++    while Instant::now() < deadline {
++        writeln!(heartbeat, "tick").expect("write heartbeat");
++        thread::sleep(Duration::from_millis(25));
++    }
++}
++
++#[cfg(windows)]
++#[allow(unsafe_code, reason = "test-only wait handles for observing the heartbeat fixture")]
++mod observation {
++    use std::io;
++    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
++    use std::time::Duration;
++
++    use tokio::time;
++    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
++    use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
++    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
++
++    pub(super) struct Process(OwnedHandle);
++
++    impl Process {
++        pub(super) fn open(pid: u32) -> io::Result<Self> {
++            // SAFETY: the native heartbeat is live at the readiness check.
++            // This opens a handle with wait access only.
++            let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
++            if handle.is_null() {
++                return Err(io::Error::last_os_error());
++            }
++            // SAFETY: successful OpenProcess transfers one owned handle.
++            Ok(Self(unsafe { OwnedHandle::from_raw_handle(handle) }))
++        }
++
++        pub(super) fn exited(&self) -> io::Result<bool> {
++            // SAFETY: this handle is owned and has synchronization access.
++            match unsafe { WaitForSingleObject(self.0.as_raw_handle(), 0) } {
++                WAIT_OBJECT_0 => Ok(true),
++                WAIT_TIMEOUT => Ok(false),
++                _ => Err(io::Error::last_os_error()),
++            }
++        }
++
++        pub(super) async fn wait(&self) -> io::Result<()> {
++            while !self.exited()? {
++                time::sleep(Duration::from_millis(25)).await;
++            }
++            Ok(())
++        }
++    }
++}
++
++#[cfg(not(windows))]
+ #[tokio::test(flavor = "multi_thread")]
+ async fn a_saved_innocent_group_is_observed_but_never_signalled() {
+     let root = registry();
+@@ -279,6 +406,7 @@ async fn a_saved_innocent_group_is_observed_but_never_signalled() {
+ }
+
+ #[tokio::test(flavor = "multi_thread")]
++#[cfg(not(windows))]
+ async fn a_prefenced_generation_cannot_start_another_workload() {
+     let root = registry();
+     let (provider, mut child) = connect(&root).await;
+@@ -322,6 +450,7 @@ async fn a_prefenced_generation_cannot_start_another_workload() {
+ }
+
+ #[tokio::test(flavor = "multi_thread")]
++#[cfg(not(windows))]
+ async fn an_idle_sentinel_exits_when_its_owner_dies() {
+     let root = registry();
+     let (provider, mut child) = connect(&root).await;
