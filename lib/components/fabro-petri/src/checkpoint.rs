@@ -892,6 +892,10 @@ impl RunWorkspaces {
         timeout: Duration,
     ) -> Result<GitOutput, CheckpointError> {
         let mut command = Command::new("git");
+        // Git for Windows can hit MAX_PATH in .git/objects even when the
+        // workspace itself fits. Enable long paths for these host commands.
+        #[cfg(windows)]
+        command.args(["-c", "core.longpaths=true"]);
         command
             .args(args)
             .current_dir(cwd)
@@ -1209,6 +1213,61 @@ mod tests {
             ])
             .await
             .expect("isolate the fixture from global attributes");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn host_checkpoints_commit_and_restore_past_max_path() {
+        let dir = tempfile::tempdir().expect("external fixture directory");
+        let workspace = "invocation-0-scope-0";
+        let base_len = workspaces(dir.path())
+            .workspace_path(workspace)
+            .to_string_lossy()
+            .encode_utf16()
+            .count();
+        let padding = "p".repeat(225_usize.saturating_sub(base_len + 1).max(1));
+        let workspaces = workspaces(&dir.path().join(padding));
+        let path = workspaces.workspace_path(workspace);
+        fs::create_dir_all(&path).await.expect("the long workspace");
+        let site = workspaces.host(workspace);
+        workspaces.git(&site, "init", &["init", "--quiet", "--template="])
+            .await.expect("initialize the disposable workspace");
+        let root = workspaces.git(&site, "rev-parse", &["rev-parse", "--show-toplevel"])
+            .await.expect("verify the fixture Git root");
+        assert_eq!(
+            fs::canonicalize(root).await.expect("Git root exists"),
+            fs::canonicalize(&path).await.expect("workspace exists"),
+        );
+        workspaces
+            .git(&site, "config", &["config", "--local", "core.longpaths", "false"])
+            .await
+            .expect("pin the fixture without relying on the operator's Git settings");
+        isolate_user_attributes(&workspaces, workspace, &path).await;
+        let file = path.join("payload.bin");
+        let bytes = b"checkpoint bytes\0\n";
+        fs::write(&file, bytes).await.expect("write checkpoint payload");
+        let snapshot = workspaces
+            .commit(
+                &site,
+                workspace,
+                CheckpointKey { execution: 0, firing: 1, attempt: 1 },
+                "long-path",
+                "success",
+            )
+            .await
+            .expect("write the Git objects beyond MAX_PATH");
+        let (prefix, suffix) = snapshot.sha.split_at(2);
+        let object = path.join(".git/objects").join(prefix).join(suffix);
+        assert!(object.to_string_lossy().encode_utf16().count() > 260);
+        assert!(fs::try_exists(object).await.expect("check the loose commit object"));
+        fs::write(&file, b"modified").await.expect("modify checkpoint payload");
+        workspaces.reset(&site, &snapshot.sha).await.expect("restore the checkpoint");
+        assert_eq!(fs::read(&file).await.expect("read restored payload"), bytes);
+        assert_eq!(
+            workspaces.git(&site, "config", &["config", "--local", "--get", "core.longpaths"])
+                .await.expect("read repository settings"),
+            "false",
+        );
     }
 
     #[tokio::test]
