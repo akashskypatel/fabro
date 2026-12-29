@@ -1,6 +1,8 @@
 //! CLI syntax ends here. Resolvers receive selections and explicit caller
 //! context.
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::path::Component;
 
 use anyhow::{Context as _, bail};
 use fabro_types::{GitHubRepositorySlug, WorkflowPath, repository};
@@ -93,6 +95,14 @@ pub(super) fn validate_remote_selector(path: &Path) -> anyhow::Result<()> {
 pub(super) fn workflow_shorthand(path: &Path) -> Option<(&str, &str)> {
     let value = path.to_str()?;
     if path.is_absolute() || value.starts_with("./") || value.starts_with("../") {
+        return None;
+    }
+    #[cfg(windows)]
+    if path.has_root()
+        || matches!(path.components().next(), Some(Component::Prefix(_)))
+        || value.starts_with(".\\")
+        || value.starts_with("..\\")
+    {
         return None;
     }
     value.split_once(':')
@@ -316,6 +326,55 @@ mod adapter_tests {
                     TargetSelection::Path(".".into())
                 )
             );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shorthand_preserves_windows_paths_and_one_letter_remote_owners() {
+        for value in [
+            r"\tmp\workflows:review",
+            "/tmp/workflows:review",
+            r"C:\workflows:review",
+            r"C:workflows:review",
+            r"\\server\share\workflows:review",
+            r".\workflows:review",
+            r"..\workflows:review",
+        ] {
+            let args = parse_run_args([value]).unwrap();
+            assert_eq!(
+                parse(&args).unwrap(),
+                (
+                    WorkflowSelection::Local(value.into()),
+                    TargetSelection::Path(".".into())
+                ),
+                "{value}"
+            );
+        }
+        let args = parse_run_args(["a/repo:review"]).unwrap();
+        assert_eq!(
+            parse(&args).unwrap(),
+            (
+                WorkflowSelection::Git {
+                    repository: "a/repo".parse().unwrap(),
+                    selector: "review".into(),
+                    revision: RemoteWorkflowRevision::DefaultBranch,
+                },
+                TargetSelection::Path(".".into())
+            )
+        );
+        for value in ["a/repo:", "a/repo:../review.toml", "a/repo/extra:review"] {
+            let args = parse_run_args([value]).unwrap();
+            assert!(parse(&args).is_err(), "{value}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn explicit_remote_repository_rejects_windows_rooted_and_drive_prefixed_selectors() {
+        for value in [r"\tmp\review.toml", r"C:\review.toml", r"C:review.toml"] {
+            let args = parse_run_args([value, "--workflow-repo", "acme/workflows"]).unwrap();
+            assert!(parse(&args).is_err(), "{value}");
         }
     }
 
