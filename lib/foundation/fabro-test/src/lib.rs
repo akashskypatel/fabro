@@ -306,7 +306,7 @@ fn apply_test_isolation_with_lookup(
 /// isolating server lifecycle tests from the shared nextest session storage.
 #[must_use]
 pub fn isolated_storage_dir() -> tempfile::TempDir {
-    let root = tempfile::tempdir_in("/tmp").expect("tempdir under /tmp");
+    let root = tempfile::tempdir().expect("create isolated storage tempdir");
     std::fs::create_dir_all(root.path().join("storage")).expect("create storage dir");
     root
 }
@@ -711,10 +711,14 @@ fn write_marker(root: &Path) {
     *slot = Some((marker_path, file));
 }
 
+fn toml_path(path: &Path) -> TomlValue {
+    TomlValue::String(path.to_str().expect("UTF-8 test path").to_owned())
+}
+
 fn managed_storage_settings(storage_dir: &Path, rest: &str) -> String {
     format!(
-        "{MANAGED_STORAGE_MARKER}\n_version = 1\n\n[server.storage]\nroot = \"{}\"\n\n{rest}",
-        storage_dir.display()
+        "{MANAGED_STORAGE_MARKER}\n_version = 1\n\n[server.storage]\nroot = {}\n\n{rest}",
+        toml_path(storage_dir)
     )
 }
 
@@ -788,8 +792,8 @@ fn write_settings_file(path: &Path, storage_dir: &Path, rest: &str) {
     std::fs::write(
         path,
         format!(
-            "_version = 1\n\n[server.storage]\nroot = \"{}\"\n\n[server.auth]\nmethods = [\"dev-token\"]\n\n{rest}",
-            storage_dir.display()
+            "_version = 1\n\n[server.storage]\nroot = {}\n\n[server.auth]\nmethods = [\"dev-token\"]\n\n{rest}",
+            toml_path(storage_dir)
         ),
     )
     .unwrap_or_else(|err| panic!("failed to write {}: {err}", path.display()));
@@ -923,9 +927,9 @@ fn sync_home_settings(
             .unwrap_or_else(|err| panic!("failed to serialize {}: {err}", settings_path.display()));
         let contents = if managed_target {
             format!(
-                "{MANAGED_STORAGE_MARKER}\n_version = 1\n\n[server.storage]\nroot = \"{}\"\n\n[cli.target]\ntype = \"unix\"\npath = \"{}\"\n\n{rest_toml}",
-                storage_dir.display(),
-                socket_path.display()
+                "{MANAGED_STORAGE_MARKER}\n_version = 1\n\n[server.storage]\nroot = {}\n\n[cli.target]\ntype = \"unix\"\npath = {}\n\n{rest_toml}",
+                toml_path(storage_dir),
+                toml_path(socket_path)
             )
         } else {
             managed_storage_settings(storage_dir, &rest_toml)
@@ -1373,6 +1377,8 @@ impl TestContext {
     /// `fabro_bin` should be the path to the compiled `fabro` binary,
     /// typically obtained via `env!("CARGO_BIN_EXE_fabro")`.
     pub fn new(fabro_bin: PathBuf) -> Self {
+        // Keep the resolved path for every later spawn, including isolated servers.
+        let fabro_bin = fabro_util::path::resolve_program(&fabro_bin).unwrap_or(fabro_bin);
         let test_name: String = std::thread::current()
             .name()
             .unwrap_or("unknown")
@@ -1413,7 +1419,7 @@ impl TestContext {
                 &session_paths.server.storage_dir,
                 "",
             );
-            if fabro_bin.exists() {
+            if fabro_bin.is_file() {
                 ensure_server_running(
                     &fabro_bin,
                     &session_paths.server,
@@ -1801,7 +1807,7 @@ impl TestContext {
             &server.socket_path,
             true,
         );
-        if fabro_bin_exists(&self.fabro_bin) {
+        if self.fabro_bin.is_file() {
             ensure_server_running(&self.fabro_bin, &server, &settings_path);
         }
         self.storage_dir.clone_from(&server.storage_dir);
@@ -1889,10 +1895,6 @@ impl TestContext {
             .next()
             .expect("exactly one run directory should exist after the length check")
     }
-}
-
-fn fabro_bin_exists(path: &Path) -> bool {
-    path.exists()
 }
 
 impl Drop for TestContext {
@@ -2772,6 +2774,14 @@ mod tests {
     #[should_panic(expected = "TwinScenario::retry_after requires a error script")]
     fn twin_scenario_rejects_retry_after_on_success() {
         let _ = TwinScenario::responses("gpt-5.4-mini").retry_after("30");
+    }
+
+    #[test]
+    fn managed_storage_settings_preserve_windows_paths() {
+        let root = r"C:\Users\O'Brien\test storage";
+        let settings = managed_storage_settings(Path::new(root), "");
+        let parsed = settings.parse::<TomlValue>().unwrap();
+        assert_eq!(parsed["server"]["storage"]["root"].as_str(), Some(root));
     }
 
     #[test]

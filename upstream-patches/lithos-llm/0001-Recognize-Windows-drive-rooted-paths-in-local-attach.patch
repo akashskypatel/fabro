@@ -1,0 +1,63 @@
+From 7d662e8b802c4fd8a5fc04ece70cc1945ecf64c1 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Mon, 28 Dec 2026 17:34:01 -0800
+Subject: [PATCH] Recognize Windows drive-rooted paths in local attachment
+ middleware
+
+---
+ src/middleware/local_files.rs | 21 ++++++++++++++++++++-
+ 1 file changed, 20 insertions(+), 1 deletion(-)
+
+diff --git a/src/middleware/local_files.rs b/src/middleware/local_files.rs
+index ba6d217..7055ddc 100644
+--- a/src/middleware/local_files.rs
++++ b/src/middleware/local_files.rs
+@@ -6,7 +6,8 @@
+ //! it to inline base64 with a media type inferred from the extension. It looks
+ //! inside tool results too.
+ //!
+-//! A source is local when its URL starts with `/`, `./`, `~/`, or `file://`.
++//! A source is local when its URL starts with `/`, `./`, `~/`, or `file://`,
++//! or when it names a drive-rooted path on Windows.
+ //! `~/` resolves against `HOME`, or against a lookup the application supplies,
+ //! and `./` against the process working directory.
+ //!
+@@ -337,6 +338,14 @@ fn url_of(source: &MediaSource) -> &str {
+     }
+ }
+
++/// Only drive-rooted Windows paths are additional local sources. Leave
++/// drive-relative names, network shares and scheme:// URLs alone.
++fn is_drive_path(url: &str) -> bool {
++    cfg!(windows)
++        && matches!(url.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
++        && !url[2..].starts_with("//")
++}
++
+ /// Whether a source names a file on this machine rather than a URL a
+ /// provider could fetch.
+ fn is_local(source: &MediaSource) -> bool {
+@@ -347,6 +356,7 @@ fn is_local(source: &MediaSource) -> bool {
+                 || url.starts_with("./")
+                 || url.starts_with("~/")
+                 || url.starts_with("file://")
++                || is_drive_path(url)
+     )
+ }
+
+@@ -650,6 +660,15 @@ mod tests {
+         Ok(())
+     }
+
++    #[test]
++    fn windows_drive_paths_are_local_only_on_windows() {
++        assert_eq!(super::is_drive_path(r"C:\work\image.png"), cfg!(windows));
++        assert_eq!(super::is_drive_path("d:/work/image.png"), cfg!(windows));
++        for url in ["C:image.png", "x://host/file", "https://host", r"\\host\share\file"] {
++            assert!(!super::is_drive_path(url));
++        }
++    }
++
+     #[test]
+     fn media_types_follow_extensions() {
+         assert_eq!(media_type_for_path("a.jpg"), "image/jpeg");

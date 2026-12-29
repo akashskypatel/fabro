@@ -27,14 +27,8 @@ fn find_git_http_backend() -> Result<PathBuf, String> {
     let exec_path = String::from_utf8(output.stdout)
         .map_err(|e| format!("invalid utf-8 from git --exec-path: {e}"))?;
     let backend = PathBuf::from(exec_path.trim()).join("git-http-backend");
-    if backend.exists() {
-        Ok(backend)
-    } else {
-        Err(format!(
-            "git-http-backend not found at {}",
-            backend.display()
-        ))
-    }
+    fabro_util::path::resolve_program(&backend)
+        .ok_or_else(|| format!("git-http-backend not found at {}", backend.display()))
 }
 
 /// Extract Basic Auth credentials from the Authorization header.

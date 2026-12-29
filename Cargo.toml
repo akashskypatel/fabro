@@ -206,7 +206,10 @@ opt-level = 2
 [profile.dev.package.regex-syntax]
 opt-level = 2
 
-# winport LOCAL ONLY - DO NOT COMMIT (fork patches on branch winport, never pushed).
+# Windows port forks are local. Track their patches and bootstrap pins here.
+[patch."https://github.com/lithoscomputer/lithos-llm"]
+  lithos-llm = { path = "upstream-forks/lithos-llm" }
+
 [patch."https://github.com/lithoscomputer/petri.git"]
   petri-attractor-steps = { path = "upstream-forks/petri/crates/attractor/steps" }
   petri-driver = { path = "upstream-forks/petri/crates/core/driver" }

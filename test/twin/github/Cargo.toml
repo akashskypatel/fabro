@@ -17,6 +17,7 @@ axum = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
 fabro-http.workspace = true
+fabro-util = { path = "../../../lib/foundation/fabro-util" }
 jsonwebtoken = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
