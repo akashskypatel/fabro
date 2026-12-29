@@ -1,8 +1,7 @@
 /// Check whether a process with the given PID currently exists.
 ///
-/// On Unix, sends signal 0 via `kill(2)`. On Windows, probes `tasklist`, which
-/// enumerates live processes. Returns `false` if the pid does not fit in `i32`
-/// on Unix.
+/// On Unix, send signal 0. On Windows, poll the process handle without
+/// blocking and conservatively count inaccessible processes as live.
 pub fn process_exists(pid: u32) -> bool {
     #[cfg(unix)]
     {
@@ -14,35 +13,7 @@ pub fn process_exists(pid: u32) -> bool {
     }
     #[cfg(windows)]
     {
-        windows_process_exists(pid)
-    }
-}
-
-/// Windows liveness probe: `tasklist` filtered to one PID.
-///
-/// A matching process yields a CSV data row (which begins with a quote); a
-/// non-match yields a localized `INFO: No tasks ...` line with no leading
-/// quote, so the check is locale-independent. `tasklist` enumerates live
-/// processes, so an exited-and-reaped child is not reported. Costs a process
-/// spawn (~ms) per call; callers on hot paths should batch or cache.
-#[cfg(windows)]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "Windows process liveness shells out to tasklist; std has no safe API to test another process's existence"
-)]
-fn windows_process_exists(pid: u32) -> bool {
-    let output = std::process::Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
-        .output();
-    match output {
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            stdout.lines().any(|line| line.starts_with('"'))
-        }
-        Err(err) => {
-            tracing::warn!(pid, error = %err, "tasklist probe failed; treating the process as not running");
-            false
-        }
+        crate::win32::process_live(pid)
     }
 }
 
@@ -343,17 +314,16 @@ mod tests {
         reason = "Liveness-probe regression test spawns a short-lived child synchronously and polls without a Tokio runtime"
     )]
     fn waited_child_is_not_reported_running() {
-        // Windows has no zombie state and tasklist enumerates live processes, so
-        // a child that exited and was reaped must not be reported alive. If this
-        // ever reports true, the liveness probe is wrong in the opposite
-        // direction (an exited process still looks present).
+        // Keep the child handle open. Exit code 259 is also STILL_ACTIVE,
+        // so only the wait state reliably distinguishes this exit.
         let mut child = Command::new("cmd")
-            .args(["/C", "exit 0"])
+            .args(["/D", "/C", "exit 259"])
             .spawn()
             .expect("short-lived child should spawn");
         let pid = child.id();
         let status = child.wait().expect("child should be waitable");
-        assert!(status.success());
+        assert_eq!(status.code(), Some(259));
+        assert!(!process_exists(pid));
 
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while std::time::Instant::now() < deadline {
