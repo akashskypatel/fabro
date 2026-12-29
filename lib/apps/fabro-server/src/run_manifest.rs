@@ -1695,11 +1695,19 @@ mod tests {
         );
     }
 
+    fn project_config_path(manifest: &types::RunManifest) -> String {
+        std::path::Path::new(&manifest.cwd)
+            .join(".fabro")
+            .join("project.toml")
+            .to_string_lossy()
+            .into_owned()
+    }
+
     fn minimal_manifest() -> types::RunManifest {
         types::RunManifest {
             args:      None,
             configs:   Vec::new(),
-            cwd:       "/tmp/project".to_string(),
+            cwd:       std::env::temp_dir().join("project").to_string_lossy().into_owned(),
             git:       None,
             goal:      None,
             parent_id: None,
@@ -1880,7 +1888,7 @@ digraph Demo {{
         let mut manifest = minimal_manifest();
         manifest.git = git;
         manifest.configs.push(types::ManifestConfig {
-            path:   Some("/tmp/project/.fabro/project.toml".to_string()),
+            path:   Some(project_config_path(&manifest)),
             source: Some(format!(
                 r#"
 _version = 1
@@ -2749,7 +2757,7 @@ issues = "{{ env.GITHUB_ISSUES_PERMISSION }}"
         let mut manifest = minimal_manifest();
         manifest.cwd = source_dir.path().to_string_lossy().into_owned();
         manifest.configs.push(types::ManifestConfig {
-            path:   Some("/tmp/project/.fabro/project.toml".to_string()),
+            path:   Some(project_config_path(&manifest)),
             source: Some(
                 r#"
 _version = 1
@@ -2797,7 +2805,7 @@ id = "local"
                 source: "_version = 1\n".to_string(),
             });
         manifest.configs.push(types::ManifestConfig {
-            path:   Some("/tmp/project/.fabro/project.toml".to_string()),
+            path:   Some(project_config_path(&manifest)),
             source: Some("_version = 1\n".to_string()),
             type_:  types::ManifestConfigType::Project,
         });
@@ -2827,7 +2835,7 @@ name = "Workflow Config Name"
                 .to_string(),
             });
         manifest.configs.push(types::ManifestConfig {
-            path:   Some("/tmp/project/.fabro/project.toml".to_string()),
+            path:   Some(project_config_path(&manifest)),
             source: Some(
                 r#"
 _version = 1
@@ -2861,7 +2869,7 @@ name = "Project Config Name"
         let state = crate::test_support::test_app_state();
         let mut manifest = minimal_manifest();
         manifest.configs.push(types::ManifestConfig {
-            path:   Some("/tmp/project/.fabro/project.toml".to_string()),
+            path:   Some(project_config_path(&manifest)),
             source: Some(
                 r#"
 _version = 1
