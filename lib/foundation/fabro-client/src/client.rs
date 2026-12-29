@@ -2694,7 +2694,7 @@ mod tests {
         assert_eq!(second, expected_id);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn refresh_access_token_allows_plain_http_targets() {
         let temp = tempfile::tempdir().unwrap();
@@ -2930,7 +2930,7 @@ mod tests {
         ]);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn concurrent_clients_refresh_a_rotating_token_once() {
         let server = MockServer::start_async().await;

@@ -1,0 +1,426 @@
+#![allow(
+    unsafe_code,
+    reason = "Win32 file creation and security descriptors require FFI."
+)]
+#![expect(clippy::disallowed_methods, reason = "Synchronous private file I/O.")]
+
+use std::ffi::c_void;
+use std::fs::{self, File, OpenOptions};
+use std::io;
+#[expect(
+    clippy::disallowed_types,
+    reason = "Synchronous private file reads and writes."
+)]
+use std::io::{Read as _, Write as _};
+use std::mem::{offset_of, size_of, size_of_val};
+use std::os::windows::ffi::OsStrExt as _;
+use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+use std::path::Path;
+use std::ptr;
+
+use rand::Rng as _;
+use windows_sys::Win32::Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree};
+use windows_sys::Win32::Security::Authorization::{
+    GetSecurityInfo, SE_FILE_OBJECT, SetSecurityInfo,
+};
+use windows_sys::Win32::Security::{
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, AddAccessAllowedAce, CreateWellKnownSid,
+    DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetSecurityDescriptorControl, GetTokenInformation,
+    InitializeAcl, InitializeSecurityDescriptor, IsValidSid, IsWellKnownSid,
+    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED,
+    SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SetSecurityDescriptorControl,
+    SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    WinLocalSystemSid,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CREATE_NEW, CreateFileW, DELETE, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_RENAME_INFO, FileDispositionInfo, FileRenameInfo,
+    READ_CONTROL, SetFileInformationByHandle, WRITE_DAC,
+};
+use windows_sys::Win32::System::SystemServices::{
+    ACCESS_ALLOWED_ACE_TYPE, SECURITY_DESCRIPTOR_REVISION,
+};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::core::BOOL;
+
+const SID_WORDS: usize = SECURITY_MAX_SID_SIZE as usize / size_of::<u32>();
+// The variable SID starts at SidStart. Both this prefix and the maximum SID size are DWORD aligned.
+const ACE_PREFIX: usize = offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+type AclBuffer =
+    [u32; size_of::<ACL>() / size_of::<u32>() + 2 * (ACE_PREFIX / size_of::<u32>() + SID_WORDS)];
+
+#[repr(C)]
+struct TokenUserBuffer {
+    user: TOKEN_USER,
+    sid_storage: [u32; SID_WORDS],
+}
+
+fn with_user_sid<T>(f: impl FnOnce(PSID) -> io::Result<T>) -> io::Result<T> {
+    let mut handle = ptr::null_mut();
+    // SAFETY: GetCurrentProcess returns a live pseudo-handle and the out-slot is writable.
+    check(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut handle) })?;
+    // SAFETY: the successful call gave us ownership of this token handle.
+    let token = unsafe { OwnedHandle::from_raw_handle(handle) };
+    let mut user = TokenUserBuffer {
+        user: TOKEN_USER::default(),
+        sid_storage: [0; SID_WORDS],
+    };
+    let mut written = 0;
+    // SAFETY: the aligned buffer holds a TOKEN_USER and the largest allowed SID.
+    // The returned SID borrows from this buffer, which stays in place through f.
+    check(unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenUser,
+            (&raw mut user).cast(),
+            structure_size::<TokenUserBuffer>(),
+            &raw mut written,
+        )
+    })?;
+    f(user.user.User.Sid)
+}
+
+fn private_acl(user: PSID) -> io::Result<AclBuffer> {
+    let mut system = [0u32; SID_WORDS];
+    let mut system_len = SECURITY_MAX_SID_SIZE;
+    let system_sid = system.as_mut_ptr().cast();
+    let mut buffer = [0; size_of::<AclBuffer>() / size_of::<u32>()];
+    let acl = buffer.as_mut_ptr().cast();
+    // SAFETY: both output buffers are aligned and sized for the structures being written.
+    // AddAccessAllowedAce copies the valid SIDs into the initialized ACL.
+    unsafe {
+        check(CreateWellKnownSid(
+            WinLocalSystemSid,
+            ptr::null_mut(),
+            system_sid,
+            &raw mut system_len,
+        ))?;
+        check(InitializeAcl(
+            acl,
+            structure_size::<AclBuffer>(),
+            ACL_REVISION,
+        ))?;
+        check(AddAccessAllowedAce(
+            acl,
+            ACL_REVISION,
+            FILE_ALL_ACCESS,
+            user,
+        ))?;
+        if EqualSid(user, system_sid) == 0 {
+            check(AddAccessAllowedAce(
+                acl,
+                ACL_REVISION,
+                FILE_ALL_ACCESS,
+                system_sid,
+            ))?;
+        }
+    }
+    Ok(buffer)
+}
+
+struct SecurityDescriptor {
+    raw: *mut c_void,
+    owner: PSID,
+    acl: *mut ACL,
+}
+
+impl Drop for SecurityDescriptor {
+    fn drop(&mut self) {
+        // SAFETY: GetSecurityInfo allocated this descriptor with LocalAlloc.
+        unsafe { LocalFree(self.raw) };
+    }
+}
+
+fn security_descriptor(file: &File) -> io::Result<SecurityDescriptor> {
+    let mut owner = ptr::null_mut();
+    let mut acl = ptr::null_mut();
+    let mut descriptor = ptr::null_mut();
+    // SAFETY: the handle is live and all provided out-slots are writable. The returned
+    // owner and ACL are borrowed from the descriptor and remain valid until it is freed.
+    check_error(unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &raw mut owner,
+            ptr::null_mut(),
+            &raw mut acl,
+            ptr::null_mut(),
+            &raw mut descriptor,
+        )
+    })?;
+    Ok(SecurityDescriptor {
+        raw: descriptor,
+        owner,
+        acl,
+    })
+}
+
+impl SecurityDescriptor {
+    fn owned_by(&self, user: PSID) -> bool {
+        // SAFETY: owner is either null or points into the live security descriptor.
+        !self.owner.is_null() && unsafe { EqualSid(self.owner, user) } != 0
+    }
+}
+
+fn private_handle(file: &File, user: PSID) -> io::Result<bool> {
+    let descriptor = security_descriptor(file)?;
+    let mut control = 0;
+    let mut revision = 0;
+    // SAFETY: the descriptor is live and out-slots have the requested types.
+    check(unsafe {
+        GetSecurityDescriptorControl(descriptor.raw, &raw mut control, &raw mut revision)
+    })?;
+    let acl = descriptor.acl;
+    if control & SE_DACL_PROTECTED == 0 || acl.is_null() || !descriptor.owned_by(user) {
+        return Ok(false);
+    }
+
+    let mut owner_access = 0;
+    // SAFETY: Windows supplied a non-null ACL in the live descriptor. The loop
+    // checks the ACE type and SID size before reading the mask and comparing SIDs.
+    unsafe {
+        for index in 0..u32::from((*acl).AceCount) {
+            let mut entry = ptr::null_mut();
+            check(GetAce(acl, index, &raw mut entry))?;
+            let header = &*entry.cast::<ACE_HEADER>();
+            // Fail closed on inherited, conditional, or otherwise unexpected ACE forms.
+            if u32::from(header.AceType) != ACCESS_ALLOWED_ACE_TYPE
+                || header.AceFlags != 0
+                || usize::from(header.AceSize) < ACE_PREFIX + 8
+            {
+                return Ok(false);
+            }
+            let ace = entry.cast::<ACCESS_ALLOWED_ACE>();
+            let sid = (&raw mut (*ace).SidStart).cast::<u8>();
+            // The SID header stores the number of trailing DWORD subauthorities in byte 1.
+            let sid_len = 8 + 4 * usize::from(*sid.add(1));
+            if ACE_PREFIX + sid_len > usize::from(header.AceSize) || IsValidSid(sid.cast()) == 0 {
+                return Ok(false);
+            }
+            if EqualSid(sid.cast(), user) != 0 {
+                owner_access |= (*ace).Mask;
+            } else if IsWellKnownSid(sid.cast(), WinLocalSystemSid) == 0 {
+                return Ok(false);
+            }
+        }
+    }
+    let required_access = FILE_GENERIC_READ | FILE_GENERIC_WRITE;
+    Ok(owner_access & required_access == required_access)
+}
+
+/// Checks that a regular file is owned by the current user and has a protected
+/// DACL with explicit user access. Only the user and LocalSystem may have grants.
+pub fn is_private(path: &Path) -> io::Result<bool> {
+    let file = open_security_handle(path, READ_CONTROL)?;
+    with_user_sid(|user| private_handle(&file, user))
+}
+
+/// Reads a regular owner-private file. Checks privacy and reads through the
+/// same handle so a concurrent atomic replacement cannot substitute another file.
+pub fn read(path: &Path) -> io::Result<Vec<u8>> {
+    let mut file = open_security_handle(path, FILE_GENERIC_READ)?;
+    with_user_sid(|user| require_private(&file, user))?;
+    let mut contents = Vec::new();
+    file.read_to_end(&mut contents)?;
+    Ok(contents)
+}
+
+/// Replaces the DACL on an existing file owned by the current user.
+/// Use `write_atomic` for new secrets.
+pub fn make_private(path: &Path) -> io::Result<()> {
+    let file = open_security_handle(path, READ_CONTROL | WRITE_DAC)?;
+    with_user_sid(|user| {
+        if !security_descriptor(&file)?.owned_by(user) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "file is not owned by the current user",
+            ));
+        }
+        let acl = private_acl(user)?;
+        // SAFETY: file is live and the new ACL buffer stays alive throughout the call.
+        check_error(unsafe {
+            SetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                acl.as_ptr().cast(),
+                ptr::null(),
+            )
+        })?;
+        require_private(&file, user)
+    })
+}
+
+fn open_security_handle(path: &Path, access: u32) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .access_mode(access)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+/// Writes and syncs a new private file, then atomically replaces the destination.
+/// The destination's parent directory must already exist.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "expected a file path"))?;
+    if name
+        .encode_wide()
+        .any(|unit| unit == 0 || unit == u16::from(b':'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid file name",
+        ));
+    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent = fs::canonicalize(parent)?;
+    let destination = parent.join(name);
+    let temp_path = parent.join(format!(
+        ".fabro-private-{:016x}",
+        rand::rng().random::<u64>()
+    ));
+    with_user_sid(|user| {
+        let mut file = create_private(&temp_path, user)?;
+        let result = (|| {
+            // Some filesystems can ignore creation ACLs. Check before writing any secrets.
+            require_private(&file, user)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            rename(&file, &destination)
+        })();
+        if result.is_err() {
+            let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+            // SAFETY: file is live and opened with DELETE access; disposition lives through the call.
+            unsafe {
+                SetFileInformationByHandle(
+                    file.as_raw_handle(),
+                    FileDispositionInfo,
+                    (&raw const disposition).cast(),
+                    structure_size::<FILE_DISPOSITION_INFO>(),
+                );
+            }
+        }
+        result
+    })
+}
+
+fn require_private(file: &File, user: PSID) -> io::Result<()> {
+    if private_handle(file, user)? {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "file lacks a protected owner-private DACL",
+        ))
+    }
+}
+
+fn create_private(path: &Path, user: PSID) -> io::Result<File> {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut acl = private_acl(user)?;
+    let mut descriptor = SECURITY_DESCRIPTOR::default();
+    let sd = (&raw mut descriptor).cast();
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: structure_size::<SECURITY_ATTRIBUTES>(),
+        lpSecurityDescriptor: sd,
+        bInheritHandle: 0,
+    };
+    // SAFETY: these are aligned, live buffers. The path is NUL-terminated and the
+    // descriptor and everything it borrows remain valid until CreateFileW returns.
+    unsafe {
+        check(InitializeSecurityDescriptor(
+            sd,
+            SECURITY_DESCRIPTOR_REVISION,
+        ))?;
+        check(SetSecurityDescriptorOwner(sd, user, 0))?;
+        check(SetSecurityDescriptorDacl(sd, 1, acl.as_mut_ptr().cast(), 0))?;
+        check(SetSecurityDescriptorControl(
+            sd,
+            SE_DACL_PROTECTED,
+            SE_DACL_PROTECTED,
+        ))?;
+        let handle = CreateFileW(
+            wide.as_ptr(),
+            GENERIC_WRITE | READ_CONTROL | DELETE,
+            0,
+            &raw const attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            ptr::null_mut(),
+        );
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(File::from_raw_handle(handle))
+    }
+}
+
+fn rename(file: &File, destination: &Path) -> io::Result<()> {
+    let name: Vec<u16> = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let bytes = size_of_val(name.as_slice());
+    let size_bytes = size_of::<FILE_RENAME_INFO>() + bytes;
+    let invalid_length = |error| io::Error::new(io::ErrorKind::InvalidInput, error);
+    let filename_len = u32::try_from(bytes - size_of::<u16>()).map_err(invalid_length)?;
+    let size = u32::try_from(size_bytes).map_err(invalid_length)?;
+    let mut storage = vec![0usize; size_bytes.div_ceil(size_of::<usize>())];
+    let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    // SAFETY: storage is pointer-aligned and large enough for the fixed fields
+    // and the trailing, NUL-terminated filename. The handle grants DELETE access.
+    // Renaming by handle keeps the identity of the verified temp file fixed.
+    unsafe {
+        (*info).Anonymous.ReplaceIfExists = true;
+        (*info).FileNameLength = filename_len;
+        ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            (&raw mut (*info).FileName).cast(),
+            name.len(),
+        );
+        check(SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileRenameInfo,
+            info.cast(),
+            size,
+        ))
+    }
+}
+
+fn check(result: BOOL) -> io::Result<()> {
+    if result == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn check_error(code: u32) -> io::Result<()> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(code.cast_signed()))
+    }
+}
+
+fn structure_size<T>() -> u32 {
+    u32::try_from(size_of::<T>()).expect("Win32 ABI structures fit in a DWORD")
+}

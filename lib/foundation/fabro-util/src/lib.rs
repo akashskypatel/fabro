@@ -9,6 +9,8 @@ pub mod home;
 pub mod json;
 pub mod path;
 pub mod printer;
+#[cfg(any(unix, windows))]
+pub mod private_file;
 pub mod run_log;
 pub mod session_secret;
 pub mod shell;

@@ -101,6 +101,12 @@ impl FromStr for ServerTarget {
         }
 
         let path = Path::new(value);
+        #[cfg(windows)]
+        if path.has_root() || value.starts_with("unix://") {
+            bail!(
+                "Unix socket server targets are not supported on Windows. Use an http(s) URL server target instead."
+            );
+        }
         if path.is_absolute() {
             return Self::unix_socket_path(path);
         }
@@ -240,12 +246,29 @@ mod tests {
     }
 
     #[test]
-    fn lexically_normalizes_unix_socket_paths_without_fs_access() {
-        let target = ServerTarget::unix_socket_path("/tmp/fabro/../fabro.sock").unwrap();
+    fn loopback_http_target_round_trips() {
+        let target: ServerTarget = "http://127.0.0.1:49152/api/v1/".parse().unwrap();
+        assert_eq!(target.to_string(), "http://127.0.0.1:49152");
+        assert_eq!(target.to_string().parse::<ServerTarget>().unwrap(), target);
+    }
 
-        assert_eq!(
-            target.as_unix_socket_path(),
-            Some(PathBuf::from("/tmp/fabro.sock").as_path())
-        );
+    #[cfg(windows)]
+    #[test]
+    fn windows_explicit_socket_targets_name_the_alternative() {
+        for value in ["/tmp/fabro.sock", r"C:\fabro\fabro.sock", "unix:///tmp/fabro.sock"] {
+            let err = value.parse::<ServerTarget>().unwrap_err();
+            assert!(err.to_string().contains("http(s) URL server target"));
+        }
+    }
+
+    #[test]
+    fn lexically_normalizes_unix_socket_paths_without_fs_access() {
+        #[cfg(windows)]
+        let root = PathBuf::from(r"C:\tmp");
+        #[cfg(not(windows))]
+        let root = PathBuf::from("/tmp");
+        let target = ServerTarget::unix_socket_path(root.join("fabro/../fabro.sock")).unwrap();
+
+        assert_eq!(target.as_unix_socket_path(), Some(root.join("fabro.sock").as_path()));
     }
 }

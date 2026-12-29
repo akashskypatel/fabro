@@ -5,6 +5,7 @@
 )]
 
 use std::fs;
+#[cfg(not(windows))]
 #[expect(
     clippy::disallowed_types,
     reason = "sync atomic write of the local dev token file; not on an async path"
@@ -15,6 +16,9 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow};
 use rand::TryRngCore;
 use rand::rngs::OsRng;
+
+#[cfg(windows)]
+use crate::private_file;
 
 pub const DEV_TOKEN_PREFIX: &str = "fabro_dev_";
 const DEV_TOKEN_RANDOM_BYTES: usize = 32;
@@ -105,19 +109,26 @@ fn atomic_write_private(path: &Path, contents: &str) -> Result<()> {
             .with_context(|| format!("create directory {}", parent.display()))?;
     }
 
-    let temp_path = path.with_file_name(format!(
-        ".{}.tmp-{:x}",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("dev-token"),
-        rand::random::<u64>()
-    ));
-    write_private_file(&temp_path, contents)?;
-    fs::rename(&temp_path, path)
-        .with_context(|| format!("rename {} to {}", temp_path.display(), path.display()))?;
-    Ok(())
+    #[cfg(windows)]
+    return private_file::write_atomic(path, contents.as_bytes())
+        .with_context(|| format!("write private dev token {}", path.display()));
+
+    #[cfg(not(windows))]
+    {
+        let temp_path = path.with_file_name(format!(
+            ".{}.tmp-{:x}",
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("dev-token"),
+            rand::random::<u64>()
+        ));
+        write_private_file(&temp_path, contents)?;
+        fs::rename(&temp_path, path)
+            .with_context(|| format!("rename {} to {}", temp_path.display(), path.display()))
+    }
 }
 
+#[cfg(not(windows))]
 fn write_private_file(path: &Path, contents: &str) -> Result<()> {
     #[cfg(unix)]
     let mut file = {
