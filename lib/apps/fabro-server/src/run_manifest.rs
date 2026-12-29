@@ -19,7 +19,7 @@ use fabro_petri::check::{Admitted, Launch};
 use fabro_petri::host_processes::HostProcess;
 use fabro_petri::run_graph;
 use fabro_petri::runtime::RuntimeSpec;
-use fabro_proc::ProcessError;
+use fabro_proc::{CaptureCommand, ProcessError};
 use fabro_static::EnvVars;
 use fabro_types::diagnostic::{Diagnostic, Severity};
 use fabro_types::settings::cli::OutputVerbosity;
@@ -38,6 +38,7 @@ use sandbox_driver::{
     GitBackoff, GitCredentials, GitFailure, GitFailureKind, GitRetryPolicy, HealthStatus,
     ProviderHealth,
 };
+#[cfg(windows)]
 use tokio::process::Command;
 use tokio::task;
 #[cfg(test)]
@@ -875,7 +876,7 @@ async fn check_git_remote_ref(
         .as_ref()
         .map_or(request.origin_url.as_str(), |url| url.as_raw_url().as_str());
 
-    let mut command = Command::new("git");
+    let mut command = CaptureCommand::new("git");
     command.env("GIT_TERMINAL_PROMPT", "0").args([
         "ls-remote",
         "--heads",
@@ -897,7 +898,9 @@ async fn check_git_remote_ref(
 /// Run a prepared `git ls-remote` invocation with a 10s timeout, reducing a
 /// failure to its most useful message: stderr, then stdout, then the exit
 /// status.
-async fn run_ls_remote(mut command: Command) -> std::result::Result<(), String> {
+async fn run_ls_remote(mut command: CaptureCommand) -> std::result::Result<(), String> {
+    #[cfg(windows)]
+    command.stdin_null();
     let output = fabro_proc::capture(
         &mut command,
         Some(Duration::from_secs(10)),
@@ -1426,8 +1429,20 @@ where
 }
 
 async fn run_probe_ls_remote(url: &str, token: &ResolvedToken) -> std::result::Result<(), String> {
-    let mut command = Command::new("git");
+    let mut command = CaptureCommand::new("git");
+    #[cfg(not(windows))]
     fabro_github::apply_probe_git_env(&mut command, token.token.expose());
+    #[cfg(windows)]
+    {
+        let mut env = Command::new("git");
+        fabro_github::apply_probe_git_env(&mut env, token.token.expose());
+        for (key, value) in env.as_std().get_envs() {
+            match value {
+                Some(value) => command.env(key, value),
+                None => command.env_remove(key),
+            };
+        }
+    }
     command.args(["ls-remote", url, "HEAD"]);
     run_ls_remote(command).await
 }
@@ -1660,17 +1675,17 @@ mod tests {
             ("printf stdout; printf stderr >&2; exit 7", "stderr"),
             ("printf stdout; exit 7", "stdout"),
         ] {
-            let mut command = Command::new("sh");
+            let mut command = CaptureCommand::new("sh");
             command.args(["-c", script]);
             assert_eq!(super::run_ls_remote(command).await.unwrap_err(), expected);
         }
-        let mut command = Command::new("sh");
+        let mut command = CaptureCommand::new("sh");
         command.args(["-c", "head -c 200000 /dev/zero | tr '\\0' x >&2; exit 7"]);
         assert_eq!(
             super::run_ls_remote(command).await.unwrap_err().len(),
             200_000
         );
-        let mut command = Command::new("sh");
+        let mut command = CaptureCommand::new("sh");
         command.args(["-c", "exit 7"]);
         assert!(
             super::run_ls_remote(command)

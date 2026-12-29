@@ -4,11 +4,10 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use fabro_proc::ProcessError;
+use fabro_proc::{CaptureCommand, ProcessError};
 use fabro_store::KeyedMutex;
 use fabro_types::{GitHubRepositorySlug, GitRunTarget};
 use tokio::fs;
-use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 const GIT_CLONE_TIMEOUT: Duration = Duration::from_mins(2);
@@ -479,7 +478,9 @@ async fn add_worktree_with_stale_retry(
 }
 
 async fn run_git_plan(plan: GitCommandPlan) -> Result<Vec<u8>, GitCommandError> {
-    let mut command = Command::new(&plan.program);
+    let mut command = CaptureCommand::new(&plan.program);
+    #[cfg(windows)]
+    command.stdin_null();
     command.args(&plan.args);
     command.envs(plan.env.iter().map(|(key, value)| (key, value)));
     if let Some(current_dir) = plan.current_dir.as_ref() {

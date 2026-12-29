@@ -4,16 +4,25 @@
 //! drops the readers and kills the owned group before reaping the direct child.
 use std::future::{self, Future};
 use std::io;
-use std::process::{ExitStatus, Output, Stdio};
+#[cfg(not(windows))]
+use std::process::Stdio;
+use std::process::{ExitStatus, Output};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::{Child, Command};
+#[cfg(not(windows))]
+use tokio::process::Child;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 #[cfg(windows)]
-use crate::signal;
+use crate::win32::Job;
+#[cfg(windows)]
+pub use crate::win32::capture::CaptureCommand;
+#[cfg(windows)]
+use crate::win32::capture::{self as native, Child};
+#[cfg(not(windows))]
+pub use tokio::process::Command as CaptureCommand;
 
 /// Infrastructure failure; command arguments, environment and output are
 /// absent.
@@ -33,23 +42,22 @@ impl std::fmt::Debug for ProcessError {
     }
 }
 
-/// Owns a child and its original process group through output completion.
+/// Owns the process tree through leader exit and output completion.
 ///
-/// On Unix, drop synchronously requests group KILL. On Windows there are no
-/// process groups, so cleanup kills the child's process tree best-effort
-/// (`taskkill /T /F`); the direct child is always killed. Tokio's child reaper
-/// owns the remaining direct-child wait (its orphan queue on Unix); no
-/// application cleanup task or pipe task is detached. Orderly paths await
-/// reaping. Drop reaping needs a live Tokio runtime and is best effort, not a
-/// bounded promise. Escaped groups, runtime/process destruction and
-/// uninterruptible OS failures are outside this contract.
+/// On Unix, drop requests group KILL and Tokio owns direct-child reaping.
+/// On Windows, a kill-on-close job contains the command from creation
+/// and remains armed until successful completion. Orderly cleanup waits
+/// for the direct child on both platforms.
 ///
 /// Normal completion, including nonzero exit, preserves helpers that closed
 /// inherited pipes. Dropping an unfinished owner always requests cleanup.
 #[must_use]
 struct ProcessOwner {
     child: Child,
+    #[cfg(not(windows))]
     group: Option<u32>,
+    #[cfg(windows)]
+    job: Job,
     armed: bool,
 }
 
@@ -60,7 +68,8 @@ const CLEANUP_ALLOWANCE: Duration = Duration::from_secs(2);
 impl ProcessOwner {
     /// Spawn a prepared command in a fresh group. All command policy stays with
     /// the caller; only group setup and kill-on-drop are supplied here.
-    fn spawn(command: &mut Command) -> Result<Self, ProcessError> {
+    #[cfg(not(windows))]
+    fn spawn(command: &mut CaptureCommand) -> Result<Self, ProcessError> {
         #[cfg(unix)]
         command.process_group(0);
         let child = command.kill_on_drop(true).spawn()?;
@@ -69,6 +78,17 @@ impl ProcessOwner {
         Ok(Self {
             child,
             group,
+            armed: true,
+        })
+    }
+
+    #[cfg(windows)]
+    fn spawn(command: &mut CaptureCommand) -> Result<Self, ProcessError> {
+        let (child, job) = native::spawn(command)?;
+        tracing::debug!(pid = child.id, "Spawned owned local process");
+        Ok(Self {
+            child,
+            job,
             armed: true,
         })
     }
@@ -98,6 +118,8 @@ impl ProcessOwner {
         };
         match result {
             Ok(status) => {
+                #[cfg(windows)]
+                self.job.release()?;
                 self.armed = false;
                 tracing::debug!("Local process and output completed");
                 Ok(status)
@@ -124,13 +146,9 @@ impl ProcessOwner {
         if let Some(group) = self.group {
             kill_group(group)?;
         }
-        // Windows has no process groups; kill the child's whole tree so
-        // grandchildren do not outlive the capture. Best-effort: the direct
-        // child is killed by start_kill regardless.
         #[cfg(windows)]
-        if let Some(pid) = self.group {
-            signal::sigkill_process_group(pid);
-        }
+        self.job.terminate()?;
+        #[cfg(not(windows))]
         self.child.start_kill()?;
         time::timeout(CLEANUP_ALLOWANCE, self.child.wait())
             .await
@@ -148,13 +166,9 @@ impl Drop for ProcessOwner {
             {
                 tracing::warn!(error_kind = ?error.kind(), "Dropped local process group cleanup failed");
             }
-            // Windows has no process groups; kill the child's tree best-effort.
-            #[cfg(windows)]
-            if let Some(pid) = self.group {
-                signal::sigkill_process_group(pid);
-            }
-            // Also covers a failed group/tree signal. Tokio retains
+            // Also covers a failed group signal. Tokio retains
             // direct-child reaping responsibility when Child is dropped.
+            #[cfg(not(windows))]
             let _ = self.child.start_kill();
         }
     }
@@ -184,7 +198,7 @@ fn kill_group(group: u32) -> io::Result<()> {
 /// Raw capture with per-stream completeness, retaining std's output shape.
 /// Deliberately does not implement Debug: output may contain credentials.
 pub struct CapturedOutput {
-    pub output:           Output,
+    pub output: Output,
     pub stdout_truncated: bool,
     pub stderr_truncated: bool,
 }
@@ -197,16 +211,21 @@ pub struct CapturedOutput {
 /// Timeout/cancellation covers both leader exit and EOF. On failure, readers
 /// close immediately, the owned group is killed, and direct-child reaping gets
 /// up to two seconds. Dropping this future also requests group KILL; Tokio
-/// owns eventual direct-child reaping while its runtime remains alive. On
-/// Windows the child's process tree is killed best-effort instead of a process
-/// group. Normal completion, including nonzero exit, preserves helpers that
-/// closed inherited pipes.
+/// owns eventual direct-child reaping while its runtime remains alive.
+/// On Windows, scope exit closes the job handle and the kernel kills the tree.
+/// Normal completion, including nonzero exit, preserves helpers that closed
+/// inherited pipes.
+///
+/// Windows supports redirected stdin and explicit `CaptureCommand::stdin_null`.
+/// Capture rejects an attached console stdin because a console handle cannot
+/// be duplicated into the private process that supplies inheritable handles.
 pub async fn capture(
-    command: &mut Command,
+    command: &mut CaptureCommand,
     timeout: Option<Duration>,
     cancel: &CancellationToken,
     prefix_cap: Option<usize>,
 ) -> Result<CapturedOutput, ProcessError> {
+    #[cfg(not(windows))]
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut owner = ProcessOwner::spawn(command)?;
     let stdout = owner.child.stdout.take();
@@ -268,7 +287,7 @@ mod tests {
 
     #[tokio::test]
     async fn read_failure_preserves_source_and_reaps_child() {
-        let mut command = Command::new("sleep");
+        let mut command = CaptureCommand::new("sleep");
         command
             .arg("60")
             .stdout(Stdio::null())

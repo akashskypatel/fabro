@@ -26,6 +26,12 @@ libc = "0.2"
 fs2.workspace = true
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_Environment",
     "Win32_System_JobObjects",
     "Win32_System_Threading",
 ] }

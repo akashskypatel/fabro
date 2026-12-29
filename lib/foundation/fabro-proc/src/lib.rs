@@ -24,6 +24,10 @@ pub use pre_exec::pre_exec_setpgid;
 #[cfg(unix)]
 pub use pre_exec::pre_exec_setsid;
 pub use process_lock::{ProcessLock, stop_lock_holder};
+#[cfg(windows)]
+pub use win32::{
+    process_creation_identity, process_owns_ipv4_listener, terminate_process_with_identity,
+};
 pub use signal::{process_exists, process_group_alive, process_running, process_running_strict};
 pub use signal::{sigkill, sigkill_process_group, sigterm, sigterm_process_group};
 #[cfg(unix)]
@@ -31,4 +35,4 @@ pub use signal::{sigusr1, sigusr2};
 pub use title::{init as title_init, set as title_set};
 
 mod process;
-pub use process::{CapturedOutput, ProcessError, capture};
+pub use process::{CaptureCommand, CapturedOutput, ProcessError, capture};

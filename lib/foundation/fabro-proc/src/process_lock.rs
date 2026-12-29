@@ -102,15 +102,18 @@ impl ProcessLock {
 #[cfg(windows)]
 impl ProcessLock {
     pub async fn try_hold(path: &Path) -> io::Result<Option<Self>> {
-        let file = OpenOptions::new()
+        let file = match OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(path)
-            .await?
-            .into_std()
-            .await;
+            .await
+        {
+            Ok(file) => file.into_std().await,
+            Err(err) if crate::win32::lock_violation(&err) => return Ok(None),
+            Err(err) => return Err(err),
+        };
         match fs2::FileExt::try_lock_exclusive(&file) {
             Ok(()) => {}
             Err(err) if flock::windows_lock_contended(&err) => return Ok(None),
@@ -123,9 +126,9 @@ impl ProcessLock {
         // path, so the stopper derives it without reading the pid. Assigning
         // self pulls in every descendant this process later spawns, so a
         // grandchild is in scope.
-        let job = crate::win32::Job::create_named(&lock_job_name(path))?;
-        job.assign_self()?;
+        let job = crate::win32::Job::create_named(&lock_job_name(path).await?)?;
         job.set_kill_on_close()?;
+        job.assign_self()?;
         Ok(Some(Self {
             _file: file,
             path: path.to_path_buf(),
@@ -170,9 +173,13 @@ impl Drop for ProcessLock {
 /// fresh holder on the same path creates a fresh job rather than colliding with
 /// a dead one.
 #[cfg(windows)]
-fn lock_job_name(path: &Path) -> String {
+pub(crate) async fn lock_job_name(path: &Path) -> io::Result<String> {
+    let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty());
+    let dir = tokio::fs::canonicalize(parent.unwrap_or_else(|| Path::new("."))).await?;
+    let name = path.file_name().ok_or_else(|| io::Error::other("worker lock has no file name"))?;
+    let path = dir.join(name);
     let digest = fnv1a_64(path.to_string_lossy().as_bytes());
-    format!("Local\\fabro-lock-{digest:016x}")
+    Ok(format!("Local\\fabro-lock-{digest:016x}"))
 }
 
 /// FNV-1a, 64-bit: a stable digest for the job name. The default hasher is
@@ -241,52 +248,54 @@ pub async fn stop_lock_holder(path: &Path, patience: Duration) -> io::Result<Opt
 /// process held the lock; `Err` when the lock is still held after `patience`.
 #[cfg(windows)]
 pub async fn stop_lock_holder(path: &Path, patience: Duration) -> io::Result<Option<u32>> {
+    let deadline = Instant::now() + patience;
+    let name = match lock_job_name(path).await {
+        Ok(name) => name,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let mut stopped = None;
+    loop {
+        // Open the job before probing the lock. Pinning this job prevents a
+        // successor from reusing its name between the probe and termination.
+        let job = if stopped.is_none() {
+            match crate::win32::Job::open_named(&name) {
+                Ok(job) => Some(job),
+                Err(err) if crate::win32::missing_object(&err) => None,
+                Err(err) => return Err(err),
+            }
+        } else {
+            None
+        };
+        if !lock_is_held(path).await? {
+            return Ok(stopped.flatten());
+        }
+        if let Some(job) = job {
+            let pid = read_recorded_pid(path);
+            job.terminate()?;
+            stopped = Some(pid);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("the holder of {} is still present after {patience:?}", path.display()),
+            ));
+        }
+        time::sleep(POLL.min(deadline - now)).await;
+    }
+}
+
+#[cfg(windows)]
+async fn lock_is_held(path: &Path) -> io::Result<bool> {
     let file = match OpenOptions::new().read(true).write(true).open(path).await {
         Ok(file) => file.into_std().await,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if crate::win32::lock_violation(&error) => return Ok(true),
         Err(error) => return Err(error),
     };
-
-    // A lock we can take immediately means no other process holds it.
-    match fs2::FileExt::try_lock_exclusive(&file) {
-        Ok(()) => {
-            let _ = fs2::FileExt::unlock(&file);
-            return Ok(None);
-        }
-        Err(err) if !flock::windows_lock_contended(&err) => return Err(err),
-        Err(_) => {}
-    }
-
-    // Informational only: the sidecar is a separate, unlocked file, so this read
-    // is not blocked by the holder's lock. A missing or malformed sidecar yields
-    // None and does not change the held/free verdict, which the lock owns.
-    let pid = read_recorded_pid(path);
-    // Contract 3: open the holder's named job and terminate it. The name is a
-    // digest of the lock path, so this needs no pid and no read of the locked
-    // file. If the job is already gone the holder exited on its own; the wait
-    // below still confirms the lock is free.
-    match crate::win32::Job::open_named(&lock_job_name(path)) {
-        Ok(job) => job.terminate()?,
-        Err(_) => {}
-    }
-    let deadline = Instant::now() + patience;
-    loop {
-        match fs2::FileExt::try_lock_exclusive(&file) {
-            Ok(()) => {
-                let _ = fs2::FileExt::unlock(&file);
-                return Ok(pid);
-            }
-            Err(err) if !flock::windows_lock_contended(&err) => return Err(err),
-            Err(_) => {}
-        }
-        if Instant::now() >= deadline {
-            return Err(io::Error::other(format!(
-                "the holder of {} is still present after termination",
-                path.display()
-            )));
-        }
-        time::sleep(POLL).await;
-    }
+    // The probe's handle releases any lock it acquired on drop.
+    flock::try_flock_exclusive(&file).map(|acquired| !acquired)
 }
 
 /// The path of the pid sidecar for the lock at `lock_path`: the lock path with
@@ -411,6 +420,10 @@ mod tests {
                 hold_lock_spawn_tree_release_then_wait().await
             }
             "emit_pid_and_wait" => emit_pid_and_wait().await,
+            #[cfg(windows)]
+            "hold_until_stop_event" => hold_until_stop_event().await,
+            #[cfg(windows)]
+            "take_lock_and_exit" => take_lock_and_exit().await,
             other => panic!("unknown child mode: {other}"),
         }
     }
@@ -429,6 +442,48 @@ mod tests {
         println!("held");
         time::sleep(Duration::from_mins(1)).await;
         drop(lock);
+    }
+
+    #[cfg(windows)]
+    async fn hold_until_stop_event() {
+        use crate::win32::{WorkerSignal, WorkerSignals};
+
+        let path = PathBuf::from(std::env::var_os(HOLD).expect("a worker lock path"));
+        let _lock = ProcessLock::try_hold(&path)
+            .await
+            .expect("the lock file opens")
+            .expect("the lock is free");
+        let events = WorkerSignals::create(&path).await.expect("worker events");
+        assert!(matches!(events.recv().await.expect("control event"), WorkerSignal::Stop));
+    }
+
+    #[cfg(windows)]
+    async fn take_lock_and_exit() {
+        let path = PathBuf::from(std::env::var_os(HOLD).expect("a worker lock path"));
+        let _lock = ProcessLock::try_hold(&path)
+            .await
+            .expect("the lock file opens")
+            .expect("the lock is free");
+    }
+
+    #[cfg(windows)]
+    async fn assert_worker_can_retake_lock(path: &Path) {
+        // Successful acquisition puts the current process inside a job.
+        // Run it in a dedicated child so parallel tests inherit a stable job
+        // hierarchy from the test harness.
+        let mut child = Command::new(std::env::current_exe().expect("the test binary"))
+            .args(["--exact", "process_lock::tests::child_mode_dispatch"])
+            .env(CHILD_MODE, "take_lock_and_exit")
+            .env(HOLD, path)
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn the next lock holder");
+        let status = time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("the next holder acquires and releases its lock within the bound")
+            .expect("reap the next lock holder");
+        assert!(status.success(), "the next worker takes the released lock");
     }
 
     /// Not a test: the process the grandchild test starts as a holder that owns
@@ -627,12 +682,7 @@ mod tests {
                 .expect("the check runs"),
             None
         );
-        // Create the lock file without taking the lock. `try_hold` would make this
-        // process a member of the path's named job with KILL_ON_JOB_CLOSE, and
-        // dropping the lock would then terminate this very process; leaking it
-        // would instead leave the lock held, so the `stop_lock_holder` below would
-        // see it held and try to stop this process. An existing, unlocked file is
-        // exactly the "free lock" case under test.
+        // An existing file that never had a holder is the free-lock case.
         std::fs::File::create(&path).expect("the lock file is created");
         assert_eq!(
             stop_lock_holder(&path, Duration::from_secs(1))
@@ -684,27 +734,25 @@ mod tests {
         let status = holder.wait().await.expect("the holder is reaped");
         assert!(!status.success(), "the holder was killed: {status}");
 
-        // Now a second holder can take the lock. Retry briefly: the first
-        // holder's named job is reference-counted and is destroyed when its last
-        // handle closes, so a fresh job on the same path may need a moment.
-        let mut lock = None;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while lock.is_none() {
-            lock = ProcessLock::try_hold(&path)
-                .await
-                .expect("the file opens");
-            if lock.is_none() && Instant::now() >= deadline {
-                panic!("the lock should be free after the holder is stopped");
+        #[cfg(windows)]
+        assert_worker_can_retake_lock(&path).await;
+        #[cfg(unix)]
+        {
+            let mut lock = None;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while lock.is_none() {
+                lock = ProcessLock::try_hold(&path)
+                    .await
+                    .expect("the file opens");
+                if lock.is_none() && Instant::now() >= deadline {
+                    panic!("the lock should be free after the holder is stopped");
+                }
+                if lock.is_none() {
+                    time::sleep(POLL).await;
+                }
             }
-            if lock.is_none() {
-                time::sleep(POLL).await;
-            }
+            drop(lock.expect("the lock is held"));
         }
-        // Dropping the lock is safe now: ProcessLock::drop calls Job::release,
-        // which disarms kill-on-close and closes the job handle, so this process
-        // is detached from the job and keeps running. Taking the lock here proves
-        // the lock is free; dropping it releases it again.
-        drop(lock.expect("the lock is held"));
     }
 
     #[tokio::test]
@@ -722,16 +770,16 @@ mod tests {
         let status = holder.wait().await.expect("the holder is reaped");
         assert!(!status.success(), "the holder was killed: {status}");
 
-        // Proving the lock is free means taking it. Dropping it is safe now:
-        // ProcessLock::drop calls Job::release, which disarms kill-on-close and
-        // closes the job handle, so this process is detached from the job and
-        // keeps running. The guarantee under test — that the lock is free — is
-        // asserted by the take succeeding; nothing is weakened.
-        let relock = ProcessLock::try_hold(&path)
-            .await
-            .expect("the file opens");
-        assert!(relock.is_some(), "the lock is free");
-        drop(relock);
+        #[cfg(windows)]
+        assert_worker_can_retake_lock(&path).await;
+        #[cfg(unix)]
+        {
+            let relock = ProcessLock::try_hold(&path)
+                .await
+                .expect("the file opens");
+            assert!(relock.is_some(), "the lock is free");
+            drop(relock);
+        }
     }
 
     /// Contract clause 1: the job object covers the whole process tree. The
@@ -762,11 +810,16 @@ mod tests {
         let mut holder = command.spawn().expect("the holder starts");
         let stdout = holder.stdout.take().expect("the holder's stdout");
         let mut lines = BufReader::new(stdout).lines();
-        while let Some(line) = lines.next_line().await.expect("the holder's stdout reads") {
-            if line.trim() == "held" {
-                break;
+        time::timeout(Duration::from_secs(10), async {
+            while let Some(line) = lines.next_line().await.expect("the holder's stdout reads") {
+                if line.trim() == "held" {
+                    return;
+                }
             }
-        }
+            panic!("the holder exited before taking the lock");
+        })
+        .await
+        .expect("the holder takes the lock within the bound");
 
         // Wait for the child to record both pids.
         let mut pids = None;
@@ -797,11 +850,14 @@ mod tests {
         );
 
         // Stop the holder's job; the whole tree dies.
-        let stopped = stop_lock_holder(&path, Duration::from_secs(10))
+        let worker = crate::win32::WorkerProcess::new(&holder, &path)
             .await
-            .expect("the holder is stopped");
-        assert!(stopped.is_some());
-        let status = holder.wait().await.expect("the holder is reaped");
+            .expect("the server retains the worker identity");
+        worker.force_stop().expect("the server terminates the holder's job");
+        let status = time::timeout(Duration::from_secs(5), holder.wait())
+            .await
+            .expect("the holder dies within the stop bound")
+            .expect("the holder is reaped");
         assert!(!status.success(), "the holder was killed: {status}");
 
         // None of the tree is alive.
@@ -812,6 +868,55 @@ mod tests {
             }
             time::sleep(POLL).await;
         }
+        assert!(!worker.is_alive().expect("the original worker still polls"));
+
+        let mut successor = time::timeout(Duration::from_secs(10), holder_process(&path))
+            .await
+            .expect("a successor takes the lock");
+        worker.force_stop().expect("stopping the old worker is harmless");
+        assert!(successor.try_wait().expect("the successor polls").is_none());
+        stop_lock_holder(&path, Duration::from_secs(10))
+            .await
+            .expect("stop the successor by lock path");
+        time::timeout(Duration::from_secs(5), successor.wait())
+            .await
+            .expect("the successor dies within the stop bound")
+            .expect("the successor is reaped");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn worker_stop_request_is_cooperative_and_releases_the_lock() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("worker.lock");
+        let mut child = Command::new(std::env::current_exe().expect("the test binary"))
+            .args(["--exact", "process_lock::tests::child_mode_dispatch"])
+            .env(CHILD_MODE, "hold_until_stop_event")
+            .env(HOLD, &path)
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn the worker");
+        let worker = crate::win32::WorkerProcess::new(&child, &path)
+            .await
+            .expect("open the worker process handle");
+        time::timeout(Duration::from_secs(10), async {
+            while !worker.is_ready().expect("probe worker readiness") {
+                assert!(worker.is_alive().expect("probe worker liveness"));
+                time::sleep(POLL).await;
+            }
+        })
+        .await
+        .expect("the worker publishes its events within the startup bound");
+
+        assert!(ProcessLock::try_hold(&path).await.expect("probe the lock").is_none());
+        worker.request_stop().expect("request cooperative stop");
+        let status = time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("the worker stops within the bound")
+            .expect("reap the worker");
+        assert!(status.success(), "the worker returned from the signal handler");
+        assert!(!worker.is_alive().expect("probe stopped worker"));
+        assert_worker_can_retake_lock(&path).await;
     }
 
     /// Release-semantics row 1: a **voluntary release** frees the lock, the
@@ -835,12 +940,7 @@ mod tests {
         )
         .await;
 
-        // The lock is free: this process can take it.
-        let lock = ProcessLock::try_hold(&path)
-            .await
-            .expect("the file opens");
-        assert!(lock.is_some(), "the lock is free after voluntary release");
-        drop(lock);
+        assert_worker_can_retake_lock(&path).await;
 
         // The holder is still alive.
         let holder_pid = holder.id().expect("the holder runs");
@@ -907,12 +1007,7 @@ mod tests {
         .await;
         assert!(!crate::win32::process_live(holder_pid), "the holder is gone");
 
-        // The lock is free.
-        let lock = ProcessLock::try_hold(&path)
-            .await
-            .expect("the file opens");
-        assert!(lock.is_some(), "the lock is free after the holder's death");
-        drop(lock);
+        assert_worker_can_retake_lock(&path).await;
     }
 
     /// Release-semantics row 3: the cross-process **stop** path. `stop_lock_holder`
@@ -949,11 +1044,6 @@ mod tests {
         // The tree is killed.
         wait_until_dead(&[child_pid, grandchild_pid], Duration::from_secs(5)).await;
 
-        // The lock is free.
-        let lock = ProcessLock::try_hold(&path)
-            .await
-            .expect("the file opens");
-        assert!(lock.is_some(), "the lock is free after the stop");
-        drop(lock);
+        assert_worker_can_retake_lock(&path).await;
     }
 }

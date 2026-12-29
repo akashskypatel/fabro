@@ -1,14 +1,15 @@
 //! Native Git acquisition owned by the CLI, with no server credential lookup.
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
+use std::process::ExitStatus;
+#[cfg(not(windows))]
+use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use fabro_manifest::CollectedWorkflowClosure;
-use fabro_proc::ProcessError;
+use fabro_proc::{CaptureCommand, ProcessError};
 use fabro_types::{GitHubRepositorySlug, GitRunTarget, repository};
-use tokio::process::Command;
 use tokio::{fs, signal as tokio_signal, task};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -109,6 +110,10 @@ impl NativeGit {
     }
 
     /// Run one Git command; `operation` labels it in failure diagnostics.
+    #[cfg_attr(
+        all(windows, test),
+        expect(clippy::disallowed_methods, reason = "Windows fixture uses the system PowerShell path")
+    )]
     async fn command(
         &self,
         operation: &'static str,
@@ -119,9 +124,26 @@ impl NativeGit {
         if cancel.is_cancelled() {
             return Err(RemoteWorkflowError::Cancelled);
         }
-        let mut command = Command::new(self.git_program());
+        #[cfg(all(windows, test))]
+        let mut command = if self.git_program().extension().is_some_and(|ext| ext == "ps1") {
+            let system_root = std::env::var_os("SystemRoot").expect("Windows system root");
+            let mut command = CaptureCommand::new(
+                Path::new(&system_root).join("System32/WindowsPowerShell/v1.0/powershell.exe"),
+            );
+            command
+                .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+                .arg(self.git_program());
+            command
+        } else {
+            CaptureCommand::new(self.git_program())
+        };
+        #[cfg(not(all(windows, test)))]
+        let mut command = CaptureCommand::new(self.git_program());
+        #[cfg(windows)]
+        command.stdin_null();
+        #[cfg(not(windows))]
+        command.stdin(Stdio::null());
         command
-            .stdin(Stdio::null())
             .current_dir(cwd)
             .args(HARDENED_GIT_CONFIG)
             .args(args)
@@ -506,9 +528,18 @@ impl Interruption {
         if !self.listens {
             return work.await;
         }
+        self.guard_with_interruption(work, tokio_signal::ctrl_c())
+            .await
+    }
+
+    async fn guard_with_interruption<T>(
+        &self,
+        work: impl Future<Output = anyhow::Result<T>>,
+        interruption: impl Future<Output = std::io::Result<()>>,
+    ) -> anyhow::Result<T> {
         tokio::select! {
             result = work => result,
-            signal = tokio_signal::ctrl_c() => {
+            signal = interruption => {
                 self.cancel.cancel();
                 self.tasks.close();
                 self.tasks.wait().await;
@@ -545,11 +576,18 @@ impl Interruption {
 mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
+    #[cfg(windows)]
+    use std::os::windows::fs::OpenOptionsExt as _;
+    #[cfg(windows)]
+    use std::os::windows::process::CommandExt as _;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    #[cfg(unix)]
     use nix::sys::signal::{self, Signal};
+    #[cfg(unix)]
     use nix::sys::stat::Mode;
+    #[cfg(unix)]
     use nix::unistd;
     use tokio::time;
 
@@ -575,6 +613,26 @@ mod tests {
     /// arguments and environment values deliberately keep their native form.
     fn git_config_path(path: &Path) -> String {
         path.to_str().unwrap().replace('\\', "/")
+    }
+
+    #[cfg(windows)]
+    fn create_junction(link: &Path, target: &Path) {
+        const SCRIPT: &str = "$ErrorActionPreference = 'Stop'; $null = New-Item -ItemType Junction -Path $env:FABRO_JUNCTION_LINK -Target $env:FABRO_JUNCTION_TARGET";
+        let system_root = std::env::var_os("SystemRoot").expect("Windows system root");
+        let power_shell = Path::new(&system_root)
+            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        let output = std::process::Command::new(power_shell)
+            .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+            .env("FABRO_JUNCTION_LINK", link)
+            .env("FABRO_JUNCTION_TARGET", target)
+            .output()
+            .expect("PowerShell creates the junction");
+        assert!(
+            output.status.success(),
+            "junction creation failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
     }
 
     struct Fixture {
@@ -786,57 +844,147 @@ mod tests {
         let source = fixture.repo.workdir().unwrap();
         // Submodule-style dangling links and links outside the checkout are
         // common in workflow repositories and irrelevant to the selection.
-        std::os::unix::fs::symlink("../missing-submodule", source.join("vendor")).unwrap();
-        std::os::unix::fs::symlink("/usr/local/lib/node_modules", source.join("tools")).unwrap();
-        let sha = commit_all(&fixture.repo, "add links");
-        let local = fabro_manifest::collect_workflow_versions(Path::new("review"), source).unwrap();
-        let remote = fixture
-            .git
-            .collect(
-                Fixture::repository(),
-                "review".into(),
-                RemoteWorkflowRevision::Commit(sha),
-                CancellationToken::new(),
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("../missing-submodule", source.join("vendor")).unwrap();
+            std::os::unix::fs::symlink("/usr/local/lib/node_modules", source.join("tools"))
+                .unwrap();
+            let sha = commit_all(&fixture.repo, "add links");
+            let local =
+                fabro_manifest::collect_workflow_versions(Path::new("review"), source).unwrap();
+            let remote = fixture
+                .git
+                .collect(
+                    Fixture::repository(),
+                    "review".into(),
+                    RemoteWorkflowRevision::Commit(sha),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(local.root_id(), remote.root_id());
+        }
+        #[cfg(windows)]
+        {
+            // Git for Windows does not preserve directory junctions from a
+            // repository tree. Add native reparse points to the actual remote
+            // checkout boundary before running the same collector.
+            let host = tempfile::tempdir().unwrap();
+            std::fs::create_dir(host.path().join("vendor")).unwrap();
+            std::fs::create_dir(host.path().join("tools")).unwrap();
+            let cancel = CancellationToken::new();
+            let checkout = fixture.git.scratch_repository(&cancel).await.unwrap();
+            fixture
+                .git
+                .checkout(&Fixture::repository(), &fixture.sha, checkout.path(), &cancel)
+                .await
+                .unwrap();
+            create_junction(&checkout.path().join("vendor"), &host.path().join("vendor"));
+            create_junction(&checkout.path().join("tools"), &host.path().join("tools"));
+            std::fs::remove_dir(host.path().join("vendor")).unwrap();
+            assert!(checkout.path().join("vendor").symlink_metadata().is_ok());
+            assert!(!checkout.path().join("vendor").exists());
+            let local = fabro_manifest::collect_workflow_versions(Path::new("review"), source)
+                .unwrap();
+            let remote = fabro_manifest::collect_workflow_versions(
+                Path::new("review"),
+                checkout.path(),
             )
-            .await
             .unwrap();
-        assert_eq!(local.root_id(), remote.root_id());
+            assert_eq!(local.root_id(), remote.root_id());
+        }
     }
 
     #[tokio::test]
     async fn remote_workflow_rejects_toml_symlink_before_reading_host_content() {
         let fixture = Fixture::new();
-        let host = tempfile::tempdir().unwrap();
-        let fifo = host.path().join("host.toml");
-        // Any accidental read blocks: there is deliberately no writer. The
-        // successful containment error proves rejection before TOML loading.
-        unistd::mkfifo(&fifo, Mode::S_IRUSR).unwrap();
-        let path = fixture
-            .repo
-            .workdir()
-            .unwrap()
-            .join(".fabro/workflows/review/workflow.toml");
-        std::fs::remove_file(&path).unwrap();
-        std::os::unix::fs::symlink(&fifo, path).unwrap();
-        let sha = commit_all(&fixture.repo, "update workflow");
-        let error = fixture
-            .git
-            .collect(
-                Fixture::repository(),
-                "review".into(),
-                RemoteWorkflowRevision::Commit(sha),
-                CancellationToken::new(),
+        #[cfg(unix)]
+        {
+            let host = tempfile::tempdir().unwrap();
+            let fifo = host.path().join("host.toml");
+            // Any accidental read blocks: there is deliberately no writer. The
+            // successful containment error proves rejection before TOML loading.
+            unistd::mkfifo(&fifo, Mode::S_IRUSR).unwrap();
+            let path = fixture
+                .repo
+                .workdir()
+                .unwrap()
+                .join(".fabro/workflows/review/workflow.toml");
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(&fifo, path).unwrap();
+            let sha = commit_all(&fixture.repo, "update workflow");
+            let error = fixture
+                .git
+                .collect(
+                    Fixture::repository(),
+                    "review".into(),
+                    RemoteWorkflowRevision::Commit(sha),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{error:?}").contains("outside its source root"),
+                "{error:?}"
+            );
+        }
+        #[cfg(windows)]
+        {
+            let host = tempfile::tempdir().unwrap();
+            let host_workflow = host.path().join("workflow.toml");
+            std::fs::write(&host_workflow, "this host content must not be parsed").unwrap();
+            // Hold the host file with exclusive sharing. The Windows metadata
+            // open used for canonicalization is still permitted, but reading
+            // TOML data is not.
+            let _exclusive = std::fs::OpenOptions::new()
+                .write(true)
+                .share_mode(0)
+                .open(&host_workflow)
+                .unwrap();
+            let cancel = CancellationToken::new();
+            let checkout = fixture.git.scratch_repository(&cancel).await.unwrap();
+            fixture
+                .git
+                .checkout(&Fixture::repository(), &fixture.sha, checkout.path(), &cancel)
+                .await
+                .unwrap();
+            let selected = checkout.path().join(".fabro/workflows/review");
+            std::fs::remove_file(selected.join("workflow.fabro")).unwrap();
+            std::fs::remove_file(selected.join("workflow.toml")).unwrap();
+            std::fs::remove_dir(&selected).unwrap();
+            create_junction(&selected, host.path());
+            let redirected = selected.join("workflow.toml").canonicalize().unwrap();
+            assert_eq!(redirected, host_workflow.canonicalize().unwrap());
+            let read_error = std::fs::read(&host_workflow).unwrap_err();
+            assert_eq!(
+                read_error.raw_os_error(),
+                Some(32),
+                "the host read must fail with ERROR_SHARING_VIOLATION: {read_error:?}"
+            );
+            let error = fabro_manifest::collect_workflow_versions(
+                Path::new("review"),
+                checkout.path(),
             )
-            .await
             .unwrap_err();
-        assert!(
-            format!("{error:?}").contains("outside its source root"),
-            "{error:?}"
-        );
+            assert!(
+                format!("{error:?}").contains("outside its source root"),
+                "{error:?}"
+            );
+        }
     }
 
     // Publish a complete, newline-free PID before cancellation can kill the writer.
-    const WINDOWS_SLEEPER: &str = "powershell -NoProfile -Command \"[IO.File]::WriteAllText((Join-Path $PWD pid.tmp), [string]$PID); Rename-Item pid.tmp pid; Start-Sleep -Seconds 60\"";
+    const WINDOWS_SLEEPER: &str = r#"
+$startInfo = New-Object System.Diagnostics.ProcessStartInfo
+$startInfo.FileName = Join-Path $PSHOME 'powershell.exe'
+$startInfo.Arguments = '-NoProfile -NonInteractive -Command "Start-Sleep -Seconds 60"'
+$startInfo.UseShellExecute = $false
+$child = [System.Diagnostics.Process]::Start($startInfo)
+$pidPath = Join-Path $PWD 'pid.tmp'
+[IO.File]::WriteAllText($pidPath, [string]$child.Id, [Text.Encoding]::ASCII)
+Move-Item -LiteralPath $pidPath -Destination (Join-Path $PWD 'pid') -Force
+$child.WaitForExit()
+"#;
 
     #[tokio::test]
     async fn remote_workflow_dropped_waiter_cancels_child_before_checkout_cleanup() {
@@ -887,8 +1035,7 @@ mod tests {
         drop(fake);
     }
 
-    /// Each nextest test runs in its own process, so raising SIGINT here only
-    /// reaches the listener `guard` installed before polling `work`.
+    #[cfg(unix)]
     #[tokio::test]
     async fn remote_workflow_guard_cancels_owned_tasks_and_waits_for_cleanup_on_ctrl_c() {
         let interruption = Interruption::new(true);
@@ -923,6 +1070,285 @@ mod tests {
                 .await
                 .unwrap(),
             7
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn remote_workflow_guard_cancels_owned_tasks_and_waits_for_cleanup_on_ctrl_c() {
+        let interruption = Interruption::new(true);
+        let cleaned = Arc::new(AtomicBool::new(false));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let result: anyhow::Result<()> = interruption
+            .guard_with_interruption(
+                {
+                    let interruption = interruption.clone();
+                    let cleaned = Arc::clone(&cleaned);
+                    async move {
+                        interruption
+                            .owned(move |cancel| async move {
+                                started_tx.send(()).unwrap();
+                                cancel.cancelled().await;
+                                time::sleep(Duration::from_millis(200)).await;
+                                cleaned.store(true, Ordering::SeqCst);
+                                Ok(())
+                            })
+                            .await
+                    }
+                },
+                async move {
+                    started_rx
+                        .await
+                        .map_err(|error| std::io::Error::other(error.to_string()))?;
+                    Ok(())
+                },
+            )
+            .await;
+        assert!(matches!(
+            result.unwrap_err().downcast_ref::<RemoteWorkflowError>(),
+            Some(RemoteWorkflowError::Cancelled)
+        ));
+        assert!(cleaned.load(Ordering::SeqCst));
+        assert_eq!(
+            Interruption::new(false)
+                .guard(async { Ok::<_, anyhow::Error>(7) })
+                .await
+                .unwrap(),
+            7
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remote_workflow_windows_ctrl_c_binding_uses_isolated_console() {
+        const CHILD_ENV: &str = "FABRO_REMOTE_WORKFLOW_CTRL_C_CHILD";
+        const PARENT_ENV: &str = "FABRO_REMOTE_WORKFLOW_CTRL_C_PARENT";
+        // Bounded, machine-local diagnostics written only under the
+        // disposable fixture root: progress markers, the sender's captured
+        // output, and its exit code. No environment values or paths beyond
+        // the fixture root itself.
+        async fn mark(root: &Path, stage: &str) {
+            use std::io::Write as _;
+            let line = format!("{} {}\n", std::process::id(), stage);
+            // Bounded: one fixture, at most a few lines; creation never
+            // contends because the sender signals only after "started".
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(root.join("progress"));
+            if let Ok(mut file) = file {
+                let _ = file.write_all(line.as_bytes());
+            }
+        }
+
+        const SIGNAL_SCRIPT: &str = r#"
+$ErrorActionPreference = 'Stop'
+$source = @'
+using System;
+using System.Runtime.InteropServices;
+public static class FabroConsoleControl {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern uint GetConsoleProcessList([Out] uint[] processIds, uint processCount);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool SetConsoleCtrlHandler(IntPtr handler, bool add);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GenerateConsoleCtrlEvent(uint eventType, uint processGroupId);
+
+    public static uint[] GetAttachedProcessIds() {
+        uint[] processIds = new uint[16];
+        uint count = GetConsoleProcessList(processIds, (uint)processIds.Length);
+        if (count == 0 || count > processIds.Length) {
+            throw new InvalidOperationException("console membership could not be read exactly");
+        }
+        Array.Resize(ref processIds, (int)count);
+        return processIds;
+    }
+}
+'@
+Add-Type -TypeDefinition $source
+$attached = [FabroConsoleControl]::GetAttachedProcessIds()
+Write-Output ("membership=" + ($attached -join ','))
+$childId = [uint32]$env:FABRO_REMOTE_WORKFLOW_CTRL_C_CHILD_PID
+$parentId = [uint32]$env:FABRO_REMOTE_WORKFLOW_CTRL_C_PARENT
+$senderId = [uint32]$PID
+if ($attached.Length -ne 2 -or $attached -notcontains $childId -or $attached -notcontains $senderId -or $attached -contains $parentId) {
+    Write-Output ("membership rejected: expected exactly {$childId,$senderId} excluding parent $parentId")
+    exit 81
+}
+if (-not [FabroConsoleControl]::SetConsoleCtrlHandler([IntPtr]::Zero, $true)) {
+    Write-Output ("SetConsoleCtrlHandler failed: " + [Runtime.InteropServices.Marshal]::GetLastWin32Error())
+    exit [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+}
+if (-not [FabroConsoleControl]::GenerateConsoleCtrlEvent(0, 0)) {
+    Write-Output ("GenerateConsoleCtrlEvent failed: " + [Runtime.InteropServices.Marshal]::GetLastWin32Error())
+    exit [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+}
+Write-Output "signal generated"
+"#;
+
+        // A spawned process that is killed and reaped even when the future
+        // awaiting it is dropped: cancellation of the work by `guard` must
+        // not leave the sender orphaned in the disposable console.
+        struct SenderGuard(std::process::Child);
+
+        impl Drop for SenderGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        async fn send_ctrl_c_inside_isolated_console(
+            root: &Path,
+            script: &str,
+            parent_id: &str,
+        ) -> anyhow::Result<()> {
+            let system_root =
+                std::env::var_os("SystemRoot").expect("Windows system root is available");
+            let power_shell = Path::new(&system_root)
+                .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+            let sender = std::process::Command::new(power_shell)
+                .args(["-NoProfile", "-NonInteractive", "-Command", script])
+                .env("FABRO_REMOTE_WORKFLOW_CTRL_C_CHILD_PID", std::process::id().to_string())
+                .env("FABRO_REMOTE_WORKFLOW_CTRL_C_PARENT", parent_id)
+                .creation_flags(0x0000_0200)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::fs::File::create(root.join("sender-out")).expect("sender stdout log"))
+                .stderr(std::fs::File::create(root.join("sender-err")).expect("sender stderr log"))
+                .spawn()?;
+            let mut sender = SenderGuard(sender);
+            mark(root, "sender-spawned").await;
+            for _ in 0..400 {
+                if let Some(status) = sender.0.try_wait()? {
+                    mark(root, &format!("sender-exited {status}")).await;
+                    anyhow::ensure!(
+                        status.success(),
+                        "isolated Ctrl-C delivery or exact console membership check failed: \
+                         {status}; see sender-out"
+                    );
+                    return Ok(());
+                }
+                time::sleep(Duration::from_millis(10)).await;
+            }
+            mark(root, "sender-timeout").await;
+            drop(sender);
+            anyhow::bail!("isolated console sender did not finish in time");
+        }
+
+        if let Some(path) = std::env::var_os(CHILD_ENV) {
+            // A launcher can pass its ignore-Ctrl-C flag to a child even
+            // when the child gets a new console. Reset only this fixture.
+            #[expect(unsafe_code, reason = "Win32 console control in the isolated test child")]
+            // SAFETY: A null handler and FALSE restore Ctrl-C delivery
+            // for the calling process without installing a callback.
+            let enabled = unsafe {
+                windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0)
+            };
+            assert_ne!(enabled, 0, "{}", std::io::Error::last_os_error());
+            let root = PathBuf::from(path);
+            let cleaned = root.join("cleaned");
+            let parent_id = std::env::var(PARENT_ENV)
+                .expect("isolated console child received its parent's process id");
+            let interruption = Interruption::new(true);
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let work = {
+                let interruption = interruption.clone();
+                let root = root.clone();
+                async move {
+                    let owned = interruption.owned({
+                        // Owned gets its own clone: `root` stays usable
+                        // for the select arm's markers below.
+                        let root = root.clone();
+                        move |cancel| async move {
+                            started_tx.send(()).unwrap();
+                            cancel.cancelled().await;
+                            mark(&root, "cancel-seen").await;
+                            time::sleep(Duration::from_millis(200)).await;
+                            std::fs::write(&cleaned, b"cleaned").unwrap();
+                            mark(&root, "cleanup-done").await;
+                            Ok(())
+                        }
+                    });
+                    tokio::pin!(owned);
+                    tokio::select! {
+                        result = &mut owned => result,
+                        started = started_rx => {
+                            started.map_err(anyhow::Error::new)?;
+                            mark(&root, "started").await;
+                            if let Err(error) =
+                                send_ctrl_c_inside_isolated_console(&root, SIGNAL_SCRIPT, &parent_id)
+                                    .await
+                            {
+                                mark(&root, "sender-failed, unwinding owned").await;
+                                interruption.cancel.cancel();
+                                interruption.tasks.close();
+                                interruption.tasks.wait().await;
+                                return Err(error);
+                            }
+                            mark(&root, "signal-sent").await;
+                            owned.await
+                        }
+                    }
+                }
+            };
+            mark(&root, "guard-begin").await;
+            let result = interruption.guard(work).await;
+            mark(&root, "guard-returned").await;
+            assert!(matches!(
+                result.unwrap_err().downcast_ref::<RemoteWorkflowError>(),
+                Some(RemoteWorkflowError::Cancelled)
+            ));
+            assert!(root.join("cleaned").exists());
+            return;
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let cleaned = root.path().join("cleaned");
+        let test_name = "commands::run::remote_workflow::tests::remote_workflow_windows_ctrl_c_binding_uses_isolated_console";
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(test_name)
+            .env(CHILD_ENV, root.path())
+            .env(PARENT_ENV, std::process::id().to_string())
+            .creation_flags(0x0000_0010)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("disposable Ctrl-C test process starts with its own console");
+
+        let mut child_status = None;
+        for _ in 0..800 {
+            if let Some(status) = child.try_wait().unwrap() {
+                child_status = Some(status);
+                break;
+            }
+            time::sleep(Duration::from_millis(10)).await;
+        }
+        let read_root = |name: &str| -> String {
+            std::fs::read_to_string(root.path().join(name)).unwrap_or_default()
+        };
+        let progress = read_root("progress");
+        let Some(child_status) = child_status else {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "isolated Ctrl-C child did not finish in time; progress:\n{progress}\nsender:\n{}",
+                read_root("sender-out")
+            );
+        };
+        let diagnostics = format!(
+            "progress:\n{progress}\nsender-out:\n{}\nsender-err:\n{}",
+            read_root("sender-out"),
+            read_root("sender-err")
+        );
+        assert!(
+            child_status.success(),
+            "isolated child failed: {child_status}; {diagnostics}"
+        );
+        assert!(
+            cleaned.exists(),
+            "child cleanup finished before guard returned; {diagnostics}"
         );
     }
 
@@ -1170,8 +1596,8 @@ mod tests {
         );
     }
 
-    /// A fake Git for the tests that have to control what Git prints, exits or
-    /// spawns: a shell script on Unix, a batch script on Windows.
+    /// A fake Git for tests that control what Git prints, exits or spawns: a
+    /// shell script on Unix and an explicit PowerShell file on Windows.
     ///
     /// The fixture is named through `NativeGit::program` by absolute path rather
     /// than shadowed on `PATH`. That is not a style choice - measured on this
@@ -1179,9 +1605,8 @@ mod tests {
     /// `Command::new("git")` on Windows (the lookup happens in the calling
     /// process and appends `.exe` without consulting `PATHEXT`), so the old
     /// fixture would have driven the installed Git while asserting nothing about
-    /// the fake. A batch program behaves the same way the shell one does for
-    /// what these tests read: exit status propagates (`exit /b 42` -> 42) and
-    /// bulk stdout/stderr arrive (`2000 + 2000` lines measured).
+    /// the fake. The Windows fixture is an explicit `.ps1` file so Git
+    /// arguments do not pass through batch command-line parsing.
     fn fake_git(unix_body: &str, windows_body: &str) -> (tempfile::TempDir, NativeGit) {
         // Exactly one body is read on a given platform; both are kept as
         // parameters so every call site states both forms side by side.
@@ -1192,12 +1617,12 @@ mod tests {
 
         let root = tempfile::tempdir().unwrap();
         #[cfg(windows)]
-        let path = root.path().join("git.cmd");
+        let path = root.path().join("git.ps1");
         #[cfg(not(windows))]
         let path = root.path().join("git");
 
         #[cfg(windows)]
-        std::fs::write(&path, format!("@echo off\r\n{windows_body}\r\n")).unwrap();
+        std::fs::write(&path, windows_body).unwrap();
         #[cfg(not(windows))]
         {
             std::fs::write(&path, format!("#!/bin/sh\n{unix_body}\n")).unwrap();
@@ -1213,7 +1638,7 @@ mod tests {
     async fn remote_workflow_caps_drains_diagnostics_and_preserves_safe_status() {
         let (root, git) = fake_git(
             "i=0; while [ $i -lt 9000 ]; do printf 'sentinel-secret-plain-text\\n'; printf 'sentinel-secret-plain-text\\n' >&2; i=$((i+1)); done; exit 42",
-            "for /L %%i in (1,1,9000) do (echo sentinel-secret-plain-text& echo sentinel-secret-plain-text 1>&2)\r\nexit /b 42",
+            "1..9000 | ForEach-Object { [Console]::Out.WriteLine('sentinel-secret-plain-text'); [Console]::Error.WriteLine('sentinel-secret-plain-text') }; exit 42",
         );
         let error = git
             .command("fetch", root.path(), &["fetch"], &CancellationToken::new())
@@ -1225,7 +1650,7 @@ mod tests {
         assert!(!format!("{error:?} {error}").contains("sentinel-secret"));
         let (root, git) = fake_git(
             "i=0; while [ $i -lt 9000 ]; do printf 'metadata-output\\n'; i=$((i+1)); done",
-            "for /L %%i in (1,1,9000) do echo metadata-output",
+            "1..9000 | ForEach-Object { [Console]::Out.WriteLine('metadata-output') }",
         );
         assert!(matches!(
             git.command(
@@ -1242,7 +1667,10 @@ mod tests {
 
     #[tokio::test]
     async fn remote_workflow_cancelled_command_never_spawns() {
-        let (root, git) = fake_git("printf started > spawned", "echo started> spawned");
+        let (root, git) = fake_git(
+            "printf started > spawned",
+            "[IO.File]::WriteAllText((Join-Path $PWD 'spawned'), 'started')",
+        );
         let cancel = CancellationToken::new();
         cancel.cancel();
         let error = git
@@ -1257,7 +1685,7 @@ mod tests {
     async fn remote_workflow_spawn_failure_preserves_io_source() {
         use std::error::Error as _;
 
-        let (root, git) = fake_git("exit 0", "exit /b 0");
+        let (root, git) = fake_git("exit 0", "exit 0");
         let error = git
             .command(
                 "fetch",
@@ -1284,9 +1712,9 @@ mod tests {
         for timeout in [true, false] {
             // Unix: the shell records its own pid and `exec` replaces itself with
             // the sleeper, so the recorded pid is exactly the process Fabro must
-            // have killed. Windows: the batch child starts PowerShell, which
-            // records its own pid and sleeps - a grandchild of the spawned
-            // `cmd.exe`. The assertion is identical either way: a cancelled or
+            // have killed. Windows: the PowerShell fixture starts a second
+            // PowerShell, records the grandchild PID, and waits for it. The
+            // assertion is identical either way: a cancelled or
             // timed-out command leaves no member of its process tree alive. On
             // Windows that can only hold if Fabro kills the whole tree rather
             // than the direct child, which is the job-object work of W-A1b/W-A4

@@ -7,7 +7,7 @@
 //!
 //! Behaviour contract (mirrors `ledger/job-object-contract.md`):
 //!
-//! 1. **One job per owned tree.** [`Job::assign`] puts a process in the job;
+//! 1. **One job per owned tree.** [`Job::assign_self`] puts a worker in the job;
 //!    every descendant it later spawns is pulled in automatically by Windows
 //!    job inheritance, so a grandchild is in scope, not just a child.
 //! 2. **Kill on close.** [`Job::set_kill_on_close`] sets
@@ -52,17 +52,34 @@
 
 #![allow(unsafe_code)]
 
+pub(crate) mod capture;
+mod daemon_stop;
+mod listener;
+pub use daemon_stop::terminate_process_with_identity;
+pub use listener::process_owns_ipv4_listener;
+
 use std::ffi::c_void;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::Path;
 use std::ptr;
+use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
-use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, OpenJobObjectW, SetInformationJobObject,
-    TerminateJobObject, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JobObjectExtendedLimitInformation,
+use windows_sys::Win32::Foundation::{
+    CloseHandle, DuplicateHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER,
+    FILETIME, GetLastError, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
-use windows_sys::Win32::System::JobObjects::JOBOBJECT_EXTENDED_LIMIT_INFORMATION;
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JobObjectExtendedLimitInformation, OpenJobObjectW,
+    SetInformationJobObject, TerminateJobObject,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, EVENT_MODIFY_STATE, GetCurrentProcess, GetProcessTimes, OpenEventW, OpenProcess,
+    PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, SetEvent,
+    WaitForSingleObject,
+};
 
 /// `JOB_OBJECT_TERMINATE`: the job-object right to terminate the job's
 /// processes. Value `0x0008`. The cross-process stop path opens the holder's job
@@ -70,6 +87,7 @@ use windows_sys::Win32::System::JobObjects::JOBOBJECT_EXTENDED_LIMIT_INFORMATION
 /// constant under `Win32_System_SystemServices` (not `JobObjects`), a feature
 /// this crate does not enable, so the value is defined here.
 const JOB_OBJECT_TERMINATE: u32 = 0x0008;
+const JOB_OBJECT_QUERY: u32 = 0x0004;
 
 /// Exit code handed to `TerminateJobObject` for every process in a stopped job.
 /// Non-zero on purpose: a holder stopped by [`crate::stop_lock_holder`] was
@@ -88,6 +106,10 @@ pub struct Job {
     /// (owner side). Kept for diagnostics only.
     _named: bool,
 }
+
+// SAFETY: Job owns a non-inheritable kernel handle. Moving its sole owner
+// between threads preserves the handle's lifetime and exclusive close.
+unsafe impl Send for Job {}
 
 impl Job {
     /// Create a new, unnamed job object.
@@ -109,16 +131,20 @@ impl Job {
     /// name (contract 3). Returns `Err` if the name is already taken by a live
     /// job object; callers must not assume uniqueness.
     pub fn create_named(name: &str) -> io::Result<Self> {
-        let wide: Vec<u16> = std::ffi::OsStr::new(name)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
+        let wide = wide_name(name);
         // SAFETY: CreateJobObjectW with a valid wide name and null security
         // attributes creates a named job object; the only failure mode is a
         // null handle.
         let handle = unsafe { CreateJobObjectW(ptr::null(), wide.as_ptr()) };
         if handle.is_null() {
             return Err(last_error("CreateJobObjectW"));
+        }
+        // SAFETY: Read the status immediately after CreateJobObjectW. A
+        // successful open of an existing name still sets ERROR_ALREADY_EXISTS.
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            // SAFETY: Close only the reference this call just acquired.
+            unsafe { CloseHandle(handle) };
+            return Err(io::Error::from_raw_os_error(ERROR_ALREADY_EXISTS as i32));
         }
         Ok(Self {
             handle,
@@ -137,15 +163,16 @@ impl Job {
     /// mask therefore fails with `ERROR_ACCESS_DENIED` (Win32 error 5) even for
     /// the same user, while the terminate right alone succeeds.
     pub fn open_named(name: &str) -> io::Result<Self> {
-        let wide: Vec<u16> = std::ffi::OsStr::new(name)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        // SAFETY: OpenJobObjectW with a valid wide name and the terminate right
-        // opens the named job; the only failure mode is a null handle.
-        let handle = unsafe { OpenJobObjectW(JOB_OBJECT_TERMINATE, 0, wide.as_ptr()) };
+        Self::open_with_access(name, JOB_OBJECT_TERMINATE)
+    }
+
+    fn open_with_access(name: &str, access: u32) -> io::Result<Self> {
+        let wide = wide_name(name);
+        // SAFETY: OpenJobObjectW takes a NUL-terminated name and an access
+        // mask, returning null on failure.
+        let handle = unsafe { OpenJobObjectW(access, 0, wide.as_ptr()) };
         if handle.is_null() {
-            return Err(last_error("OpenJobObjectW"));
+            return Err(io::Error::last_os_error());
         }
         Ok(Self {
             handle,
@@ -170,6 +197,16 @@ impl Job {
             return Err(last_error("AssignProcessToJobObject"));
         }
         Ok(())
+    }
+
+    fn contains(&self, process: &impl AsRawHandle) -> io::Result<bool> {
+        let mut member = 0;
+        // SAFETY: Both handles are valid and carry query access. The result
+        // pointer references writable storage for the membership flag.
+        if unsafe { IsProcessInJob(process.as_raw_handle(), self.handle, &raw mut member) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(member != 0)
     }
 
     /// Set `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so the tree dies when the last
@@ -278,6 +315,298 @@ impl Job {
     }
 }
 
+fn wide_name(name: &str) -> Vec<u16> {
+    std::ffi::OsStr::new(name)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+/// A reference to the exact child the server launched. The process handle
+/// pins its identity across PID reuse. The worker owns the job handle, so a
+/// retained server reference does not prevent kill-on-close on worker death.
+#[derive(Debug)]
+pub struct WorkerProcess {
+    process: OwnedHandle,
+    signals: WorkerSignalNames,
+}
+
+impl PartialEq for WorkerProcess {
+    fn eq(&self, other: &Self) -> bool {
+        self.process.as_raw_handle() == other.process.as_raw_handle()
+    }
+}
+
+impl Eq for WorkerProcess {}
+
+impl WorkerProcess {
+    /// Capture the child identity and derive the same job name as its lock.
+    pub async fn new(child: &tokio::process::Child, lock_path: &Path) -> io::Result<Self> {
+        let pid = child
+            .id()
+            .ok_or_else(|| io::Error::other("worker has no process ID"))?;
+        let signals = WorkerSignalNames::new(lock_path, pid).await?;
+        let raw = child
+            .raw_handle()
+            .ok_or_else(|| io::Error::other("worker has no process handle"))?;
+        // SAFETY: The pseudo-handle is valid in the calling process.
+        let current = unsafe { GetCurrentProcess() };
+        let mut handle = ptr::null_mut();
+        // SAFETY: The borrowed child keeps its process handle valid. The
+        // output points to writable storage for a new, non-inheritable handle.
+        if unsafe {
+            DuplicateHandle(
+                current,
+                raw,
+                current,
+                &raw mut handle,
+                PROCESS_QUERY_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                0,
+            )
+        } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: DuplicateHandle returned a new handle owned by this call.
+        let process = unsafe { OwnedHandle::from_raw_handle(handle) };
+        Ok(Self { process, signals })
+    }
+
+    /// The exact child is still running. Probe errors are reported separately.
+    pub fn is_alive(&self) -> io::Result<bool> {
+        is_unsignaled(&self.process)
+    }
+
+    /// The child holds its job and has published its native control events.
+    pub fn is_ready(&self) -> io::Result<bool> {
+        if !self.is_alive()? || self.open_job()?.is_none() {
+            return Ok(false);
+        }
+        match self.signals.open(WorkerSignal::Stop) {
+            Ok(_) => self.is_alive(),
+            Err(err) if missing_object(&err) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Signal cooperative cancellation to this worker.
+    pub fn request_stop(&self) -> io::Result<()> {
+        match self.signals.send(WorkerSignal::Stop) {
+            Err(err) if missing_object(&err) && !self.is_alive()? => Ok(()),
+            result => result,
+        }
+    }
+
+    /// Terminate the named job only when it contains our original child.
+    pub fn force_stop(&self) -> io::Result<()> {
+        if !self.is_alive()? {
+            return Ok(());
+        }
+        if let Some(job) = self.open_job()? {
+            return job.terminate();
+        }
+        if self.is_alive()? {
+            return Err(io::Error::other("live worker has no matching job"));
+        }
+        Ok(())
+    }
+
+    fn open_job(&self) -> io::Result<Option<Job>> {
+        let job = match Job::open_with_access(
+            &self.signals.job_name,
+            JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE,
+        ) {
+            Ok(job) => job,
+            Err(err) if missing_object(&err) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        Ok(job.contains(&self.process)?.then_some(job))
+    }
+}
+
+/// The local controls delivered to a Windows worker.
+#[derive(Clone, Copy, Debug)]
+pub enum WorkerSignal {
+    Stop,
+    Pause,
+    Unpause,
+}
+
+/// Addresses the control events of one worker for one run.
+#[derive(Debug)]
+pub struct WorkerSignalNames {
+    job_name: String,
+    pid: u32,
+}
+
+impl WorkerSignalNames {
+    /// Use the canonical lock directory and the worker's process ID.
+    pub async fn new(lock_path: &Path, pid: u32) -> io::Result<Self> {
+        let job_name = crate::process_lock::lock_job_name(lock_path).await?;
+        Ok(Self { job_name, pid })
+    }
+
+    fn event_name(&self, signal: WorkerSignal) -> Vec<u16> {
+        let suffix = match signal {
+            WorkerSignal::Stop => "stop",
+            WorkerSignal::Pause => "pause",
+            WorkerSignal::Unpause => "unpause",
+        };
+        wide_name(&format!("{}-{}-{suffix}", self.job_name, self.pid))
+    }
+
+    fn open(&self, signal: WorkerSignal) -> io::Result<OwnedHandle> {
+        let name = self.event_name(signal);
+        // SAFETY: The name is NUL-terminated. Request only signaling access.
+        let handle = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: OpenEventW returned a new handle owned by this call.
+        Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+    }
+
+    /// Submit an out-of-band control. Application is acknowledged by the
+    /// ordinary run lifecycle, as with Unix signals.
+    pub fn send(&self, signal: WorkerSignal) -> io::Result<()> {
+        let event = self.open(signal)?;
+        // SAFETY: The event handle carries EVENT_MODIFY_STATE and is live.
+        if unsafe { SetEvent(event.as_raw_handle()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+/// Auto-reset events owned by the worker. Publishing stop last establishes
+/// readiness. The worker polls without blocking a Tokio thread or leaving a
+/// blocking wait behind when the worker finishes.
+pub struct WorkerSignals {
+    stop: OwnedHandle,
+    pause: OwnedHandle,
+    unpause: OwnedHandle,
+}
+
+impl WorkerSignals {
+    /// Publish all three events for the current process.
+    pub async fn create(lock_path: &Path) -> io::Result<Self> {
+        let names = WorkerSignalNames::new(lock_path, std::process::id()).await?;
+        let pause = create_event(&names.event_name(WorkerSignal::Pause))?;
+        let unpause = create_event(&names.event_name(WorkerSignal::Unpause))?;
+        let stop = create_event(&names.event_name(WorkerSignal::Stop))?;
+        Ok(Self {
+            stop,
+            pause,
+            unpause,
+        })
+    }
+
+    /// Wait asynchronously for the next pending control.
+    pub async fn recv(&self) -> io::Result<WorkerSignal> {
+        loop {
+            for (event, signal) in [
+                (&self.stop, WorkerSignal::Stop),
+                (&self.pause, WorkerSignal::Pause),
+                (&self.unpause, WorkerSignal::Unpause),
+            ] {
+                if !is_unsignaled(event)? {
+                    return Ok(signal);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+fn create_event(name: &[u16]) -> io::Result<OwnedHandle> {
+    // SAFETY: The name is NUL-terminated. Null security attributes give the
+    // non-inheritable handle the caller's default DACL.
+    let handle = unsafe { CreateEventW(ptr::null(), 0, 0, name.as_ptr()) };
+    if handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: Capture the creation status before doing any other Win32 work.
+    let exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    // SAFETY: CreateEventW returned a new handle owned by this call.
+    let event = unsafe { OwnedHandle::from_raw_handle(handle) };
+    if exists {
+        return Err(io::Error::from_raw_os_error(ERROR_ALREADY_EXISTS as i32));
+    }
+    Ok(event)
+}
+
+fn is_unsignaled(handle: &OwnedHandle) -> io::Result<bool> {
+    // SAFETY: Callers supply a live handle with wait access.
+    match unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } {
+        WAIT_TIMEOUT => Ok(true),
+        WAIT_OBJECT_0 => Ok(false),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// Return a live Windows process's creation time as a FILETIME value.
+///
+/// Use it with the PID to validate a previously published process identity.
+/// An exited or inaccessible process cannot confirm a publication.
+pub fn process_creation_identity(pid: u32) -> io::Result<u64> {
+    let process = open_identity_process(pid, 0)?;
+    let identity = creation_identity_from_handle(&process)?;
+    if !is_unsignaled(&process)? {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "process has exited"));
+    }
+    Ok(identity)
+}
+
+fn open_identity_process(pid: u32, additional_access: u32) -> io::Result<OwnedHandle> {
+    // SAFETY: OpenProcess accepts the supplied PID and access mask. The
+    // returned handle is non-inheritable and null on failure.
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | additional_access,
+            0,
+            pid,
+        )
+    };
+    if handle.is_null() {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+            return Err(io::Error::new(io::ErrorKind::NotFound, err));
+        }
+        return Err(err);
+    }
+    // SAFETY: OpenProcess returned a new handle owned by this call.
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+fn creation_identity_from_handle(process: &OwnedHandle) -> io::Result<u64> {
+    let mut created = FILETIME::default();
+    let mut exited = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: The process handle has query access, and each FILETIME output
+    // points to separate writable storage.
+    if unsafe {
+        GetProcessTimes(
+            process.as_raw_handle(),
+            &raw mut created,
+            &raw mut exited,
+            &raw mut kernel,
+            &raw mut user,
+        )
+    } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
+pub(crate) fn missing_object(err: &io::Error) -> bool {
+    err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32)
+}
+
+pub(crate) fn lock_violation(err: &io::Error) -> bool {
+    err.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION as i32)
+}
+
 impl Drop for Job {
     fn drop(&mut self) {
         // If release() already took ownership of the handle — closed it, or
@@ -356,10 +685,30 @@ pub(crate) fn process_live(pid: u32) -> bool {
               std::thread::sleep; it is deliberately not a Tokio path"
 )]
 mod tests {
+    use std::os::windows::io::AsRawHandle as _;
     use std::process::Command;
     use std::time::{Duration, Instant};
 
     use super::Job;
+
+    #[test]
+    fn process_creation_identity_rejects_an_exited_process_with_an_open_handle() {
+        let missing = super::process_creation_identity(0).expect_err("PID zero is not a process");
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+        let mut child = Command::new("ping.exe")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn a live process");
+        let pid = child.id();
+        let identity = super::process_creation_identity(pid).expect("read the live identity");
+        assert_ne!(identity, 0);
+        assert_eq!(super::process_creation_identity(pid).expect("identity is stable"), identity);
+        child.kill().expect("kill the process");
+        child.wait().expect("reap the process");
+        let err = super::process_creation_identity(pid).expect_err("exited process is stale");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
 
     /// Probe: does `KILL_ON_JOB_CLOSE` terminate a member when the job handle
     /// closes? Spawn a child that would otherwise outlive the test, put it in a
@@ -426,62 +775,22 @@ mod tests {
     /// behaviour change, which is what we want.
     #[test]
     fn nested_job_assignment_is_permitted_and_inner_kill_stops_members() {
-        let mut member = Command::new("cmd")
-            .args(["/C", "ping -n 30 127.0.0.1 >nul"])
-            .spawn()
-            .expect("member child spawns");
-        let mut outer_only = Command::new("cmd")
-            .args(["/C", "ping -n 30 127.0.0.1 >nul"])
-            .spawn()
-            .expect("outer-only child spawns");
-
-        // First job (the "enclosing" one).
         let job_a = Job::new().expect("job A creates");
-        // SAFETY: OpenProcess with full access on a live child pid is safe.
-        let process = unsafe {
-            windows_sys::Win32::System::Threading::OpenProcess(0x001f0fff, 0, member.id())
-        };
-        assert!(!process.is_null(), "member process opens");
-        // SAFETY: assigning a valid child handle to a valid job is safe.
-        let first = unsafe {
-            windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(job_a.handle, process)
-        };
-        // SAFETY: CloseHandle on the valid handle OpenProcess returned.
-        unsafe { windows_sys::Win32::Foundation::CloseHandle(process) };
-        assert_ne!(first, 0, "member assigns to job A");
-
-        // Second job (the "inner" fence job). Nesting: the member is already in
-        // job A, and Win10+/11 permit joining a second job.
         let job_b = Job::new().expect("job B creates");
-        // SAFETY: OpenProcess with full access on a live child pid is safe.
-        let process2 = unsafe {
-            windows_sys::Win32::System::Threading::OpenProcess(0x001f0fff, 0, member.id())
-        };
-        assert!(!process2.is_null(), "member process reopens");
-        // SAFETY: assigning a valid child handle to a valid job is safe; nesting
-        // is permitted, so a process already in job A can join job B.
-        let second = unsafe {
-            windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(job_b.handle, process2)
-        };
-        // SAFETY: CloseHandle on the valid handle OpenProcess returned.
-        unsafe { windows_sys::Win32::Foundation::CloseHandle(process2) };
-        assert_ne!(second, 0, "member assigns to job B: nesting is permitted on this OS");
+        job_a.set_kill_on_close().expect("job A has failure cleanup");
+        let mut member = spawn_member(&job_a).expect("member assigns to job A");
+        let mut outer_only = spawn_member(&job_a).expect("outer-only assigns to job A");
 
-        // A second child assigned to job A only. This is the containment
-        // boundary the fence backend depends on: terminating the inner job must
-        // not disturb a member that is not in it.
-        // SAFETY: OpenProcess with full access on a live child pid is safe.
-        let process3 = unsafe {
-            windows_sys::Win32::System::Threading::OpenProcess(0x001f0fff, 0, outer_only.id())
-        };
-        assert!(!process3.is_null(), "outer-only process opens");
-        // SAFETY: assigning a valid child handle to a valid job is safe.
-        let third = unsafe {
-            windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(job_a.handle, process3)
-        };
-        // SAFETY: CloseHandle on the valid handle OpenProcess returned.
-        unsafe { windows_sys::Win32::Foundation::CloseHandle(process3) };
-        assert_ne!(third, 0, "outer-only assigns to job A");
+        // Both fixtures are single processes. There is no spawned shell
+        // child that can race its parent's move into the inner job.
+        // SAFETY: The Child and Job still own their valid handles.
+        if unsafe { super::AssignProcessToJobObject(job_b.handle, member.as_raw_handle()) } == 0 {
+            panic!("member failed to join job B: {}", std::io::Error::last_os_error());
+        }
+        assert!(job_a.contains(&member).expect("member's outer membership"));
+        assert!(job_b.contains(&member).expect("member's inner membership"));
+        assert!(job_a.contains(&outer_only).expect("sibling's outer membership"));
+        assert!(!job_b.contains(&outer_only).expect("sibling's inner membership"));
 
         // Terminating the inner job kills its members.
         job_b.terminate().expect("job B terminates");
@@ -520,7 +829,23 @@ mod tests {
                 panic!("outer-only wait failed: {err}");
             }
         }
-        let _ = outer_only.kill();
+        job_a.terminate().expect("terminate the outer-only fixture");
+        outer_only.wait().expect("reap the outer-only fixture");
+    }
+
+    fn spawn_member(job: &Job) -> std::io::Result<std::process::Child> {
+        let mut child = Command::new("ping.exe")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()?;
+        // SAFETY: The Child and Job still own their valid handles.
+        if unsafe { super::AssignProcessToJobObject(job.handle, child.as_raw_handle()) } == 0 {
+            let err = std::io::Error::last_os_error();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+        Ok(child)
     }
 }
 
