@@ -1,0 +1,240 @@
+From a230053f2b5d8a5d89a22c307c3074030ff97d6a Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Tue, 29 Dec 2026 14:35:55 -0800
+Subject: [PATCH] Exercise Windows embedding worker crashes and cancellation
+
+---
+ .../sandbox-driver-host/tests/worker_crash.rs | 145 +++++++++++++++++-
+ 1 file changed, 142 insertions(+), 3 deletions(-)
+
+diff --git a/crates/sandbox-driver-host/tests/worker_crash.rs b/crates/sandbox-driver-host/tests/worker_crash.rs
+index a1b46f5..986d68a 100644
+--- a/crates/sandbox-driver-host/tests/worker_crash.rs
++++ b/crates/sandbox-driver-host/tests/worker_crash.rs
+@@ -1,6 +1,6 @@
+ //! Killing only an embedding worker must end its Host commands, without a
+ //! replacement worker or an explicit recovery fence.
+-#![cfg(any(target_os = "linux", target_os = "macos"))]
++#![cfg(any(windows, target_os = "linux", target_os = "macos"))]
+
+ use std::env;
+ use std::path::{Path, PathBuf};
+@@ -17,6 +17,7 @@ use tokio::{fs, time};
+ use tokio_util::sync::CancellationToken;
+
+ const WORKER_ROOT: &str = "SANDBOX_DRIVER_TEST_WORKER_ROOT";
++#[cfg(not(windows))]
+ const DELAY: Duration = Duration::from_secs(3);
+
+ fn root() -> PathBuf {
+@@ -30,6 +31,7 @@ fn root() -> PathBuf {
+     ))
+ }
+
++#[cfg(not(windows))]
+ fn delayed_writes(root: &Path) -> ExecSpec {
+     // The markers are outside the sandbox workspace. The background child
+     // checks that owner death stops descendants as well as the shell.
+@@ -39,8 +41,22 @@ fn delayed_writes(root: &Path) -> ExecSpec {
+     )).no_timeout()
+ }
+
++#[cfg(windows)]
++fn delayed_writes(root: &Path) -> ExecSpec {
++    ExecSpec::new(env::current_exe().expect("fixture executable").to_string_lossy())
++        .args(["--exact", "native::workload", "--ignored", "--nocapture"])
++        .env_var(WORKER_ROOT, root.to_string_lossy())
++        .env_var(native::ROLE, "leader")
++        .no_timeout()
++}
++
+ async fn started(root: &Path) {
+-    time::timeout(Duration::from_secs(10), async {
++    // A cold native test executable can take over ten seconds to start.
++    #[cfg(windows)]
++    let startup = Duration::from_secs(30);
++    #[cfg(not(windows))]
++    let startup = Duration::from_secs(10);
++    time::timeout(startup, async {
+         while !root.join("shell.pid").exists() || !root.join("child.ready").exists() {
+             time::sleep(Duration::from_millis(25)).await;
+         }
+@@ -53,7 +69,7 @@ fn has_late_writes(root: &Path) -> bool {
+     root.join("shell.late").exists() || root.join("child.late").exists()
+ }
+
+-// Re-executed in a child so SIGKILL targets the process embedding the
++// Re-executed in a child so the crash targets the process embedding the
+ // provider. Ordinary suite execution has no fixture environment and returns.
+ #[tokio::test]
+ async fn embedded_worker() {
+@@ -88,12 +104,25 @@ async fn worker_death_prevents_late_shell_and_descendant_writes() {
+         .spawn()
+         .expect("embedding worker");
+     started(&root).await;
++    #[cfg(windows)]
++    let members = native::observe(&root);
++    #[cfg(windows)]
++    assert!(worker.try_wait().expect("observe embedding worker").is_none());
++    #[cfg(not(windows))]
+     worker
+         .kill()
+         .await
+         .expect("SIGKILL only the worker and reap it");
++    #[cfg(windows)]
++    time::timeout(Duration::from_secs(5), worker.kill())
++        .await
++        .expect("embedding worker exits before deadline")
++        .expect("terminate only the worker and reap it");
++    #[cfg(windows)]
++    let exited = native::wait_for_exit(&members).await;
+     // No replacement provider is opened until after the delayed writes
+     // would have happened. Recovery cannot make this assertion pass.
++    #[cfg(not(windows))]
+     time::sleep(DELAY + Duration::from_millis(500)).await;
+     let leaked = has_late_writes(&root);
+     // Fence even on failure, so a regression cannot leave work behind.
+@@ -114,6 +143,8 @@ async fn worker_death_prevents_late_shell_and_descendant_writes() {
+             .expect("cleanup");
+     }
+     fs::remove_dir_all(root).await.expect("case cleanup");
++    #[cfg(windows)]
++    assert!(exited, "workload processes still alive after worker death");
+     assert!(!leaked, "a command kept writing after its worker died");
+ }
+
+@@ -138,22 +169,41 @@ async fn a_live_owner_allows_completion_and_public_cancellation_stops_writes() {
+         };
+         let pending =
+             tokio::spawn(async move { running.exec().run_streaming(&spec, controls).await });
++        #[cfg(not(windows))]
+         started(&root).await;
++        #[cfg(windows)]
++        let mut pending = pending;
++        #[cfg(windows)]
++        tokio::select! {
++            () = started(&root) => {}
++            result = &mut pending => panic!("workload ended before both readiness files: {result:?}"),
++        }
++        #[cfg(windows)]
++        let members = native::observe(&root);
+         if cancel {
+             token.cancel();
+         }
++        #[cfg(windows)]
++        if !cancel {
++            fs::write(root.join("release"), []).await.expect("release workload");
++        }
+         let result = time::timeout(Duration::from_secs(10), pending)
+             .await
+             .expect("command settles")
+             .expect("task")
+             .expect("exec");
++        #[cfg(not(windows))]
+         if cancel {
+             time::sleep(DELAY).await;
+         }
++        #[cfg(windows)]
++        let exited = native::wait_for_exit(&members).await;
+         let shell_wrote = root.join("shell.late").exists();
+         let child_wrote = root.join("child.late").exists();
+         sandbox.delete().await.expect("cleanup");
+         fs::remove_dir_all(root).await.expect("case cleanup");
++        #[cfg(windows)]
++        assert!(exited, "workload processes still alive after exec returned");
+         assert_eq!(
+             result.result.termination,
+             if cancel {
+@@ -166,3 +216,92 @@ async fn a_live_owner_allows_completion_and_public_cancellation_stops_writes() {
+         assert_eq!(child_wrote, !cancel, "descendant side effect");
+     }
+ }
++
++#[cfg(windows)]
++#[allow(unsafe_code, reason = "wait-only Win32 handles for observing fixture process lifetimes")]
++mod native {
++    use std::io;
++    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
++    use std::path::Path;
++    use std::process::{self, Command};
++    use std::time::{Duration, Instant};
++    use std::{env, fs, thread};
++
++    use tokio::time;
++    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
++    use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
++    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
++
++    use super::WORKER_ROOT;
++
++    pub(super) const ROLE: &str = "SANDBOX_DRIVER_TEST_WORKER_ROLE";
++    const POLL: Duration = Duration::from_millis(25);
++
++    #[test]
++    #[ignore = "subprocess helper for native worker crash and cancellation tests"]
++    fn workload() {
++        let root = env::var_os(WORKER_ROOT).expect("fixture root");
++        let root = Path::new(&root);
++        match env::var(ROLE).expect("fixture role").as_str() {
++            "leader" => {
++                let mut descendant = Command::new(env::current_exe().expect("fixture executable"))
++                    .args(["--exact", "native::workload", "--ignored", "--nocapture"])
++                    .env(ROLE, "descendant")
++                    .spawn()
++                    .expect("spawn descendant");
++                write_when_released(root, "shell.pid", "shell.late");
++                assert!(descendant.wait().expect("wait for descendant").success());
++            }
++            "descendant" => write_when_released(root, "child.ready", "child.late"),
++            _ => panic!("unknown workload role"),
++        }
++    }
++
++    fn write_when_released(root: &Path, ready: &str, late: &str) {
++        let pending = root.join(format!("{ready}.pending"));
++        fs::write(&pending, process::id().to_string()).expect("write process identity");
++        fs::rename(pending, root.join(ready)).expect("publish ready process identity");
++        let deadline = Instant::now() + Duration::from_secs(35);
++        while !root.join("release").exists() {
++            assert!(Instant::now() < deadline, "fixture release timed out");
++            thread::sleep(POLL);
++        }
++        fs::write(root.join(late), b"finished").expect("write workload marker");
++    }
++
++    pub(super) fn observe(root: &Path) -> [OwnedHandle; 2] {
++        ["shell.pid", "child.ready"].map(|marker| {
++            let pid = fs::read_to_string(root.join(marker))
++                .expect("ready identity")
++                .parse()
++                .expect("fixture process ID");
++            // SAFETY: the fixture holds at the release barrier, and we request
++            // wait access only. The handle pins the identity for later checks.
++            let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
++            assert!(!handle.is_null(), "opening fixture: {}", io::Error::last_os_error());
++            // SAFETY: successful OpenProcess transfers one owned handle.
++            let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
++            assert!(!exited(&handle), "fixture exited before the trigger");
++            handle
++        })
++    }
++
++    pub(super) async fn wait_for_exit(members: &[OwnedHandle; 2]) -> bool {
++        time::timeout(Duration::from_secs(5), async {
++            while !members.iter().all(exited) {
++                time::sleep(POLL).await;
++            }
++        })
++        .await
++        .is_ok()
++    }
++
++    fn exited(handle: &OwnedHandle) -> bool {
++        // SAFETY: the owned process handle has synchronization access.
++        match unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } {
++            WAIT_OBJECT_0 => true,
++            WAIT_TIMEOUT => false,
++            _ => panic!("waiting for fixture: {}", io::Error::last_os_error()),
++        }
++    }
++}
