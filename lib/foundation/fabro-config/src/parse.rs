@@ -93,8 +93,7 @@ impl fmt::Display for VersionError {
 impl std::error::Error for VersionError {}
 
 pub(crate) fn parse_settings(input: &str) -> Result<SettingsLayer, ParseError> {
-    let raw: toml::Value =
-        toml::from_str(input).map_err(|e| ParseError::Toml(e.message().to_owned()))?;
+    let raw: toml::Value = toml::from_str(input).map_err(|e| toml_syntax_error(input, &e))?;
     if raw
         .get("run")
         .and_then(toml::Value::as_table)
@@ -132,6 +131,56 @@ pub(crate) fn parse_settings(input: &str) -> Result<SettingsLayer, ParseError> {
 
     raw.try_into::<SettingsLayer>()
         .map_err(|e| ParseError::Toml(e.message().to_owned()))
+}
+
+// Only attach the hint when the parser identifies an escape error on a line
+// containing a drive-letter path in the failing basic string. Never include the input.
+fn toml_syntax_error(input: &str, error: &toml::de::Error) -> ParseError {
+    let message = error.message();
+    let escape_error = message.contains("escape") || message.contains("unicode");
+    let path_on_error_line = error.span().is_some_and(|span| {
+        let bytes = input.as_bytes();
+        let Some(prefix) = bytes.get(..span.start) else {
+            return false;
+        };
+        let line = prefix.rsplit(|&b| b == b'\n').next().unwrap_or_default();
+        let mut basic_start = None;
+        let mut literal = false;
+        let mut escaped = false;
+        for (i, &byte) in line.iter().enumerate() {
+            if basic_start.is_some() {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == b'"' {
+                    basic_start = None;
+                }
+            } else if literal {
+                if byte == b'\'' {
+                    literal = false;
+                }
+            } else if byte == b'#' {
+                break;
+            } else if byte == b'\'' {
+                literal = true;
+            } else if byte == b'"' {
+                basic_start = Some(i + 1);
+            }
+        }
+        basic_start.is_some_and(|start| {
+            line.get(start..start + 3).is_some_and(|part| {
+                part[0].is_ascii_alphabetic() && part[1] == b':' && part[2] == b'\\'
+            })
+        })
+    });
+    if escape_error && path_on_error_line {
+        ParseError::Toml(format!(
+            "{message}; use single quotes for the path or double each backslash"
+        ))
+    } else {
+        ParseError::Toml(message.to_owned())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -262,6 +311,44 @@ script = "echo '[run.prepare]'"
             .parse::<SettingsLayer>()
             .unwrap_err();
         assert!(!error.to_string().contains("do-not-print-this-value"));
+    }
+
+    #[test]
+    fn windows_paths_use_strict_toml_strings() {
+        for value in [r"'C:\Users\me\fabro'", r#""C:\\Users\\me\\fabro""#] {
+            let input = format!("[server.storage]\nroot = {value}\n");
+            let parsed = input.parse::<SettingsLayer>().unwrap();
+            assert_eq!(
+                parsed.server.unwrap().storage.unwrap().root.as_deref(),
+                Some(r"C:\Users\me\fabro")
+            );
+        }
+        for value in [r#""C:\Users\secret\fabro""#, r#""C:\temp\secret\path""#] {
+            let input = format!("[server.storage]\nroot = {value}\n");
+            let error = input.parse::<SettingsLayer>().unwrap_err().to_string();
+            assert!(error.contains("single quotes"), "{error}");
+            assert!(error.contains("double each backslash"), "{error}");
+            assert!(!error.contains("secret"));
+        }
+    }
+
+    #[test]
+    fn unrelated_toml_errors_do_not_get_windows_path_advice() {
+        for input in [
+            r#"[server.storage]
+root = "bad\q"
+"#,
+            r#"[server.storage]
+root = "C:\\Users\\me"
+other = [
+"#,
+            r#"[server.storage]
+root = ["C:\\Users\\me", "bad\q"]
+"#,
+        ] {
+            let error = input.parse::<SettingsLayer>().unwrap_err().to_string();
+            assert!(!error.contains("single quotes"), "{error}");
+        }
     }
 
     #[test]

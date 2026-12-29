@@ -72,9 +72,15 @@ fn resolve_environment_fields(
         SandboxProviderKind::LOCAL
     };
 
+    let cwd = resolve_cwd(
+        layer.cwd.as_deref(),
+        &provider,
+        &format!("{path}.cwd"),
+        errors,
+    );
     EnvironmentSettings {
         provider,
-        cwd: resolve_cwd(layer.cwd.as_deref(), &format!("{path}.cwd"), errors),
+        cwd,
         image: resolve_image(layer.image.as_ref()),
         resources: resolve_resources(layer.resources.as_ref()),
         network: resolve_network(layer.network.as_ref(), &format!("{path}.network"), errors),
@@ -84,7 +90,12 @@ fn resolve_environment_fields(
     }
 }
 
-fn resolve_cwd(raw: Option<&str>, path: &str, errors: &mut Vec<ResolveError>) -> Option<String> {
+fn resolve_cwd(
+    raw: Option<&str>,
+    provider: &SandboxProviderKind,
+    path: &str,
+    errors: &mut Vec<ResolveError>,
+) -> Option<String> {
     let raw = raw?;
     if raw.trim().is_empty() {
         errors.push(ResolveError::Invalid {
@@ -93,7 +104,12 @@ fn resolve_cwd(raw: Option<&str>, path: &str, errors: &mut Vec<ResolveError>) ->
         });
         return None;
     }
-    if !Path::new(raw).is_absolute() {
+    let absolute = if provider.bundled() == Some(BundledProvider::Docker) {
+        raw.starts_with('/')
+    } else {
+        Path::new(raw).is_absolute()
+    };
+    if !absolute {
         errors.push(ResolveError::Invalid {
             path:   path.to_string(),
             reason: "cwd must be an absolute path".to_string(),
@@ -101,6 +117,52 @@ fn resolve_cwd(raw: Option<&str>, path: &str, errors: &mut Vec<ResolveError>) ->
         return None;
     }
     Some(raw.to_string())
+}
+
+#[cfg(test)]
+mod cwd_tests {
+    use super::*;
+
+    #[test]
+    fn docker_cwd_uses_posix_absolute_paths() {
+        for (path, valid) in [
+            ("/workspace", true),
+            ("relative", false),
+            (r"C:\workspace", false),
+            ("", false),
+        ] {
+            let mut errors = Vec::new();
+            let actual = resolve_cwd(Some(path), &SandboxProviderKind::DOCKER, "cwd", &mut errors);
+            assert_eq!(actual.is_some(), valid, "{path}");
+            assert_eq!(errors.is_empty(), valid, "{path}");
+        }
+    }
+
+    #[test]
+    fn local_cwd_uses_host_paths() {
+        let mut errors = Vec::new();
+        let absolute = std::env::current_dir().unwrap();
+        assert!(
+            resolve_cwd(
+                absolute.to_str(),
+                &SandboxProviderKind::LOCAL,
+                "cwd",
+                &mut errors
+            )
+            .is_some()
+        );
+        assert!(errors.is_empty());
+        assert!(
+            resolve_cwd(
+                Some("relative"),
+                &SandboxProviderKind::LOCAL,
+                "cwd",
+                &mut errors
+            )
+            .is_none()
+        );
+        assert_eq!(errors.len(), 1);
+    }
 }
 
 fn parse_provider(raw: &str, path: &str, errors: &mut Vec<ResolveError>) -> SandboxProviderKind {
