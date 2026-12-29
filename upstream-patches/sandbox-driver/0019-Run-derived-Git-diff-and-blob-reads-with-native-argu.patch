@@ -1,0 +1,278 @@
+From cebe9ee154a57814834ff8e52baf9f5fc349afbf Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Tue, 29 Dec 2026 14:39:19 -0800
+Subject: [PATCH] Run derived Git diff and blob reads with native arguments
+
+---
+ .../sandbox-driver/src/derived/git/command.rs | 71 ++++++++++++---
+ crates/sandbox-driver/src/derived/git/mod.rs  | 89 ++++++++++++++-----
+ 2 files changed, 128 insertions(+), 32 deletions(-)
+
+diff --git a/crates/sandbox-driver/src/derived/git/command.rs b/crates/sandbox-driver/src/derived/git/command.rs
+index 2739e7c..40af507 100644
+--- a/crates/sandbox-driver/src/derived/git/command.rs
++++ b/crates/sandbox-driver/src/derived/git/command.rs
+@@ -128,6 +128,22 @@ fn push_quoted(command: &mut String, word: &str) {
+     command.push_str(&shell_quote(word));
+ }
+ 
++/// Build a native read invocation. Only the fixed hardening prefix is split.
++/// Arguments supplied by callers stay separate through the provider boundary.
++pub(super) fn git_read_spec(command: &GitCommand, repo: &str) -> ExecSpec {
++    debug_assert!(command.read_only);
++    let mut spec = ExecSpec::new("git").args(GIT_READ.split_ascii_whitespace().skip(1));
++    for config in &command.configs {
++        spec = spec.arg("-c").arg(config);
++    }
++    configure_git_spec(
++        spec.arg(command.verb).args(&command.args),
++        Some(repo),
++        None,
++        command.timeout,
++    )
++}
++
+ /// The spec every derived git script runs as: the Bash helper, the git
+ /// environment, the repository as working directory, and an optional
+ /// secret in the environment.
+@@ -137,7 +153,16 @@ pub(super) fn git_spec(
+     secret: Option<(&str, &str)>,
+     timeout: Duration,
+ ) -> ExecSpec {
+-    let mut spec = ExecSpec::bash(script).timeout(timeout);
++    configure_git_spec(ExecSpec::bash(script), repo, secret, timeout)
++}
++
++fn configure_git_spec(
++    mut spec: ExecSpec,
++    repo: Option<&str>,
++    secret: Option<(&str, &str)>,
++    timeout: Duration,
++) -> ExecSpec {
++    spec = spec.timeout(timeout);
+     for (key, value) in GIT_ENV {
+         spec = spec.env_var(*key, *value);
+     }
+@@ -181,16 +206,6 @@ pub(super) fn lossy(bytes: &[u8]) -> String {
+     String::from_utf8_lossy(bytes).into_owned()
+ }
+ 
+-/// The `printf` that feeds object names to a batch command.
+-pub(super) fn feed_object_names(names: &[String]) -> String {
+-    let mut command = String::from("printf '%s\\n'");
+-    for name in names {
+-        command.push(' ');
+-        command.push_str(&shell_quote(name));
+-    }
+-    command
+-}
+-
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -224,4 +239,38 @@ mod tests {
+         assert_eq!(command.script(), format!("{GIT_READ} 'log'"));
+         assert_eq!(command.timeout, Duration::from_secs(7));
+     }
++
++    #[test]
++    fn native_read_spec_keeps_arguments_literal_and_applies_hardening() {
++        let path = "folder with spaces/a'\"\\b";
++        let command = GitCommand::new("git diff --raw", "diff")
++            .read_only()
++            .config("test.literal=space and 'quote'")
++            .args(["--raw", "-z", "base..head", "--", path])
++            .timeout(Duration::from_secs(7));
++        let spec = git_read_spec(&command, "repo with spaces");
++
++        assert_eq!(spec.program, "git");
++        assert_eq!(spec.working_dir.as_deref(), Some("repo with spaces"));
++        assert_eq!(spec.timeout, Some(Duration::from_secs(7)));
++        assert_eq!(
++            spec.env.get("GIT_TERMINAL_PROMPT").map(String::as_str),
++            Some("0")
++        );
++        assert!(
++            spec.args
++                .windows(2)
++                .any(|pair| pair == ["-c", "protocol.file.allow=never"])
++        );
++        assert!(spec.args.ends_with(&[
++            "-c".to_owned(),
++            "test.literal=space and 'quote'".to_owned(),
++            "diff".to_owned(),
++            "--raw".to_owned(),
++            "-z".to_owned(),
++            "base..head".to_owned(),
++            "--".to_owned(),
++            path.to_owned(),
++        ]));
++    }
+ }
+diff --git a/crates/sandbox-driver/src/derived/git/mod.rs b/crates/sandbox-driver/src/derived/git/mod.rs
+index 37e722b..3e1a16c 100644
+--- a/crates/sandbox-driver/src/derived/git/mod.rs
++++ b/crates/sandbox-driver/src/derived/git/mod.rs
+@@ -8,7 +8,7 @@ use std::time::Duration;
+ use async_trait::async_trait;
+ 
+ use self::command::{
+-    GIT_READ, GIT_TIMEOUT, GitCommand, NETWORK_TIMEOUT, feed_object_names, git_failure, git_spec,
++    GIT_TIMEOUT, GitCommand, NETWORK_TIMEOUT, git_failure, git_read_spec, git_spec,
+     lossy,
+ };
+ use self::parse::{
+@@ -16,7 +16,7 @@ use self::parse::{
+     parse_raw_diff, parse_status_v2,
+ };
+ use crate::error::Result;
+-use crate::exec::{Exec, ExecResult, Termination};
++use crate::exec::{Exec, ExecResult, ExecSpec, Termination};
+ use crate::git::{
+     Git, GitBranches, GitCheckoutOptions, GitCloneOptions, GitCommit, GitCommitOptions,
+     GitCredentials, GitDiffEntry, GitDiffOptions, GitFetchOptions, GitLogOptions, GitNumstat,
+@@ -71,10 +71,12 @@ impl<'e> DerivedGit<'e> {
+         secret: Option<(&str, &str)>,
+         timeout: Duration,
+     ) -> Result<ExecResult> {
+-        let result = self
+-            .exec
+-            .run(&git_spec(script, repo, secret, timeout))
+-            .await?;
++        self.run_spec(label, git_spec(script, repo, secret, timeout))
++            .await
++    }
++
++    async fn run_spec(&self, label: &str, spec: ExecSpec) -> Result<ExecResult> {
++        let result = self.exec.run(&spec).await?;
+         if result.success() {
+             return Ok(result);
+         }
+@@ -87,18 +89,17 @@ impl<'e> DerivedGit<'e> {
+         &self,
+         repo_path: &str,
+         blobs: &[String],
+-        mode: &str,
++        command: GitCommand,
+     ) -> Result<ExecResult> {
++        let mut input = Vec::new();
+         for blob in blobs {
+             validate_object_name("blobs", blob)?;
++            input.extend_from_slice(blob.as_bytes());
++            input.push(b'\n');
+         }
+-        let script = format!("{} | {GIT_READ} cat-file {mode}", feed_object_names(blobs));
+-        self.run_script(
+-            &format!("git cat-file {mode}"),
+-            Some(repo_path),
+-            script,
+-            None,
+-            GIT_TIMEOUT,
++        self.run_spec(
++            command.label,
++            git_read_spec(&command, repo_path).stdin(input),
+         )
+         .await
+     }
+@@ -280,7 +281,9 @@ impl Git for DerivedGit<'_> {
+             .args(rename_flag(options))
+             .arg(options.range.spec(None))
+             .timeout(options.timeout.unwrap_or(GIT_TIMEOUT));
+-        let result = self.run(Some(repo_path), diff).await?;
++        let result = self
++            .run_spec(diff.label, git_read_spec(&diff, repo_path))
++            .await?;
+         parse_raw_diff(&result.stdout)
+     }
+ 
+@@ -296,7 +299,9 @@ impl Git for DerivedGit<'_> {
+             .args(rename_flag(options))
+             .arg(options.range.spec(None))
+             .timeout(options.timeout.unwrap_or(GIT_TIMEOUT));
+-        let result = self.run(Some(repo_path), diff).await?;
++        let result = self
++            .run_spec(diff.label, git_read_spec(&diff, repo_path))
++            .await?;
+         parse_numstat(&result.stdout)
+     }
+ 
+@@ -334,9 +339,10 @@ impl Git for DerivedGit<'_> {
+         if blobs.is_empty() {
+             return Ok(Vec::new());
+         }
+-        let result = self
+-            .cat_file_batch(repo_path, blobs, "--batch-check")
+-            .await?;
++        let command = GitCommand::new("git cat-file --batch-check", "cat-file")
++            .read_only()
++            .arg("--batch-check");
++        let result = self.cat_file_batch(repo_path, blobs, command).await?;
+         let sizes = result
+             .stdout_lossy()
+             .lines()
+@@ -364,7 +370,10 @@ impl Git for DerivedGit<'_> {
+         if blobs.is_empty() {
+             return Ok(Vec::new());
+         }
+-        let result = self.cat_file_batch(repo_path, blobs, "--batch").await?;
++        let command = GitCommand::new("git cat-file --batch", "cat-file")
++            .read_only()
++            .arg("--batch");
++        let result = self.cat_file_batch(repo_path, blobs, command).await?;
+         parse_batch(&result.stdout, blobs.len(), max_bytes)
+     }
+ 
+@@ -418,11 +427,49 @@ impl Git for DerivedGit<'_> {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use self::command::GIT;
++    use self::command::{GIT, GIT_READ};
+     use super::*;
+     use crate::error::Error;
+     use crate::test_exec::ScriptedExec;
+ 
++    #[tokio::test]
++    async fn cat_file_batch_passes_input_and_returns_binary_output() {
++        struct BatchExec;
++
++        const FIRST: &str = "1111111111111111111111111111111111111111";
++        const SECOND: &str = "2222222222222222222222222222222222222222";
++
++        #[async_trait]
++        impl Exec for BatchExec {
++            async fn run(&self, spec: &ExecSpec) -> Result<ExecResult> {
++                assert_eq!(spec.program, "git");
++                assert!(spec.args.ends_with(&["cat-file".into(), "--batch".into()]));
++                assert_eq!(
++                    spec.stdin.as_deref(),
++                    Some(format!("{FIRST}\n{SECOND}\n").as_bytes())
++                );
++                let mut stdout = format!("{FIRST} blob 4\n").into_bytes();
++                stdout.extend_from_slice(b"\0\xff\r\n");
++                stdout.extend_from_slice(format!("\n{SECOND} missing\n").as_bytes());
++                Ok(ScriptedExec::ok_bytes(stdout))
++            }
++
++            async fn run_streaming(
++                &self,
++                spec: &ExecSpec,
++                _: crate::exec::ExecControls,
++            ) -> Result<crate::exec::ExecStreamingResult> {
++                Ok(crate::exec::ExecStreamingResult::new(self.run(spec).await?))
++            }
++        }
++
++        let blobs = DerivedGit::new(&BatchExec)
++            .blobs("repo with spaces", &[FIRST.into(), SECOND.into()], 64)
++            .await
++            .unwrap();
++        assert_eq!(blobs, vec![Some(b"\0\xff\r\n".to_vec()), None]);
++    }
++
+     #[tokio::test]
+     async fn push_addresses_the_remote_by_name_with_a_per_call_rewrite() {
+         let exec = ScriptedExec::new(vec![
+-- 
+2.56.1.windows.2
+
