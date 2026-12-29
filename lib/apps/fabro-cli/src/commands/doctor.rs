@@ -254,11 +254,23 @@ pub(crate) async fn run_doctor(
 
     let settings_config_path = active_settings_path(None);
 
-    let local_checks = vec![check_config(
+    let mut local_checks = vec![check_config(
         settings_config_path
             .exists()
             .then_some(settings_config_path),
     )];
+    if std::env::var_os("WSL_DISTRO_NAME").is_some()
+        || std::env::var_os("WSL_INTEROP").is_some()
+    {
+        local_checks.push(CheckResult {
+            name:        "Runtime environment".to_string(),
+            status:      CheckStatus::Warning,
+            summary:     "running inside WSL; the native Windows guarantees do not apply here"
+                .to_string(),
+            details:     vec![],
+            remediation: None,
+        });
+    }
 
     let mut report = CheckReport {
         title:    "Fabro Doctor".to_string(),

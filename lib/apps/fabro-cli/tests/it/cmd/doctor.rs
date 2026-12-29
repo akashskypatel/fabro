@@ -77,6 +77,59 @@ fn dry_run_flag_is_rejected() {
     ");
 }
 
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "This synchronous integration test runs the real CLI without starting a test daemon."
+)]
+fn wsl_markers_warn_without_disclosing_values() {
+    let home = tempfile::tempdir().expect("test home should be created");
+    for (distro, interop, expected) in [
+        (None, None, false),
+        (Some(""), None, true),
+        (None, Some("private-interop-value"), true),
+        (Some("private-distro-value"), Some("private-interop-value"), true),
+    ] {
+        for json in [false, true] {
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_fabro"));
+            fabro_test::apply_test_isolation(&mut cmd, home.path());
+            cmd.args(["doctor", "--server", "not-a-url"]);
+            cmd.env_remove("WSL_DISTRO_NAME").env_remove("WSL_INTEROP");
+            if let Some(value) = distro {
+                cmd.env("WSL_DISTRO_NAME", value);
+            }
+            if let Some(value) = interop {
+                cmd.env("WSL_INTEROP", value);
+            }
+            if json {
+                cmd.arg("--json");
+            }
+            let output = cmd.output().expect("doctor should run");
+            assert!(!output.status.success());
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            if json {
+                let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+                let checks = report["sections"][0]["checks"].as_array().unwrap();
+                let warning = checks.iter().find(|check| check["name"] == "Runtime environment");
+                assert_eq!(warning.is_some(), expected, "{stdout}");
+                if let Some(warning) = warning {
+                    assert_eq!(warning["status"], "warning");
+                    assert_eq!(warning["summary"], "running inside WSL; the native Windows guarantees do not apply here");
+                }
+            } else {
+                let text = stdout.split_whitespace().collect::<Vec<_>>().join(" ");
+                assert_eq!(text.contains("running inside WSL"), expected, "{stdout}");
+                assert_eq!(text.contains("native Windows guarantees"), expected, "{stdout}");
+            }
+            assert!(!stdout.contains("private-distro-value"));
+            assert!(!stdout.contains("private-interop-value"));
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(!stderr.contains("private-distro-value"));
+            assert!(!stderr.contains("private-interop-value"));
+        }
+    }
+}
+
 #[fabro_macros::e2e_test(live("ANTHROPIC_API_KEY"))]
 fn live_doctor() {
     let mut context = test_context!();
