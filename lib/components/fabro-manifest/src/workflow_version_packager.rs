@@ -267,6 +267,11 @@ mod tests {
 
     #[test]
     fn packaging_failure_log_never_carries_supplied_source() {
+        // Other tests reach the same debug! callsite without a subscriber.
+        // With just one registered dispatch, tracing can cache the first
+        // thread's disabled interest for everyone. Keep both interests
+        // registered while capturing, without setting a global subscriber.
+        let _disabled = tracing::Dispatch::new(subscriber::NoSubscriber::default());
         let log = CapturedLog::default();
         let writer = log.clone();
         let subscriber = tracing_subscriber::fmt()

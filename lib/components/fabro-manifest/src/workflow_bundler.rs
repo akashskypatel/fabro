@@ -110,12 +110,12 @@ impl<'a> WorkflowBundler<'a> {
                 // A version's config is read at run time from the fixed
                 // sibling path only, so a config file under any other name
                 // would be registered and then silently ignored.
-                let expected = dot_path.parent_or_dot().join("workflow.toml");
-                if config_path.as_path() != expected {
+                let expected = ManifestPath::from_reference(dot_path.parent_or_dot(), "workflow.toml")
+                    .context("invalid workflow sibling path")?;
+                if config_path != expected {
                     bail!(
-                        "workflow configuration `{config_path}` must be `{}` beside its graph \
-                         `{dot_path}`",
-                        expected.display()
+                        "workflow configuration `{config_path}` must be `{expected}` beside its graph \
+                         `{dot_path}`"
                     );
                 }
             }
