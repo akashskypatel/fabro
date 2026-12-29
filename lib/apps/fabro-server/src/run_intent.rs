@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
@@ -442,19 +443,16 @@ fn rebase_path(
     local_path: &ManifestPath,
     workflow_path: &WorkflowPath,
 ) -> Result<ManifestPath, WorkflowClosureLoweringError> {
-    let relative = relative_path(
+    let reference = relative_reference(
         local_entrypoint_parent(local_entrypoint),
         local_path.as_path(),
     );
-    let mapped = ManifestPath::from_reference(
-        mounted_entrypoint.parent_or_dot(),
-        &relative.to_string_lossy(),
-    )
-    .filter(|path| !path.as_path().starts_with(".."))
-    .ok_or_else(|| WorkflowClosureLoweringError::InvalidMount {
-        path:  workflow_path.clone(),
-        mount: mounted_entrypoint.clone(),
-    })?;
+    let mapped = ManifestPath::from_reference(mounted_entrypoint.parent_or_dot(), &reference)
+        .filter(|path| !path.as_path().starts_with(".."))
+        .ok_or_else(|| WorkflowClosureLoweringError::InvalidMount {
+            path:  workflow_path.clone(),
+            mount: mounted_entrypoint.clone(),
+        })?;
     Ok(mapped)
 }
 
@@ -464,7 +462,7 @@ fn local_entrypoint_parent(entrypoint: &WorkflowPath) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-fn relative_path(base: &Path, path: &Path) -> PathBuf {
+fn relative_reference(base: &Path, path: &Path) -> String {
     let base = base
         .components()
         .filter_map(normal_component)
@@ -478,14 +476,10 @@ fn relative_path(base: &Path, path: &Path) -> PathBuf {
         .zip(&path)
         .take_while(|(left, right)| left == right)
         .count();
-    let mut relative = PathBuf::new();
-    for _ in &base[common..] {
-        relative.push("..");
-    }
-    for component in &path[common..] {
-        relative.push(component);
-    }
-    relative
+    // Manifest references use slash separators on every host.
+    let mut segments = vec![Cow::Borrowed(".."); base.len() - common];
+    segments.extend(path[common..].iter().map(|part| part.to_string_lossy()));
+    segments.join("/")
 }
 
 fn normal_component(component: Component<'_>) -> Option<&std::ffi::OsStr> {
@@ -672,6 +666,17 @@ mod tests {
         let error = canonical_folder_text(&path).unwrap_err();
 
         assert!(matches!(error, FolderTargetValidationError::NonUtf8));
+    }
+
+    #[test]
+    fn rebased_workflow_reference_uses_portable_separators() {
+        assert_eq!(
+            super::relative_reference(
+                std::path::Path::new("pkg/child"),
+                std::path::Path::new("nested/leaf.fabro"),
+            ),
+            "../../nested/leaf.fabro"
+        );
     }
 
     #[tokio::test]
