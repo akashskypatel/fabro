@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
 
+use fabro_static::EnvVars;
+
 /// Expand `~/` prefix to the user's home directory.
 pub fn expand_tilde(path: &Path) -> PathBuf {
     if let Ok(rest) = path.strip_prefix("~")
@@ -25,11 +27,16 @@ pub fn contract_tilde(path: &Path) -> PathBuf {
 /// Windows can append an extension to an absolute program path but fail for the
 /// same relative path. Probe both explicitly and search the current directory
 /// before PATH for bare Windows names. Use an explicit path for trusted tools.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Program resolution reads PATH and PATHEXT from the process environment as OS strings."
+)]
 pub fn resolve_program(program: &Path) -> Option<PathBuf> {
     program.file_name()?;
     let bare = program.parent() == Some(Path::new(""));
     #[cfg(windows)]
-    let extensions = std::env::var_os("PATHEXT").unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".into());
+    let extensions =
+        std::env::var_os(EnvVars::PATHEXT).unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".into());
     let probe = |path: PathBuf| {
         if path.is_file() {
             return Some(path);
@@ -60,7 +67,7 @@ pub fn resolve_program(program: &Path) -> Option<PathBuf> {
     {
         return Some(local);
     }
-    std::env::split_paths(&std::env::var_os("PATH")?).find_map(|dir| probe(dir.join(program)))
+    std::env::split_paths(&std::env::var_os(EnvVars::PATH)?).find_map(|dir| probe(dir.join(program)))
 }
 
 #[cfg(test)]
