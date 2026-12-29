@@ -251,6 +251,8 @@ mod tests {
             let code = Arc::clone(&self.code);
             let stderr: Pin<Box<dyn AsyncRead + Send + 'static>> = Box::pin(tokio::io::empty());
             let started = StartedWorker {
+                #[cfg(windows)]
+                stderr_redactions: crate::worker_runtime::WorkerStderrRedactions::default(),
                 worker_ref: WorkerRef::Local { pid: u32::MAX },
                 stderr,
                 wait: Box::pin(async move {

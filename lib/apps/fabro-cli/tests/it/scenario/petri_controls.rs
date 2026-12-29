@@ -1,6 +1,6 @@
 //! The run controls on a Petri run through a real server and its worker:
 //! a pause holds the next stage until the unpause and the API says
-//! `paused` in between; `SIGUSR1` and `SIGUSR2` on the worker do the same
+//! `paused` in between; native controls on the worker do the same
 //! without the API; a steer reaches the agent stage on the twin, which
 //! sees it in its next request, and the stream carries the control record;
 //! two live agent stages are steered apart by their stage labels, and an
@@ -35,9 +35,11 @@ use fabro_static::EnvVars;
 use fabro_test::{TwinScenario, TwinScenarios, TwinToolCall, test_context, twin_openai};
 use serde_json::{Value, json};
 
+#[cfg(unix)]
+use super::petri::{run_detached, wait_for_worker};
 use super::petri::{
-    RunningServer, answer, count_of, run_detached, run_detached_with, run_json, run_status,
-    run_stream, settled_stream, stream_names, wait_for_questions, wait_for_status, wait_for_worker,
+    RunningServer, answer, count_of, run_detached_with, run_json, run_status,
+    run_stream, settled_stream, stream_names, wait_for_questions, wait_for_status,
     wait_until_gate_is_polled, write_petri_workflow,
 };
 use crate::support::TEST_DEV_TOKEN;
@@ -61,8 +63,9 @@ const STEER_B: &str = "Steer bravo: mention the word windmill.";
 const INTERRUPT_STEER: &str = "Stop waiting and summarize what you have.";
 
 /// Two command stages: `a` waits on `gate`, `b` leaves `marker`.
+#[cfg(unix)]
 fn two_stage_workspace(context: &fabro_test::TestContext, gate: &Path, marker: &Path) -> PathBuf {
-    write_petri_workflow(
+    isolated_worker_workflow(
         context,
         &format!(
             "digraph Two {{\n  graph [goal=\"Run two commands\", default_max_retries=0]\n  start \
@@ -73,6 +76,36 @@ fn two_stage_workspace(context: &fabro_test::TestContext, gate: &Path, marker: &
             marker = marker.display()
         ),
     )
+}
+
+fn isolated_worker_workflow(context: &fabro_test::TestContext, dot: &str) -> PathBuf {
+    let workspace = write_petri_workflow(context, dot);
+    let workspace = workspace.canonicalize().expect("the fixture workspace exists");
+    let checkout = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .find(|path| path.join(".git").exists())
+        .expect("the source checkout has a Git root")
+        .canonicalize()
+        .expect("the source checkout exists");
+    assert!(!workspace.starts_with(checkout), "worker fixture must be outside the checkout");
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(&workspace)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .args(args)
+            .output()
+            .expect("run Git in the worker fixture");
+        assert!(output.status.success(), "fixture Git failed: {}", String::from_utf8_lossy(&output.stderr));
+        output.stdout
+    };
+    git(&["init", "--quiet"]);
+    let root = git(&["rev-parse", "--show-toplevel"]);
+    let root = std::str::from_utf8(&root).expect("Git root is UTF-8").trim_end();
+    assert_eq!(Path::new(root).canonicalize().expect("the Git root exists"), workspace);
+    git(&["-c", "user.name=Fabro Test", "-c", "user.email=fabro@example.invalid",
+        "commit", "--quiet", "--allow-empty", "--no-gpg-sign", "-m", "Initialize fixture"]);
+    workspace
 }
 
 /// `POST /runs/{id}/<action>` as a user; the response status and body.
@@ -332,13 +365,18 @@ async fn assert_petri_succeeded(server: &RunningServer, run_id: &str) {
 async fn a_pause_holds_the_next_stage_until_the_unpause() {
     let context = test_context!();
     let server = RunningServer::start().await;
-    let gate = context.temp_dir.join("a.gate");
-    let marker = context.temp_dir.join("b.marker");
-    let workspace = two_stage_workspace(&context, &gate, &marker);
-    let run_id = run_detached(&context, &server, &workspace);
-
-    wait_for_status(&server, &run_id, &["running"]).await;
-    wait_until_gate_is_polled(&gate);
+    #[cfg(unix)]
+    let (run_id, gate, marker) = {
+        let gate = context.temp_dir.join("a.gate");
+        let marker = context.temp_dir.join("b.marker");
+        let workspace = two_stage_workspace(&context, &gate, &marker);
+        let run_id = run_detached(&context, &server, &workspace);
+        wait_for_status(&server, &run_id, &["running"]).await;
+        wait_until_gate_is_polled(&gate);
+        (run_id, gate, marker)
+    };
+    #[cfg(windows)]
+    let run_id = start_with_held_checkpoint(&context, &server);
     eprintln!("run {run_id}: a is waiting on the gate");
 
     pause(&server, &run_id).await;
@@ -346,13 +384,21 @@ async fn a_pause_holds_the_next_stage_until_the_unpause() {
     wait_for_no_pending_control(&server, &run_id).await;
     eprintln!("run {run_id} is paused");
 
+    #[cfg(unix)]
     std::fs::write(&gate, "go").expect("the gate opens");
-    wait_for_stream_count(&server, &run_id, "step.finished", 2).await;
+    #[cfg(windows)]
+    server.release("commit", "start");
+    wait_for_stream_count(&server, &run_id, "step.finished", API_PAUSE_STEP_COUNT).await;
     tokio::time::sleep(HOLD).await;
+    #[cfg(unix)]
     assert!(!marker.exists(), "b started while the run was paused");
+    #[cfg(windows)]
+    assert_native_stage_count(&server, &run_id, API_PAUSE_STEP_COUNT).await;
     assert_eq!(run_status(&server, &run_id).await, "paused");
 
     unpause(&server, &run_id).await;
+    #[cfg(windows)]
+    answer_native_gates(&server, &run_id).await;
     let status = wait_for_status(&server, &run_id, &["succeeded", "failed"]).await;
     let items = settled_stream(&server, &run_id).await;
     let names = stream_names(&items);
@@ -362,6 +408,7 @@ async fn a_pause_holds_the_next_stage_until_the_unpause() {
         "stream: {names:?}\nserver stderr:\n{}",
         server.stderr_text()
     );
+    #[cfg(unix)]
     assert!(marker.exists(), "b ran after the unpause");
     assert_petri_succeeded(&server, &run_id).await;
 
@@ -384,7 +431,7 @@ async fn a_pause_holds_the_next_stage_until_the_unpause() {
         .iter()
         .enumerate()
         .filter(|(_, name)| *name == "step.started")
-        .nth(2)
+        .nth(API_PAUSE_STEP_COUNT)
         .map(|(index, _)| index)
         .expect("b started");
     assert!(
@@ -395,36 +442,66 @@ async fn a_pause_holds_the_next_stage_until_the_unpause() {
     server.shutdown();
 }
 
-/// `SIGUSR1` on the worker pauses the run the way the API's pause does,
-/// and `SIGUSR2` unpauses it: `b` is held at admission in between, Petri's
+/// Unix signals and Windows events pause and unpause a worker as the API
+/// does: `b` is held at admission in between, Petri's
 /// records and Fabro's lifecycle both carry the pause and the unpause, and
 /// no control request is recorded, since none went through the API.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_user_signals_pause_and_unpause_the_worker() {
     let context = test_context!();
     let server = RunningServer::start().await;
-    let gate = context.temp_dir.join("a.gate");
-    let marker = context.temp_dir.join("b.marker");
-    let workspace = two_stage_workspace(&context, &gate, &marker);
-    let run_id = run_detached(&context, &server, &workspace);
+    #[cfg(unix)]
+    let (run_id, marker, gate, worker) = {
+        let gate = context.temp_dir.join("a.gate");
+        let marker = context.temp_dir.join("b.marker");
+        let workspace = two_stage_workspace(&context, &gate, &marker);
+        let run_id = run_detached(&context, &server, &workspace);
+        wait_for_status(&server, &run_id, &["running"]).await;
+        let worker = wait_for_worker(&run_id);
+        wait_until_gate_is_polled(&gate);
+        (run_id, marker, gate, worker)
+    };
+    #[cfg(windows)]
+    let (run_id, signals, question_id) = {
+        // Two real human stages make admission observable without relying on
+        // an external shell, POSIX utilities, or process enumeration.
+        let workspace = isolated_worker_workflow(&context, TWO_NATIVE_GATES);
+        let run_id = run_detached_with(&context, &server, &workspace, &[]);
+        let question_id = native_gate_question(&server, &run_id, "a@1").await;
+        let (_, signals) = windows_worker_signals(&server, &run_id).await;
+        (run_id, signals, question_id)
+    };
 
-    wait_for_status(&server, &run_id, &["running"]).await;
-    let worker = wait_for_worker(&run_id);
-    wait_until_gate_is_polled(&gate);
-    eprintln!("run {run_id}: a is waiting on the gate; sending SIGUSR1 to worker {worker}");
-
+    #[cfg(unix)]
     fabro_proc::sigusr1(worker);
+    #[cfg(windows)]
+    signals.send(fabro_proc::win32::WorkerSignal::Pause).expect("signal pause");
+    wait_for_stream_count(&server, &run_id, "lifecycle:paused", 1).await;
+    #[cfg(unix)]
     wait_for_status(&server, &run_id, &["paused"]).await;
     eprintln!("run {run_id} is paused");
 
+    #[cfg(unix)]
     std::fs::write(&gate, "go").expect("the gate opens");
+    #[cfg(windows)]
+    answer(&server, &run_id, &question_id, json!({ "kind": "yes" })).await;
     wait_for_stream_count(&server, &run_id, "step.finished", 2).await;
     tokio::time::sleep(HOLD).await;
+    #[cfg(unix)]
     assert!(!marker.exists(), "b started while the run was paused");
+    #[cfg(windows)]
+    assert_native_stage_count(&server, &run_id, 2).await;
     assert_eq!(run_status(&server, &run_id).await, "paused");
     assert!(pending_control(&server, &run_id).await.is_null());
 
+    #[cfg(unix)]
     fabro_proc::sigusr2(worker);
+    #[cfg(windows)]
+    {
+        signals.send(fabro_proc::win32::WorkerSignal::Unpause).expect("signal unpause");
+        let question_id = native_gate_question(&server, &run_id, "b@1").await;
+        answer(&server, &run_id, &question_id, json!({ "kind": "yes" })).await;
+    }
     let status = wait_for_status(&server, &run_id, &["succeeded", "failed"]).await;
     let items = settled_stream(&server, &run_id).await;
     let names = stream_names(&items);
@@ -434,6 +511,7 @@ async fn the_user_signals_pause_and_unpause_the_worker() {
         "stream: {names:?}\nserver stderr:\n{}",
         server.stderr_text()
     );
+    #[cfg(unix)]
     assert!(marker.exists(), "b ran after the unpause");
     assert_petri_succeeded(&server, &run_id).await;
 
@@ -467,6 +545,167 @@ async fn the_user_signals_pause_and_unpause_the_worker() {
         unpaused < b_started,
         "b started before the unpause: {names:?}"
     );
+    server.shutdown();
+}
+
+#[cfg(windows)]
+const TWO_NATIVE_GATES: &str = r#"
+digraph Two {
+    graph [goal="Hold the next stage"]
+    start [shape=Mdiamond]
+    exit [shape=Msquare]
+    a [shape=hexagon, label="Continue from a?", question_type="yes_no"]
+    b [shape=hexagon, label="Continue from b?", question_type="yes_no"]
+    start -> a
+    a -> b [label="[Y] Yes"]
+    a -> exit [label="[N] No"]
+    b -> exit [label="[Y] Yes"]
+    b -> a [label="[N] No"]
+}
+"#;
+
+#[cfg(unix)]
+const API_PAUSE_STEP_COUNT: usize = 2;
+#[cfg(windows)]
+const API_PAUSE_STEP_COUNT: usize = 1;
+
+#[cfg(windows)]
+fn start_with_held_checkpoint(context: &fabro_test::TestContext, server: &RunningServer) -> String {
+    // A pending interview is already blocked. Hold a checkpoint instead so
+    // the API delivers the pause to a running worker over its control stream.
+    let workspace = isolated_worker_workflow(context, TWO_NATIVE_GATES);
+    server.hold("commit", "start");
+    let run_id = run_detached_with(context, server, &workspace, &[]);
+    server.wait_until_held(&run_id, "commit", "start");
+    run_id
+}
+
+#[cfg(windows)]
+async fn answer_native_gates(server: &RunningServer, run_id: &str) {
+    for stage in ["a@1", "b@1"] {
+        let id = native_gate_question(server, run_id, stage).await;
+        answer(server, run_id, &id, json!({ "kind": "yes" })).await;
+    }
+}
+
+#[cfg(windows)]
+async fn native_gate_question(server: &RunningServer, run_id: &str, stage: &str) -> String {
+    let deadline = Instant::now() + RUN_TIMEOUT;
+    loop {
+        let pending = super::petri::questions(server, run_id).await;
+        if let Some(question) = pending.first() {
+            assert_eq!(question["stage"], stage);
+            return question["id"].as_str().expect("a question id").to_owned();
+        }
+        let status = run_status(server, run_id).await;
+        assert!(
+            !matches!(status.as_str(), "failed" | "dead" | "succeeded") && Instant::now() < deadline,
+            "run {run_id} ended or timed out before {stage}; status: {status}\nserver stderr:\n{}",
+            server.stderr_text()
+        );
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+#[cfg(windows)]
+async fn assert_native_stage_count(server: &RunningServer, run_id: &str, started: usize) {
+    let names = stream_names(&run_stream(server, run_id).await);
+    assert_eq!(count_of(&names, "step.started"), started, "{names:?}");
+}
+
+#[cfg(windows)]
+async fn windows_worker_signals(
+    server: &RunningServer,
+    run_id: &str,
+) -> (u32, fabro_proc::win32::WorkerSignalNames) {
+    let run_id = run_id.parse().expect("a run ID");
+    let lock_path = fabro_config::Storage::new(&server.storage_dir)
+        .run_scratch(&run_id)
+        .worker_lock_path();
+    // A pending question proves that the worker has acquired the lock and
+    // published its events. The sidecar is only used to address this fixture.
+    let pid = tokio::fs::read_to_string(lock_path.with_extension("lock.pid"))
+        .await
+        .expect("the worker has recorded its PID")
+        .trim()
+        .parse()
+        .expect("a worker PID");
+    let signals = fabro_proc::win32::WorkerSignalNames::new(&lock_path, pid)
+        .await
+        .expect("the worker controls have a canonical name");
+    (pid, signals)
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_windows_worker_cancels_and_releases_its_lock_on_stop() {
+    let context = test_context!();
+    let server = RunningServer::start().await;
+    let workspace = isolated_worker_workflow(&context, TWO_NATIVE_GATES);
+    let run_id = run_detached_with(&context, &server, &workspace, &[]);
+    native_gate_question(&server, &run_id, "a@1").await;
+    let (pid, signals) = windows_worker_signals(&server, &run_id).await;
+
+    let id = run_id.parse().expect("a run ID");
+    let scratch = fabro_config::Storage::new(&server.storage_dir).run_scratch(&id);
+    let lock_path = scratch.worker_lock_path();
+    let mut second = std::process::Command::new(env!("CARGO_BIN_EXE_fabro"));
+    fabro_test::apply_test_isolation(&mut second, &context.home_dir);
+    second
+        .arg("__run-worker")
+        .arg("--server")
+        .arg(server.target())
+        .arg("--storage-dir")
+        .arg(&server.storage_dir)
+        .arg("--run-dir")
+        .arg(scratch.root())
+        .args(["--run-id", &run_id, "--mode", "resume"])
+        .env(
+            EnvVars::FABRO_WORKER_TOKEN,
+            crate::support::issue_test_worker_jwt(&server.storage_dir, &run_id),
+        );
+    let output = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::process::Command::from(second).kill_on_drop(true).output(),
+    )
+    .await
+    .expect("the second worker exits within the lock acquisition bound")
+    .expect("the second worker runs");
+    assert!(!output.status.success(), "the second worker must fail");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("another worker of run") && stderr.contains("worker.lock"),
+        "the active worker excludes a second worker: {stderr}"
+    );
+    assert!(fabro_proc::process_exists(pid), "the worker is alive before stop");
+    signals.send(fabro_proc::win32::WorkerSignal::Stop).expect("signal stop");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while fabro_proc::process_exists(pid) {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("the worker exits within the stop bound");
+
+    assert_eq!(wait_for_status(&server, &run_id, &["failed"]).await, "failed");
+    let items = settled_stream(&server, &run_id).await;
+    let names = stream_names(&items);
+    assert_eq!(count_of(&names, "lifecycle:failed"), 1, "{names:?}");
+    assert!(items.iter().any(|line| {
+        let record = &line["item"]["record"];
+        record["transition"] == "failed" && record["status"]["reason"] == "cancelled"
+    }), "{items:?}");
+    assert_eq!(count_of(&names, "step.started"), 2, "{names:?}");
+    let file = tokio::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .await
+        .expect("open the released worker lock")
+        .into_std()
+        .await;
+    assert!(fabro_proc::try_flock_exclusive(&file).expect("probe worker lock"));
+    drop(file);
     server.shutdown();
 }
 
@@ -1028,48 +1267,82 @@ async fn a_control_the_worker_never_answers_is_pending() {
 async fn a_run_paused_before_a_crash_resumes_paused() {
     let context = test_context!();
     let mut server = RunningServer::start().await;
-    let gate = context.temp_dir.join("a.gate");
-    let marker = context.temp_dir.join("b.marker");
-    let workspace = two_stage_workspace(&context, &gate, &marker);
-    let run_id = run_detached(&context, &server, &workspace);
+    #[cfg(unix)]
+    let (run_id, gate, marker, worker) = {
+        let gate = context.temp_dir.join("a.gate");
+        let marker = context.temp_dir.join("b.marker");
+        let workspace = two_stage_workspace(&context, &gate, &marker);
+        let run_id = run_detached(&context, &server, &workspace);
+        wait_for_status(&server, &run_id, &["running"]).await;
+        let worker = wait_for_worker(&run_id);
+        wait_until_gate_is_polled(&gate);
+        (run_id, gate, marker, worker)
+    };
+    #[cfg(windows)]
+    let (run_id, worker) = {
+        let run_id = start_with_held_checkpoint(&context, &server);
+        let (worker, _) = windows_worker_signals(&server, &run_id).await;
+        (run_id, worker)
+    };
 
-    wait_for_status(&server, &run_id, &["running"]).await;
-    let worker = wait_for_worker(&run_id);
-    wait_until_gate_is_polled(&gate);
     pause(&server, &run_id).await;
     wait_for_status(&server, &run_id, &["paused"]).await;
     wait_for_no_pending_control(&server, &run_id).await;
     // `a` finishes under the pause; `b` reaches admission and is held.
+    #[cfg(unix)]
     std::fs::write(&gate, "go").expect("the gate opens");
-    wait_for_stream_count(&server, &run_id, "step.finished", 2).await;
+    #[cfg(windows)]
+    server.release("commit", "start");
+    wait_for_stream_count(&server, &run_id, "step.finished", API_PAUSE_STEP_COUNT).await;
     tokio::time::sleep(HOLD).await;
+    #[cfg(unix)]
     assert!(!marker.exists(), "b started while the run was paused");
+    #[cfg(windows)]
+    assert_native_stage_count(&server, &run_id, API_PAUSE_STEP_COUNT).await;
     eprintln!("run {run_id} is paused with b held at admission; crashing");
 
     server.kill();
-    fabro_proc::sigkill_process_group(worker);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while fabro_proc::process_running(worker) {
-        assert!(Instant::now() < deadline, "the worker did not die");
-        std::thread::sleep(POLL);
+    #[cfg(unix)]
+    {
+        fabro_proc::sigkill_process_group(worker);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while fabro_proc::process_running(worker) {
+            assert!(Instant::now() < deadline, "the worker did not die");
+            std::thread::sleep(POLL);
+        }
     }
+    #[cfg(windows)]
+    assert!(fabro_proc::process_exists(worker), "recovery has a live former worker to stop");
 
     server.launch().await;
     eprintln!("server restarted");
+    #[cfg(unix)]
     let resumed = wait_for_worker(&run_id);
+    #[cfg(unix)]
     assert_ne!(resumed, worker, "a new worker was launched");
     // The resumed worker reports the pause it came back under.
     let names = wait_for_stream_count(&server, &run_id, "lifecycle:paused", 2).await;
+    #[cfg(windows)]
+    {
+        let (resumed, _) = windows_worker_signals(&server, &run_id).await;
+        assert_ne!(resumed, worker, "a new worker was launched");
+        assert!(!fabro_proc::process_exists(worker), "recovery stopped the previous worker");
+    }
     assert_eq!(count_of(&names, "run.paused"), 1, "{names:?}");
     tokio::time::sleep(HOLD).await;
+    #[cfg(unix)]
     assert!(
         !marker.exists(),
         "b was admitted while the resumed run was paused"
     );
+    #[cfg(windows)]
+    assert_native_stage_count(&server, &run_id, API_PAUSE_STEP_COUNT).await;
     assert_eq!(run_status(&server, &run_id).await, "paused");
     assert!(pending_control(&server, &run_id).await.is_null());
 
     unpause(&server, &run_id).await;
+    #[cfg(windows)]
+    answer_native_gates(&server, &run_id).await;
     let status = wait_for_status(&server, &run_id, &["succeeded", "failed"]).await;
     let items = settled_stream(&server, &run_id).await;
     let names = stream_names(&items);
@@ -1079,6 +1352,7 @@ async fn a_run_paused_before_a_crash_resumes_paused() {
         "stream: {names:?}\nserver stderr:\n{}",
         server.stderr_text()
     );
+    #[cfg(unix)]
     assert!(marker.exists(), "b ran after the unpause");
     assert_petri_succeeded(&server, &run_id).await;
     assert_eq!(count_of(&names, "run.paused"), 1, "{names:?}");
@@ -1094,7 +1368,7 @@ async fn a_run_paused_before_a_crash_resumes_paused() {
         .iter()
         .enumerate()
         .filter(|(_, name)| *name == "step.started")
-        .nth(2)
+        .nth(API_PAUSE_STEP_COUNT)
         .map(|(index, _)| index)
         .expect("b started");
     assert!(

@@ -782,22 +782,17 @@ const WORKER_STOP_PATIENCE: Duration = Duration::from_secs(10);
 /// worker's exit. `Err` when it is still held after
 /// [`WORKER_STOP_PATIENCE`].
 pub(crate) async fn stop_previous_worker(state: &AppState, run_id: RunId) -> anyhow::Result<()> {
-    #[cfg(unix)]
-    {
-        let path = run_scratch(state, run_id).worker_lock_path();
-        let stopped = fabro_proc::stop_lock_holder(&path, WORKER_STOP_PATIENCE)
-            .await
-            .with_context(|| format!("stopping the run's previous worker ({})", path.display()))?;
-        if let Some(pid) = stopped {
-            warn!(
-                run_id = %run_id,
-                pid,
-                "the run's previous worker was still running; stopped it before ending its lease"
-            );
-        }
+    let path = run_scratch(state, run_id).worker_lock_path();
+    let stopped = fabro_proc::stop_lock_holder(&path, WORKER_STOP_PATIENCE)
+        .await
+        .with_context(|| format!("stopping the run's previous worker ({})", path.display()))?;
+    if let Some(pid) = stopped {
+        warn!(
+            run_id = %run_id,
+            pid,
+            "the run's previous worker was still running; stopped it before ending its lease"
+        );
     }
-    #[cfg(not(unix))]
-    let _ = (state, run_id);
     Ok(())
 }
 

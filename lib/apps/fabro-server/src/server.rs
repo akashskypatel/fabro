@@ -3893,14 +3893,69 @@ fn status_after_worker_exit(live: RunStatus, stored: RunStatus, exit_success: bo
 async fn drain_worker_stderr(
     run_id: RunId,
     stderr: std::pin::Pin<Box<dyn AsyncRead + Send + 'static>>,
+    #[cfg(windows)] redactions: crate::worker_runtime::WorkerStderrRedactions,
 ) -> anyhow::Result<()> {
-    let mut lines = BufReader::new(stderr).lines();
-
-    while let Some(line) = lines.next_line().await? {
-        tracing::warn!(run_id = %run_id, "Worker stderr: {line}");
+    #[cfg(windows)]
+    {
+        drain_windows_worker_stderr(stderr, redactions, |line| {
+            tracing::warn!(run_id = %run_id, "Worker stderr: {line}");
+        })
+        .await
     }
+    #[cfg(unix)]
+    {
+        let mut lines = BufReader::new(stderr).lines();
+        while let Some(line) = lines.next_line().await? {
+            tracing::warn!(run_id = %run_id, "Worker stderr: {line}");
+        }
+        Ok(())
+    }
+}
 
+#[cfg(windows)]
+async fn drain_windows_worker_stderr(
+    stderr: impl AsyncRead + Unpin,
+    redactions: crate::worker_runtime::WorkerStderrRedactions,
+    mut emit: impl FnMut(&str),
+) -> anyhow::Result<()> {
+    let mut reader = BufReader::new(stderr);
+    if redactions.skip_partial_startup_line {
+        // The startup logger omitted the prefix of this incomplete line.
+        loop {
+            let buffer = reader.fill_buf().await?;
+            let newline = buffer.iter().position(|&byte| byte == b'\n');
+            let count = newline.map_or(buffer.len(), |index| index + 1);
+            reader.consume(count);
+            if newline.is_some() || count == 0 {
+                break;
+            }
+        }
+    }
+    let mut lines = reader.lines();
+    while let Some(line) = lines.next_line().await? {
+        emit(&redactions.redact(&line));
+    }
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+#[tokio::test]
+async fn windows_worker_stderr_handoff_discards_split_line_and_redacts_complete_pem_line() {
+    let mut redactions = crate::worker_runtime::WorkerStderrRedactions::new(
+        "",
+        Some("-----BEGIN PRIVATE KEY-----\nfirst-private-fragment\nsecond-private-fragment\n-----END PRIVATE KEY-----"),
+    );
+    redactions.skip_partial_startup_line = true;
+    let stderr = std::io::Cursor::new(b"private-fragment\r\nintact worker line\r\nsecond-private-fragment");
+    let mut lines = Vec::new();
+    timeout(
+        Duration::from_secs(1),
+        drain_windows_worker_stderr(stderr, redactions, |line| lines.push(line.to_owned())),
+    )
+    .await
+    .expect("stderr drain ends at EOF")
+    .expect("stderr reads cleanly");
+    assert_eq!(lines, ["intact worker line", "REDACTED"]);
 }
 
 async fn fail_worker_launch(state: &Arc<AppState>, run_id: RunId, err: anyhow::Error) {
@@ -4387,7 +4442,12 @@ async fn execute_run_subprocess(state: Arc<AppState>, run_id: RunId) {
         }
     }
 
-    let stderr_task = tokio::spawn(drain_worker_stderr(run_id, started_worker.stderr));
+    let stderr_task = tokio::spawn(drain_worker_stderr(
+        run_id,
+        started_worker.stderr,
+        #[cfg(windows)]
+        started_worker.stderr_redactions,
+    ));
 
     let worker_exit = match started_worker.wait.await {
         Ok(exit) => exit,

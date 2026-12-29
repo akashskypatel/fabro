@@ -124,6 +124,8 @@ pub(super) struct PetriWorker<'a> {
     /// lookup of the worker's environment.
     pub(super) fabro_home:   Option<PathBuf>,
     pub(super) worker_token: &'a str,
+    #[cfg(windows)]
+    pub(super) signals:      Arc<fabro_proc::win32::WorkerSignals>,
 }
 
 /// Execute the run to its end. `Ok` when the record says it succeeded;
@@ -148,7 +150,14 @@ pub(super) async fn execute(worker: PetriWorker<'_>) -> Result<()> {
 
     let cancel_token = CancellationToken::new();
     let controls = RunControls::new();
+    #[cfg(unix)]
     runner::install_signal_handlers(cancel_token.clone(), controls.clone())?;
+    #[cfg(windows)]
+    let _signal_handler = runner::install_worker_events(
+        Arc::clone(&worker.signals),
+        cancel_token.clone(),
+        controls.clone(),
+    );
     let interviewer = Arc::new(ControlInterviewer::new());
     // Fabro's own records of the run, over the client.
     let records: Arc<dyn PlatformRecords> =

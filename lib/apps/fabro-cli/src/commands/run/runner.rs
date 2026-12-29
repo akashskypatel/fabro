@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use fabro_client::ServerTarget;
-#[cfg(unix)]
 use fabro_config::RunScratch;
 use fabro_config::Storage;
 use fabro_db::Database;
@@ -25,7 +24,6 @@ use futures::{SinkExt, StreamExt};
 use jsonwebtoken::dangerous::insecure_decode;
 #[cfg(unix)]
 use nix::unistd;
-#[cfg(unix)]
 use tokio::fs;
 #[cfg(test)]
 use tokio::io::DuplexStream;
@@ -72,8 +70,13 @@ pub(crate) async fn execute(
     set_worker_title(&run_id, initial_worker_title_phase(mode));
     // Held until this process exits: while it is, the server ends no lease
     // of this run from outside.
-    #[cfg(unix)]
     let _running = hold_worker_lock(&run_dir, &run_id).await?;
+    #[cfg(windows)]
+    let signals = fabro_proc::win32::WorkerSignals::create(
+        &RunScratch::new(&run_dir).worker_lock_path(),
+    )
+    .await
+    .context("creating Windows worker control events")?;
 
     let target = server.parse::<ServerTarget>()?;
     let client = server_client::connect_server_target_with_bearer(&target, worker_token).await?;
@@ -98,6 +101,8 @@ pub(crate) async fn execute(
         mode,
         fabro_home,
         worker_token,
+        #[cfg(windows)]
+        signals: Arc::new(signals),
     }))
     .await
 }
@@ -108,7 +113,6 @@ pub(crate) async fn execute(
 /// held it is gone: a worker that outlived a server crash is stopped
 /// before its run resumes. Another process holding the lock is a worker of
 /// the same run still running, and this one does not start beside it.
-#[cfg(unix)]
 async fn hold_worker_lock(run_dir: &Path, run_id: &RunId) -> Result<fabro_proc::ProcessLock> {
     fs::create_dir_all(run_dir)
         .await
@@ -812,11 +816,11 @@ fn worker_title(run_id: &RunId, phase: WorkerTitlePhase) -> String {
 /// `SIGTERM` and `SIGINT` cancel the run, the way the server's cancel does;
 /// `SIGUSR1` pauses it and `SIGUSR2` unpauses it, the way the server's pause
 /// and unpause do, through the run's controls.
+#[cfg(unix)]
 pub(super) fn install_signal_handlers(
     cancel_token: CancellationToken,
     controls: RunControls,
 ) -> Result<()> {
-    #[cfg(unix)]
     {
         let mut terminate = signal(SignalKind::terminate())?;
         let terminate_cancel = cancel_token.clone();
@@ -850,12 +854,40 @@ pub(super) fn install_signal_handlers(
             }
         });
     }
-    #[cfg(not(unix))]
-    {
-        let _ = (cancel_token, controls);
-    }
-
     Ok(())
+}
+
+#[cfg(windows)]
+pub(super) fn install_worker_events(
+    events: Arc<fabro_proc::win32::WorkerSignals>,
+    cancel_token: CancellationToken,
+    controls: RunControls,
+) -> tokio_util::sync::DropGuard {
+    use fabro_proc::win32::WorkerSignal;
+
+    let done = CancellationToken::new();
+    let listener_done = done.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = listener_done.cancelled() => return,
+                () = cancel_token.cancelled() => return,
+                signal = events.recv() => match signal {
+                    Ok(WorkerSignal::Stop) => cancel_token.cancel(),
+                    Ok(WorkerSignal::Pause) => {
+                        controls.pause();
+                    }
+                    Ok(WorkerSignal::Unpause) => controls.unpause().await,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "Worker control event wait failed");
+                        cancel_token.cancel();
+                        return;
+                    }
+                },
+            }
+        }
+    });
+    done.drop_guard()
 }
 
 #[cfg(test)]

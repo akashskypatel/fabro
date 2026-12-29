@@ -84,7 +84,10 @@ impl RunningServer {
         secrets: &[(&str, &str)],
         env: &[(&str, &str)],
     ) -> Self {
+        #[cfg(unix)]
         let home_root = tempfile::tempdir_in("/tmp").expect("home tempdir");
+        #[cfg(windows)]
+        let home_root = tempfile::tempdir().expect("home tempdir");
         let storage_root = isolated_storage_dir();
         let storage_dir = storage_root.path().join("storage");
         let config_path = home_root.path().join("settings.toml");
