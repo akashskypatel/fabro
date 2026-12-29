@@ -2544,6 +2544,7 @@ impl TwinToolCall {
 }
 
 static TWIN_OPENAI: OnceCell<TwinOpenAi> = OnceCell::const_new();
+static TWIN_OPENAI_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
 /// Returns a shared twin-openai server, starting it on first call.
 #[allow(
@@ -2553,41 +2554,56 @@ static TWIN_OPENAI: OnceCell<TwinOpenAi> = OnceCell::const_new();
 pub async fn twin_openai() -> &'static TwinOpenAi {
     TWIN_OPENAI
         .get_or_init(|| async {
-            let listener = TokioTcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("bind twin-openai");
-            let addr = listener.local_addr().expect("local addr");
-            let base_url = format!("http://127.0.0.1:{}/v1", addr.port());
-
-            let config = TwinConfig {
-                bind_addr: addr,
-                require_auth: true,
-                enable_admin: true,
-                ..TwinConfig::from_lookup(&|_| None).expect("twin-openai defaults should load")
-            };
-            let app =
-                twin_openai::build_app_with_config(config).expect("twin-openai app should build");
-
-            tokio::spawn(async move {
-                axum::serve(listener, app).await.expect("twin-openai serve");
+            // The cached server must outlive the runtime of the first test
+            // that requests it. Keep its listener and tasks on a dedicated
+            // runtime for the lifetime of the test process.
+            let runtime = TWIN_OPENAI_RUNTIME.get_or_init(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()
+                    .expect("build twin-openai runtime")
             });
+            runtime
+                .spawn(async {
+                    let listener = TokioTcpListener::bind("127.0.0.1:0")
+                        .await
+                        .expect("bind twin-openai");
+                    let addr = listener.local_addr().expect("local addr");
+                    let base_url = format!("http://127.0.0.1:{}/v1", addr.port());
 
-            // Wait for server readiness
-            let client = test_http_client();
-            let healthz_url = format!("http://127.0.0.1:{}/healthz", addr.port());
-            for _ in 0..50 {
-                let response =
-                    time::timeout(Duration::from_millis(250), client.get(&healthz_url).send())
-                        .await;
-                if let Ok(Ok(resp)) = response {
-                    let status = resp.status();
-                    if status == fabro_http::StatusCode::OK {
-                        return TwinOpenAi { base_url };
+                    let config = TwinConfig {
+                        bind_addr: addr,
+                        require_auth: true,
+                        enable_admin: true,
+                        ..TwinConfig::from_lookup(&|_| None).expect("twin-openai defaults should load")
+                    };
+                    let app =
+                        twin_openai::build_app_with_config(config).expect("twin-openai app should build");
+
+                    tokio::spawn(async move {
+                        axum::serve(listener, app).await.expect("twin-openai serve");
+                    });
+
+                    // Wait for server readiness
+                    let client = test_http_client();
+                    let healthz_url = format!("http://127.0.0.1:{}/healthz", addr.port());
+                    for _ in 0..50 {
+                        let response =
+                            time::timeout(Duration::from_millis(250), client.get(&healthz_url).send())
+                                .await;
+                        if let Ok(Ok(resp)) = response {
+                            let status = resp.status();
+                            if status == fabro_http::StatusCode::OK {
+                                return TwinOpenAi { base_url };
+                            }
+                        }
+                        time::sleep(std::time::Duration::from_millis(10)).await;
                     }
-                }
-                time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            panic!("twin-openai failed to become ready");
+                    panic!("twin-openai failed to become ready");
+                })
+                .await
+                .expect("twin-openai startup task failed")
         })
         .await
 }
@@ -2618,6 +2634,30 @@ macro_rules! e2e_openai {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_twin_survives_successive_test_runtimes() {
+        let first = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("first test runtime should build");
+        let first_url = first.block_on(async {
+            let twin = twin_openai().await;
+            twin.reset_namespace("successive-runtime-first").await;
+            twin.base_url.clone()
+        });
+        drop(first);
+
+        let second = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("second test runtime should build");
+        second.block_on(async {
+            let twin = twin_openai().await;
+            assert_eq!(twin.base_url, first_url);
+            twin.reset_namespace("successive-runtime-second").await;
+        });
+    }
 
     #[test]
     fn twin_admin_url_removes_v1_suffix() {
