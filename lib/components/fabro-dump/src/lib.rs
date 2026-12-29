@@ -293,7 +293,7 @@ impl RunDumpEntry {
 
     fn text_path(path: &Path, contents: String) -> Self {
         Self {
-            path:     path_to_string(path),
+            path:     portable_entry_path(path),
             contents: RunDumpContents::Text(contents),
         }
     }
@@ -307,7 +307,7 @@ impl RunDumpEntry {
 
     fn json_path(path: &Path, contents: serde_json::Value) -> Self {
         Self {
-            path:     path_to_string(path),
+            path:     portable_entry_path(path),
             contents: RunDumpContents::Json(contents),
         }
     }
@@ -321,7 +321,7 @@ impl RunDumpEntry {
 
     fn bytes_path(path: &Path, contents: Vec<u8>) -> Self {
         Self {
-            path:     path_to_string(path),
+            path:     portable_entry_path(path),
             contents: RunDumpContents::Bytes(contents),
         }
     }
@@ -362,8 +362,14 @@ where
     Ok(())
 }
 
-fn path_to_string(path: &Path) -> String {
-    path.to_string_lossy().into_owned()
+fn portable_entry_path(path: &Path) -> String {
+    // Dump entries are also Git tree paths, so store '/' on every platform.
+    let path = path.to_string_lossy();
+    if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.into_owned()
+    }
 }
 
 fn validate_single_path_segment(kind: &str, value: &str) -> Result<PathBuf> {
