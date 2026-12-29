@@ -1108,6 +1108,7 @@ mod tests {
             Some(BranchPoint { base_sha: None }),
             "the first commit created the run branch in a fresh repository"
         );
+        isolate_user_attributes(&workspaces, workspace, &path).await;
         let again = workspaces
             .commit(
                 &workspaces.host(workspace),
@@ -1193,6 +1194,23 @@ mod tests {
         assert!(!dir.path().join("snapshots").exists());
     }
 
+    async fn isolate_user_attributes(workspaces: &RunWorkspaces, workspace: &str, path: &Path) {
+        // A user's global `* text=auto` can trigger CRLF conversion even
+        // when the checkpoint command pins core.autocrlf=false.
+        fs::write(path.join(".git/fabro-test-attributes"), "")
+            .await
+            .expect("empty fixture attributes");
+        workspaces
+            .git(&workspaces.host(workspace), "config", &[
+                "config",
+                "--local",
+                "core.attributesFile",
+                ".git/fabro-test-attributes",
+            ])
+            .await
+            .expect("isolate the fixture from global attributes");
+    }
+
     #[tokio::test]
     async fn a_restore_keeps_the_committed_bytes_when_the_host_wants_crlf() {
         // The host's Git line-ending setting must not decide what a restored run
@@ -1228,6 +1246,7 @@ mod tests {
             .await
             .expect("the commit");
 
+        isolate_user_attributes(&workspaces, workspace, &path).await;
         let config = path.join(".git").join("config");
         let existing = fs::read_to_string(&config).await.expect("the config");
         fs::write(&config, format!("{existing}\n[core]\n\tautocrlf = true\n"))
@@ -1247,6 +1266,36 @@ mod tests {
                 .expect("the file"),
             "one\n",
             "the restore reproduces the committed bytes, not the host's line-ending preference"
+        );
+
+        fs::write(path.join(".gitattributes"), "out.txt text eol=crlf\n")
+            .await
+            .expect("repository attributes");
+        let authored = workspaces
+            .commit(
+                &workspaces.host(workspace),
+                workspace,
+                CheckpointKey {
+                    execution: 0,
+                    firing:    3,
+                    attempt:   1,
+                },
+                "build",
+                "success",
+            )
+            .await
+            .expect("commit the repository's line-ending rule");
+        fs::write(path.join("out.txt"), "two\n")
+            .await
+            .expect("a change");
+        workspaces
+            .reset(&workspaces.host(workspace), &authored.sha)
+            .await
+            .expect("restore with the repository rule");
+        assert_eq!(
+            fs::read(path.join("out.txt")).await.expect("file bytes"),
+            b"one\r\n",
+            "the repository's explicit CRLF rule still applies"
         );
     }
 
