@@ -1,0 +1,346 @@
+From 3f634f3ba32e4f7cd7d304a63b694a8be8d4401b Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Mon, 28 Dec 2026 22:37:49 -0800
+Subject: [PATCH] Exercise Windows descendant cleanup after leader exit and
+ failed output sinks
+
+---
+ .../sandbox-driver-host/tests/exec_drain.rs   |   9 +-
+ .../tests/support/descendant_drain.rs         | 286 ++++++++++++++++++
+ 2 files changed, 294 insertions(+), 1 deletion(-)
+ create mode 100644 crates/sandbox-driver-host/tests/support/descendant_drain.rs
+
+diff --git a/crates/sandbox-driver-host/tests/exec_drain.rs b/crates/sandbox-driver-host/tests/exec_drain.rs
+index 286fe59..de6394d 100644
+--- a/crates/sandbox-driver-host/tests/exec_drain.rs
++++ b/crates/sandbox-driver-host/tests/exec_drain.rs
+@@ -4,8 +4,10 @@ use std::future;
+ use std::sync::Arc;
+ use std::time::Duration;
+
++#[cfg(not(windows))]
++use sandbox_driver::ExecSpec;
+ use sandbox_driver::{
+-    Error, ExecControls, ExecSpec, SandboxProvider, SandboxSource, SandboxSpec, Termination,
++    Error, ExecControls, SandboxProvider, SandboxSource, SandboxSpec, Termination,
+ };
+ use sandbox_driver_host::HostProvider;
+ use tokio::sync::{Barrier, Notify};
+@@ -16,6 +18,9 @@ use tokio_util::sync::CancellationToken;
+ #[cfg(windows)]
+ #[path = "support/native_exec.rs"]
+ mod native_exec;
++#[cfg(windows)]
++#[path = "support/descendant_drain.rs"]
++mod descendant_drain;
+
+ #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+ async fn concurrent_sandboxes_do_not_keep_each_others_output_open() {
+@@ -157,6 +162,7 @@ async fn blocked_drain(leader_exits: bool, timeout: bool) {
+     assert!(result.stderr_capture.truncated);
+ }
+
++#[cfg(not(windows))]
+ #[tokio::test]
+ async fn term_reaches_descendants_while_an_exited_leaders_output_drains() {
+     let sandbox = HostProvider::new()
+@@ -206,6 +212,7 @@ printf 'ready\n'
+     assert!(!result.stdout_capture.truncated);
+ }
+
++#[cfg(not(windows))]
+ #[tokio::test]
+ async fn a_failed_sink_stops_descendants_without_waiting_for_the_other_stream() {
+     let sandbox = HostProvider::new()
+diff --git a/crates/sandbox-driver-host/tests/support/descendant_drain.rs b/crates/sandbox-driver-host/tests/support/descendant_drain.rs
+new file mode 100644
+index 0000000..177068c
+--- /dev/null
++++ b/crates/sandbox-driver-host/tests/support/descendant_drain.rs
+@@ -0,0 +1,286 @@
++//! Native Windows fixtures for post-exit draining.
++
++use std::cell::Cell;
++use std::io::{self, Write};
++use std::path::Path;
++use std::process::{self, Command, Stdio};
++use std::sync::Arc;
++use std::time::Duration;
++use std::{env, fs, thread};
++
++use sandbox_driver::{
++    Error, ExecControls, ExecSpec, OutputStream, SandboxProvider, SandboxSource, SandboxSpec,
++    Termination,
++};
++use sandbox_driver_host::HostProvider;
++use tokio::time;
++use tokio_util::sync::CancellationToken;
++
++const FIXTURE: &str = "descendant_drain::fixture";
++const ROLE: &str = "SANDBOX_DRIVER_DRAIN_FIXTURE_ROLE";
++const WORKSPACE: &str = "SANDBOX_DRIVER_DRAIN_FIXTURE_WORKSPACE";
++// A cold start of the integration binary can take over ten seconds on
++// Windows. Start the eight-second drain deadline only once the leader has
++// exited and the descendant is proven live with both streams inherited.
++const STARTUP: Duration = Duration::from_secs(30);
++const BOUND: Duration = Duration::from_secs(8);
++const POLL: Duration = Duration::from_millis(20);
++const MARKER: &str = "native descendant stderr ready";
++const PAYLOAD: &str = "native leader stdout payload";
++
++#[test]
++#[ignore = "subprocess helper for the Windows descendant drain tests"]
++fn fixture() {
++    match env::var(ROLE).expect("fixture role").as_str() {
++        "leader" => {
++            let workspace = env::var_os(WORKSPACE).expect("fixture workspace");
++            let workspace = Path::new(&workspace);
++            let child = Command::new(env::current_exe().expect("fixture executable"))
++                .args(["--exact", FIXTURE, "--ignored", "--nocapture"])
++                .env(ROLE, "descendant")
++                .stdin(Stdio::null())
++                .stdout(Stdio::inherit())
++                .stderr(Stdio::inherit())
++                .spawn()
++                .expect("start descendant with inherited streams");
++            let pending = workspace.join("pids.pending");
++            fs::write(&pending, format!("{} {}", process::id(), child.id()))
++                .expect("write process identities");
++            fs::rename(pending, workspace.join("pids.ready")).expect("publish process identities");
++            {
++                let mut stdout = io::stdout().lock();
++                writeln!(stdout, "{PAYLOAD}").expect("write leader payload");
++                stdout.flush().expect("flush leader payload");
++            }
++            let deadline = std::time::Instant::now() + BOUND;
++            while !workspace.join("leader.release").exists() {
++                assert!(
++                    std::time::Instant::now() < deadline,
++                    "leader release timed out"
++                );
++                thread::sleep(POLL);
++            }
++            // The descendant must outlive the leader.
++            drop(child);
++        }
++        "descendant" => {
++            let mut stderr = io::stderr().lock();
++            writeln!(stderr, "{MARKER}").expect("write descendant readiness");
++            stderr.flush().expect("flush descendant readiness");
++            thread::sleep(Duration::from_secs(20));
++        }
++        _ => panic!("unexpected fixture role"),
++    }
++}
++
++#[tokio::test]
++async fn term_reaches_descendants_while_an_exited_leaders_output_drains() {
++    run_case(false).await;
++}
++
++#[tokio::test]
++async fn a_failed_sink_stops_descendants_without_waiting_for_the_other_stream() {
++    run_case(true).await;
++}
++
++async fn run_case(fail_sink: bool) {
++    let sandbox = HostProvider::new()
++        .create(&SandboxSpec::new(SandboxSource::HostDirectory), None)
++        .await
++        .expect("temporary host sandbox");
++    let workspace = Path::new(sandbox.working_directory());
++    let term = CancellationToken::new();
++    let fail = CancellationToken::new();
++    let stdout_seen = CancellationToken::new();
++    let stderr_seen = CancellationToken::new();
++    let stdout = Arc::new(std::sync::Mutex::new(Vec::new()));
++    let stderr = Arc::new(std::sync::Mutex::new(Vec::new()));
++    let controls = ExecControls {
++        term: Some(term.clone()),
++        sink: Some(Arc::new({
++            let fail = fail.clone();
++            let stdout_seen = stdout_seen.clone();
++            let stderr_seen = stderr_seen.clone();
++            let stdout = stdout.clone();
++            let stderr = stderr.clone();
++            move |stream, chunk| {
++                let fail = fail.clone();
++                let payload_seen = if stream == OutputStream::Stdout {
++                    let mut stdout = stdout.lock().expect("stdout payload buffer");
++                    stdout.extend_from_slice(&chunk);
++                    let seen = stdout
++                        .windows(PAYLOAD.len())
++                        .any(|bytes| bytes == PAYLOAD.as_bytes());
++                    if seen {
++                        stdout_seen.cancel();
++                    }
++                    seen
++                } else {
++                    let mut stderr = stderr.lock().expect("stderr marker buffer");
++                    stderr.extend_from_slice(&chunk);
++                    if stderr
++                        .windows(MARKER.len())
++                        .any(|bytes| bytes == MARKER.as_bytes())
++                    {
++                        stderr_seen.cancel();
++                    }
++                    false
++                };
++                Box::pin(async move {
++                    if fail_sink && payload_seen {
++                        fail.cancelled().await;
++                        return Err(Error::invalid_spec("test_sink", "the consumer failed"));
++                    }
++                    Ok(())
++                })
++            }
++        })),
++        ..ExecControls::buffered()
++    };
++    let spec = ExecSpec::new(
++        env::current_exe()
++            .expect("fixture executable")
++            .to_string_lossy(),
++    )
++    .args(["--exact", FIXTURE, "--ignored", "--nocapture"])
++    .env_var(ROLE, "leader")
++    .env_var(WORKSPACE, sandbox.working_directory())
++    .no_timeout();
++    let exec = sandbox.exec();
++    let stage = Cell::new("waiting for process identities");
++    let outcome = async {
++        let run = exec.run_streaming(&spec, controls);
++        tokio::pin!(run);
++        let ready = async {
++            let [leader, descendant] = observe_fixture(workspace).await?;
++            stage.set("waiting for stdout payload");
++            stdout_seen.cancelled().await;
++            stage.set("waiting for descendant stderr marker");
++            stderr_seen.cancelled().await;
++            tokio::fs::write(workspace.join("leader.release"), []).await?;
++            stage.set("waiting for leader exit");
++            leader.wait().await?;
++            if descendant.exited()? {
++                return Err(io::Error::other("descendant exited before the drain control"));
++            }
++            Ok::<_, io::Error>(descendant)
++        };
++        // Either side can fail before the barrier. Do not leave the other
++        // side waiting for a release that can no longer happen.
++        let descendant = tokio::select! {
++            () = time::sleep(STARTUP) => return Err(io::Error::new(io::ErrorKind::TimedOut, stage.get())),
++            observed = ready => observed?,
++            result = &mut run => {
++                let output = result.map_err(io::Error::other)?;
++                return Err(io::Error::other(format!(
++                    "fixture ended while {}: {:?}, stderr: {}",
++                    stage.get(), output.result.termination, output.result.stderr_lossy()
++                )));
++            }
++        };
++        let drain = async {
++            if fail_sink {
++                fail.cancel();
++            } else {
++                term.cancel();
++            }
++            stage.set("waiting for exec to return after drain control");
++            let result = run.await;
++            stage.set("waiting for descendant exit");
++            // Observe exit before delete, which would otherwise fence the
++            // tree and mask a regression in the exec control.
++            descendant.wait().await?;
++            Ok::<_, io::Error>(result)
++        };
++        time::timeout(BOUND, drain)
++            .await
++            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, stage.get()))?
++    }
++    .await;
++    let cleanup = time::timeout(BOUND, sandbox.delete())
++        .await
++        .expect("sandbox cleanup timed out");
++
++    let result = outcome
++        .unwrap_or_else(|error| panic!("{}: {error}; cleanup: {cleanup:?}", stage.get()))
++        .expect("exec result");
++    cleanup.expect("cleanup");
++    assert_eq!(result.result.termination, Termination::Cancelled);
++    assert_eq!(result.stdout_capture.truncated, fail_sink);
++    assert_eq!(result.stderr_capture.truncated, fail_sink);
++    assert!(result.result.stdout_lossy().contains(PAYLOAD));
++    assert!(result.result.stderr_lossy().contains(MARKER));
++}
++
++async fn observe_fixture(workspace: &Path) -> io::Result<[observation::Process; 2]> {
++    let path = workspace.join("pids.ready");
++    let pids = loop {
++        match tokio::fs::read_to_string(&path).await {
++            Ok(pids) => break pids,
++            Err(error) if error.kind() == io::ErrorKind::NotFound => time::sleep(POLL).await,
++            Err(error) => return Err(error),
++        }
++    };
++    let mut ids = pids.split_whitespace();
++    let mut observe = || {
++        let pid = ids
++            .next()
++            .and_then(|pid| pid.parse().ok())
++            .ok_or_else(|| io::Error::other("missing fixture PID"))?;
++        observation::Process::open(pid)
++    };
++    let leader = observe()?;
++    let descendant = observe()?;
++    if leader.exited()? || descendant.exited()? {
++        return Err(io::Error::other(
++            "fixture was no longer live at the readiness barrier",
++        ));
++    }
++    Ok([leader, descendant])
++}
++
++#[allow(
++    unsafe_code,
++    reason = "test-only Win32 process observation through owned handles"
++)]
++mod observation {
++    use std::io;
++    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
++
++    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
++    use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
++    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
++
++    use super::{POLL, time};
++
++    pub(super) struct Process(OwnedHandle);
++
++    impl Process {
++        pub(super) fn open(pid: u32) -> io::Result<Self> {
++            // SAFETY: requesting wait access only. The fixture stays live
++            // at the readiness barrier while the test opens its handle.
++            let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
++            if handle.is_null() {
++                return Err(io::Error::last_os_error());
++            }
++            // SAFETY: a successful OpenProcess transfers one owned handle.
++            Ok(Self(unsafe { OwnedHandle::from_raw_handle(handle) }))
++        }
++
++        pub(super) fn exited(&self) -> io::Result<bool> {
++            // SAFETY: the handle is owned and was opened for synchronization.
++            match unsafe { WaitForSingleObject(self.0.as_raw_handle(), 0) } {
++                WAIT_OBJECT_0 => Ok(true),
++                WAIT_TIMEOUT => Ok(false),
++                _ => Err(io::Error::last_os_error()),
++            }
++        }
++
++        pub(super) async fn wait(&self) -> io::Result<()> {
++            while !self.exited()? {
++                time::sleep(POLL).await;
++            }
++            Ok(())
++        }
++    }
++}
