@@ -432,12 +432,12 @@ fn server_dispatched_worker_does_not_inherit_parent_secret_env() {
             r#"_version = 1
 
 [server.storage]
-root = "{}"
+root = {}
 
 [server.auth]
 methods = ["dev-token"]
 "#,
-            storage_dir.display()
+            toml::Value::String(storage_dir.to_str().unwrap().to_owned())
         ),
     )
     .expect("writing leak-probe server settings");

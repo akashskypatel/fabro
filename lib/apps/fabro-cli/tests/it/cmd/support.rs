@@ -831,6 +831,7 @@ pub(crate) fn server_endpoint(storage_dir: &Path) -> Option<(fabro_http::HttpCli
         );
     }
     match daemon.bind {
+        #[cfg(unix)]
         Bind::Unix(path) if path.exists() => Some((
             fabro_http::HttpClientBuilder::new()
                 .unix_socket(path)

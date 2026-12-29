@@ -645,7 +645,7 @@ async fn github_non_interactive_token_reconfigures_existing_app_install() {
 _version = 1
 
 [server.storage]
-root = "{}"
+root = {}
 
 [server.auth]
 methods = ["dev-token", "github"]
@@ -662,7 +662,7 @@ client_id = "client-id"
 [project.metadata]
 mode = "keep-me"
 "#,
-            storage_dir.display()
+            toml::Value::String(storage_dir.to_str().unwrap().to_owned())
         ),
     );
 
@@ -856,7 +856,7 @@ fn write_http_install_settings(
 _version = 1
 
 [server.storage]
-root = "{}"
+root = {}
 
 [server.api]
 url = "{}/api/v1"
@@ -879,7 +879,7 @@ url = "{}"
 [project.metadata]
 mode = "{}"
 "#,
-            storage_dir.display(),
+            toml::Value::String(storage_dir.to_str().unwrap().to_owned()),
             web_url,
             web_url,
             address,
@@ -903,7 +903,7 @@ fn write_unix_install_settings(
 _version = 1
 
 [server.storage]
-root = "{}"
+root = {}
 
 [server.api]
 url = "{}/api/v1"
@@ -917,20 +917,20 @@ methods = ["dev-token"]
 
 [server.listen]
 type = "unix"
-path = "{}"
+path = {}
 
 [cli.target]
 type = "unix"
-path = "{}"
+path = {}
 
 [project.metadata]
 mode = "{}"
 "#,
-            storage_dir.display(),
+            toml::Value::String(storage_dir.to_str().unwrap().to_owned()),
             web_url,
             web_url,
-            socket_path.display(),
-            socket_path.display(),
+            toml::Value::String(socket_path.to_str().unwrap().to_owned()),
+            toml::Value::String(socket_path.to_str().unwrap().to_owned()),
             metadata_mode
         ),
     );

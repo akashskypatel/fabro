@@ -237,7 +237,7 @@ _version = 1
 methods = ["dev-token"]
 
 [server.storage]
-root = "{}"
+root = {}
 
 [run.execution]
 approval = "auto"
@@ -245,7 +245,7 @@ approval = "auto"
 [run.checkpoint]
 exclude_globs = ["cli-cache/**"]
 "#,
-            storage_dir.display()
+            toml::Value::String(storage_dir.to_str().unwrap().to_owned())
         ),
     );
 

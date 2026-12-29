@@ -3480,9 +3480,9 @@ _version = 1
 methods = ["dev-token"]
 
 [server.storage]
-root = "{}"
+root = {}
 "#,
-            dir.path().display()
+            toml::Value::String(dir.path().to_str().unwrap().to_owned())
         ))
         .unwrap();
 

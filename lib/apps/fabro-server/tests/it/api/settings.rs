@@ -7,7 +7,9 @@ use crate::helpers::{response_json, settings_from_toml};
 
 #[tokio::test]
 async fn retrieve_server_settings_returns_dense_server_settings_from_app_state() {
-    let settings = settings_from_toml(
+    let storage = tempfile::tempdir().unwrap();
+    let root = storage.path().to_str().unwrap();
+    let settings = settings_from_toml(&format!(
         r#"
 _version = 1
 
@@ -16,7 +18,7 @@ type = "tcp"
 address = "127.0.0.1:32276"
 
 [server.storage]
-root = "/srv/fabro"
+root = {}
 
 [server.scheduler]
 max_concurrent_runs = 9
@@ -35,7 +37,8 @@ client_id = "Iv1.abcdef"
 [server.integrations.github.webhooks]
 strategy = "tailscale_funnel"
 "#,
-    );
+        toml::Value::String(root.to_owned())
+    ));
     let app = fabro_server::test_support::build_test_router(
         test_app_state_with_runtime_settings_and_options(
             settings.server_settings,
@@ -59,7 +62,7 @@ strategy = "tailscale_funnel"
 
     assert_eq!(body["server"]["listen"]["type"], "tcp");
     assert_eq!(body["server"]["listen"]["address"], "127.0.0.1:32276");
-    assert_eq!(body["server"]["storage"]["root"], "/srv/fabro");
+    assert_eq!(body["server"]["storage"]["root"], root);
     assert_eq!(body["server"]["scheduler"]["max_concurrent_runs"], 9);
     assert_eq!(body["server"]["auth"]["methods"][0], "dev-token");
     assert_eq!(body["server"]["auth"]["methods"][1], "github");

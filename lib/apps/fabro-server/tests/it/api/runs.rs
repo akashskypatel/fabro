@@ -284,7 +284,7 @@ methods = ["dev-token", "github"]
 allowed_usernames = ["alice"]
 
 [server.storage]
-root = "{}"
+root = {}
 
 [server.scheduler]
 max_concurrent_runs = 9
@@ -294,7 +294,7 @@ app_id = "{{{{ env.GITHUB_APP_ID }}}}"
 client_id = "Iv1.github"
 slug = "fabro-app"
 "#,
-        storage_dir.path().display()
+        toml::Value::String(storage_dir.path().to_str().unwrap().to_owned())
     ));
 
     let app =

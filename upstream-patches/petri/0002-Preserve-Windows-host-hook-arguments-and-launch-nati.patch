@@ -1,0 +1,203 @@
+From c6b51a18e1e9b3c9d55b1578d2353957b0c43219 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Mon, 28 Dec 2026 17:48:33 -0800
+Subject: [PATCH] Preserve Windows host hook arguments and launch native
+ commands without sh
+
+---
+ crates/attractor/frontend/src/hooks.rs        |  8 +++-
+ crates/attractor/steps/src/hooks/executors.rs | 48 +++++++++++++++++--
+ crates/attractor/steps/src/hooks/mod.rs       |  1 +
+ crates/attractor/steps/tests/host_tools.rs    |  1 +
+ crates/attractor/steps/tests/subagents.rs     |  1 +
+ crates/fabro/frontend/src/hooks.rs            |  9 +++-
+ 6 files changed, 60 insertions(+), 8 deletions(-)
+
+diff --git a/crates/attractor/frontend/src/hooks.rs b/crates/attractor/frontend/src/hooks.rs
+index a5704294..ff060dcb 100644
+--- a/crates/attractor/frontend/src/hooks.rs
++++ b/crates/attractor/frontend/src/hooks.rs
+@@ -140,7 +140,13 @@ pub enum TlsMode {
+ #[serde(tag = "type", rename_all = "snake_case")]
+ pub enum HookKind {
+     /// A shell command, `sh -c` on the host or `bash -c` in the sandbox.
+-    Command { command: String },
++    Command {
++        command: String,
++        /// Preserve argv for native Windows host execution. Older definitions
++        /// and shell scripts have no argument vector.
++        #[serde(default, skip_serializing_if = "Option::is_none")]
++        argv: Option<Vec<String>>,
++    },
+     /// A POST of the event context to `url`.
+     Http {
+         url:     String,
+diff --git a/crates/attractor/steps/src/hooks/executors.rs b/crates/attractor/steps/src/hooks/executors.rs
+index 9320148a..1311410d 100644
+--- a/crates/attractor/steps/src/hooks/executors.rs
++++ b/crates/attractor/steps/src/hooks/executors.rs
+@@ -140,7 +140,7 @@ pub async fn execute(
+     http: &HttpClients,
+ ) -> Execution {
+     match &hook.kind {
+-        HookKind::Command { command } => {
++        HookKind::Command { command, .. } => {
+             Execution::of(command_hook(hook, command, context, env).await)
+         }
+         HookKind::Http { url, headers, tls } => {
+@@ -298,7 +298,7 @@ async fn sandbox_command(
+     Executed::Decided(parse_decision(code, &String::from_utf8_lossy(&stdout)))
+ }
+
+-/// On the host: `sh -c`, the context on stdin, in the workspace directory
++/// On the host: native argv on Windows, sh on Unix. Send context via stdin
+ /// when the sandbox shares the host filesystem.
+ async fn host_command(
+     hook: &HookDefinition,
+@@ -307,10 +307,48 @@ async fn host_command(
+     vars: BTreeMap<String, String>,
+     env: Option<&dyn ExecEnv>,
+ ) -> Executed {
+-    let mut process = Command::new("sh");
++    #[cfg(windows)]
++    let mut process = {
++        let HookKind::Command { argv: Some(argv), .. } = &hook.kind else {
++            return Executed::Unsupported(
++                "Windows host hooks require a command argument list instead of a shell script".into(),
++            );
++        };
++        let Some((program, args)) = argv.split_first() else {
++            return Executed::Unsupported("empty host hook command".into());
++        };
++        if argv.join(" ") != command {
++            return Executed::Unsupported("host hook arguments disagree with the command".into());
++        }
++        // Do not let a bare shell name resolve to the Windows WSL launcher.
++        let name = std::path::Path::new(program)
++            .file_stem()
++            .unwrap_or_default()
++            .to_string_lossy()
++            .to_ascii_lowercase();
++        if name == "wsl" || std::env::var_os("WSL_DISTRO_NAME").is_some()
++            || std::env::var_os("WSL_INTEROP").is_some()
++        {
++            return Executed::Unsupported(format!(
++                "host hook `{program}` was not run because it could enter WSL"
++            ));
++        }
++        if matches!(name.as_str(), "bash" | "sh") {
++            return Executed::Unsupported(format!(
++                "host hook `{program}` was not run: POSIX shells are not enabled for Windows hooks"
++            ));
++        }
++        let mut process = Command::new(program);
++        process.args(args);
++        process
++    };
++    #[cfg(not(windows))]
++    let mut process = {
++        let mut process = Command::new("sh");
++        process.arg("-c").arg(command);
++        process
++    };
+     process
+-        .arg("-c")
+-        .arg(command)
+         .envs(vars)
+         .stdin(Stdio::piped())
+         .stdout(Stdio::piped())
+diff --git a/crates/attractor/steps/src/hooks/mod.rs b/crates/attractor/steps/src/hooks/mod.rs
+index c351cdef..1c63ef89 100644
+--- a/crates/attractor/steps/src/hooks/mod.rs
++++ b/crates/attractor/steps/src/hooks/mod.rs
+@@ -1230,6 +1230,7 @@ mod tests {
+                 id:         None,
+                 event:      HookEvent::StageStart,
+                 kind:       HookKind::Command {
++                    argv: None,
+                     command: "true".into(),
+                 },
+                 matcher:    pattern.map(Into::into),
+diff --git a/crates/attractor/steps/tests/host_tools.rs b/crates/attractor/steps/tests/host_tools.rs
+index 5b2f40fb..424eb329 100644
+--- a/crates/attractor/steps/tests/host_tools.rs
++++ b/crates/attractor/steps/tests/host_tools.rs
+@@ -83,6 +83,7 @@ fn command_hook(name: &str, event: HookEvent, script: &str) -> HookDefinition {
+         id: None,
+         event,
+         kind: HookKind::Command {
++            argv: None,
+             command: script.to_owned(),
+         },
+         matcher: None,
+diff --git a/crates/attractor/steps/tests/subagents.rs b/crates/attractor/steps/tests/subagents.rs
+index 6fa14f20..1ba297ce 100644
+--- a/crates/attractor/steps/tests/subagents.rs
++++ b/crates/attractor/steps/tests/subagents.rs
+@@ -91,6 +91,7 @@ fn command_hook(name: &str, event: HookEvent, script: &str) -> HookDefinition {
+         id: None,
+         event,
+         kind: HookKind::Command {
++            argv: None,
+             command: script.to_owned(),
+         },
+         matcher: None,
+diff --git a/crates/fabro/frontend/src/hooks.rs b/crates/fabro/frontend/src/hooks.rs
+index ab8a7cec..6b126404 100644
+--- a/crates/fabro/frontend/src/hooks.rs
++++ b/crates/fabro/frontend/src/hooks.rs
+@@ -238,10 +238,12 @@ fn resolve(
+     }
+     let kind = if let Some(script) = &entry.script {
+         HookKind::Command {
++            argv: None,
+             command: script.clone(),
+         }
+     } else if let Some(command) = &entry.command {
+         HookKind::Command {
++            argv: (cfg!(windows) && entry.sandbox == Some(false)).then(|| command.clone()),
+             command: command.join(" "),
+         }
+     } else if let Some(url) = &entry.url {
+@@ -300,7 +302,7 @@ fn resolve(
+ /// the command or prompt, or the URL.
+ fn generated_name(event: HookEvent, kind: &HookKind) -> String {
+     match kind {
+-        HookKind::Command { command } => {
++        HookKind::Command { command, .. } => {
+             format!("{event}:{}", command.chars().take(20).collect::<String>())
+         }
+         HookKind::Http { url, .. } => format!("{event}:{url}"),
+@@ -400,6 +402,7 @@ max_tool_rounds = 3
+         assert_eq!(codes, Vec::<String>::new());
+         assert_eq!(hooks.len(), 5);
+         assert_eq!(hooks[0].kind, HookKind::Command {
++            argv: None,
+             command: "./check.sh".into(),
+         });
+         assert_eq!(hooks[0].timeout_ms, Some(30_000));
+@@ -412,6 +415,7 @@ max_tool_rounds = 3
+             matches!(&hooks[1].kind, HookKind::Http { tls: TlsMode::NoVerify, headers, .. } if headers["X-Env"] == "prod")
+         );
+         assert_eq!(hooks[2].kind, HookKind::Command {
++            argv: None,
+             command: "cargo fmt".into(),
+         });
+         assert_eq!(hooks[3].timeout(), Duration::from_secs(30));
+@@ -477,6 +481,7 @@ script = "a"
+             id:         id.map(Into::into),
+             event:      HookEvent::StageStart,
+             kind:       HookKind::Command {
++                argv: None,
+                 command: command.into(),
+             },
+             matcher:    None,
+@@ -493,7 +498,7 @@ script = "a"
+         let commands: Vec<&str> = merged
+             .iter()
+             .map(|h| match &h.kind {
+-                HookKind::Command { command } => command.as_str(),
++                HookKind::Command { command, .. } => command.as_str(),
+                 _ => "?",
+             })
+             .collect();

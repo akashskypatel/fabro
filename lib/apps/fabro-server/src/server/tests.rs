@@ -1353,6 +1353,8 @@ enabled = false
 /// Server settings whose `[run]` defaults carry a `sandbox = false` hook
 /// that creates `marker` when a run starts, with host processes as given.
 fn host_hook_settings(marker: &Path, host_processes: bool) -> String {
+    // Git is already required for the local workspace. Pass the marker as
+    // a separate argument so the hook needs neither a shell nor Unix touch.
     format!(
         r#"
 _version = 1
@@ -1369,7 +1371,7 @@ id = "local"
 [[run.hooks]]
 name = "marker"
 event = "run_start"
-command = ["touch", {}]
+command = ["git", "config", "--file", {}, "test.ran", "true"]
 sandbox = false
 "#,
         toml_path(marker)
@@ -1428,7 +1430,7 @@ async fn run_end(state: &AppState, run_id: RunId) -> (RunStatus, Option<String>)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_host_hook_admitted_earlier_is_refused_at_in_process_launch() {
     let dir = tempfile::tempdir().unwrap();
-    let marker = dir.path().join("hook-ran");
+    let marker = dir.path().join(if cfg!(windows) { "hook ran" } else { "hook-ran" });
     let folder = dir.path().join("workspace");
     std::fs::create_dir(&folder).unwrap();
     let enabled = host_hook_settings(&marker, true);
@@ -1472,7 +1474,7 @@ async fn a_host_hook_admitted_earlier_is_refused_at_in_process_launch() {
 #[tokio::test]
 async fn a_host_hook_admitted_earlier_is_refused_before_a_worker_starts() {
     let dir = tempfile::tempdir().unwrap();
-    let marker = dir.path().join("hook-ran");
+    let marker = dir.path().join(if cfg!(windows) { "hook ran" } else { "hook-ran" });
     let folder = dir.path().join("workspace");
     std::fs::create_dir(&folder).unwrap();
     let enabled = host_hook_settings(&marker, true);

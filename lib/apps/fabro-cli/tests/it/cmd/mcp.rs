@@ -2633,9 +2633,9 @@ fn write_mcp_server_settings(
             r#"
 [cli.target]
 type = "unix"
-path = "{}"
+path = {}
 "#,
-            path.display()
+            toml::Value::String(path.to_str().unwrap().to_owned())
         )
     });
     context.write_home(
@@ -2644,12 +2644,12 @@ path = "{}"
             r#"_version = 1
 
 [server.storage]
-root = "{}"
+root = {}
 
 [server.auth]
 methods = ["dev-token"]
 {cli_target}"#,
-            storage_dir.display()
+            toml::Value::String(storage_dir.to_str().unwrap().to_owned())
         ),
     );
 }
