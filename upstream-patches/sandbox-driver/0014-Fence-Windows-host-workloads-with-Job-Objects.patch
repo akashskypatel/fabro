@@ -1,0 +1,2203 @@
+From 2b053da7c00ee5e6501a2ec4c0faab86341e8668 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Mon, 28 Dec 2026 18:34:08 -0800
+Subject: [PATCH] Fence Windows host workloads with Job Objects
+
+---
+ crates/sandbox-driver-host/Cargo.toml         |  15 +-
+ crates/sandbox-driver-host/src/exec.rs        |  37 +-
+ crates/sandbox-driver-host/src/fence/job.rs   | 388 +++++++++++++++
+ .../src/fence/job/command.rs                  | 169 +++++++
+ .../src/fence/job/tests.rs                    | 454 ++++++++++++++++++
+ crates/sandbox-driver-host/src/fence/mod.rs   |  57 ++-
+ crates/sandbox-driver-host/src/win32.rs       | 268 ++++++++++-
+ .../sandbox-driver-host/src/win32/launch.rs   | 376 +++++++++++++++
+ .../src/win32/launch/tests.rs                 | 277 +++++++++++
+ 9 files changed, 2009 insertions(+), 32 deletions(-)
+ create mode 100644 crates/sandbox-driver-host/src/fence/job.rs
+ create mode 100644 crates/sandbox-driver-host/src/fence/job/command.rs
+ create mode 100644 crates/sandbox-driver-host/src/fence/job/tests.rs
+ create mode 100644 crates/sandbox-driver-host/src/win32/launch.rs
+ create mode 100644 crates/sandbox-driver-host/src/win32/launch/tests.rs
+
+diff --git a/crates/sandbox-driver-host/Cargo.toml b/crates/sandbox-driver-host/Cargo.toml
+index 3dc19fc..07d05ed 100644
+--- a/crates/sandbox-driver-host/Cargo.toml
++++ b/crates/sandbox-driver-host/Cargo.toml
+@@ -32,9 +32,18 @@ nix = { workspace = true, features = ["fs", "hostname"] }
+ fs2.workspace = true
+ # Direct edge (windows-sys was only transitive before). Keep 0.61 to match
+ # fabro-proc's win32 module; 0.61.2 is already in the lock, so no new version.
+-# Features are exactly what the shell guard needs: GetFinalPathNameByHandleW +
+-# CreateFileW (Storage_FileSystem) and HANDLE/CloseHandle/BOOL (Foundation).
+-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
++windows-sys = { version = "0.61", features = [
++    "Win32_Foundation",
++    "Win32_Globalization",
++    "Win32_Security",
++    "Win32_Security_Cryptography",
++    "Win32_Storage_FileSystem",
++    "Win32_System_JobObjects",
++    "Win32_System_Pipes",
++    "Win32_System_SystemInformation",
++    "Win32_System_SystemServices",
++    "Win32_System_Threading",
++] }
+
+ [dev-dependencies]
+ sandbox-driver-conformance.workspace = true
+diff --git a/crates/sandbox-driver-host/src/exec.rs b/crates/sandbox-driver-host/src/exec.rs
+index 5ccf39b..10e441d 100644
+--- a/crates/sandbox-driver-host/src/exec.rs
++++ b/crates/sandbox-driver-host/src/exec.rs
+@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
+ use std::future::Future;
+ use std::path::{Path, PathBuf};
+ use std::pin::{Pin, pin};
+-use std::process::{ExitStatus, Stdio};
++use std::process::ExitStatus;
+ use std::sync::Arc;
+ use std::sync::atomic::{AtomicU64, Ordering};
+ use std::time::{Duration, Instant};
+@@ -16,12 +16,12 @@ use sandbox_driver::{
+     stop_signal,
+ };
+ use tokio::io::{AsyncRead, AsyncReadExt};
+-use tokio::process::{ChildStderr, ChildStdout, Command};
++use tokio::process::{ChildStderr, ChildStdout};
+ use tokio::sync::watch;
+ use tokio::task::JoinHandle;
+ use tokio::{fs, time};
+
+-use crate::fence::{HostChild, ProcessGroups, exec_result};
++use crate::fence::{CommandOptions, HostChild, ProcessGroups, exec_result};
+ use crate::registry;
+
+ /// Bash sources this file at startup. Dropped from the inherited
+@@ -182,7 +182,7 @@ impl HostExec {
+         args: &[String],
+         working_dir: Option<&str>,
+         env: &BTreeMap<String, String>,
+-        stdin: Stdio,
++        pipe_stdin: bool,
+     ) -> Result<HostChild> {
+         // The child environment: inherited process env through the secret
+         // filter, base_env overlaid, then the spec env on top. Built once so
+@@ -207,16 +207,17 @@ impl HostExec {
+                 .await
+                 .map_err(|error| Error::io("recreating managed workspace", error))?;
+         }
+-        let configure = |command: &mut Command| {
+-            command.current_dir(self.resolve_dir(working_dir));
+-            command.env_clear();
+-            command.envs(&child_env);
+-            command
+-                .stdin(stdin)
+-                .stdout(Stdio::piped())
+-                .stderr(Stdio::piped());
+-        };
+-        self.groups.spawn(program, args, configure).await
++        self.groups
++            .spawn_configured(
++                program,
++                args,
++                CommandOptions {
++                    directory: &self.resolve_dir(working_dir),
++                    env: &child_env,
++                    pipe_stdin,
++                },
++            )
++            .await
+     }
+ }
+
+@@ -477,11 +478,7 @@ impl HostExec {
+                 &spec.args,
+                 spec.working_dir.as_deref(),
+                 &spec.launch_env(),
+-                if stdin_reader.is_some() {
+-                    Stdio::piped()
+-                } else {
+-                    Stdio::null()
+-                },
++                stdin_reader.is_some(),
+             )
+             .await?;
+
+@@ -600,7 +597,7 @@ impl HostExec {
+                 &spec.args,
+                 spec.working_dir.as_deref(),
+                 &spec.launch_env(),
+-                Stdio::piped(),
++                true,
+             )
+             .await?;
+         let stdin = child.stdin.take().expect("stdin was piped");
+diff --git a/crates/sandbox-driver-host/src/fence/job.rs b/crates/sandbox-driver-host/src/fence/job.rs
+new file mode 100644
+index 0000000..dc2b45f
+--- /dev/null
++++ b/crates/sandbox-driver-host/src/fence/job.rs
+@@ -0,0 +1,388 @@
++//! Windows process-tree ownership. One named, non-inheritable, kill-on-close
++//! job owns each tree from process creation. The provider stays outside it,
++//! so closing or terminating the tree job leaves the provider alive. There
++//! is no voluntary detach operation for a live workload.
++//!
++//! Each empty record file names one job. Admission, publication and stop
++//! share a lock on a separate file. This lets a fresh provider stop a tree by
++//! job identity while the original provider is still alive, and lets it
++//! remove records left behind after kill-on-close on a provider crash.
++
++use std::fs::{self as sync_fs, File, OpenOptions};
++use std::io;
++use std::path::{Path, PathBuf};
++use std::process::ExitStatus;
++use std::sync::Arc;
++use std::time::Duration;
++
++use fs2::FileExt;
++use sandbox_driver::{Error, ExecResult, ProviderError, Result, Termination};
++use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
++use tokio::sync::Mutex;
++use tokio::{fs, time};
++
++use super::CommandOptions;
++use crate::host_kind;
++use crate::win32::{self, Job, Process};
++
++mod command;
++
++const POLL: Duration = Duration::from_millis(25);
++const DRAIN: Duration = Duration::from_secs(5);
++const FENCED: &str = "fenced";
++
++pub(crate) struct ProcessGroups {
++    root: PathBuf,
++    state: Mutex<State>,
++    cleanup_on_drop: bool,
++}
++
++struct State {
++    accepting_work: bool,
++    recovered: bool,
++    jobs: Vec<(PathBuf, Arc<Job>)>,
++}
++
++impl ProcessGroups {
++    pub(crate) fn new(root: PathBuf, running: bool, cleanup_on_drop: bool) -> Self {
++        Self {
++            root,
++            state: Mutex::new(State {
++                accepting_work: running,
++                recovered: false,
++                jobs: Vec::new(),
++            }),
++            cleanup_on_drop,
++        }
++    }
++
++    pub(crate) async fn start(&self) -> Result<()> {
++        let mut state = self.state.lock().await;
++        let _lock = self.lock().await?;
++        if !state.accepting_work || self.is_fenced().await? {
++            self.drain().await?;
++            state.jobs.clear();
++            state.recovered = true;
++            match sync_fs::remove_file(self.root.join(FENCED)) {
++                Ok(()) => {}
++                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
++                Err(error) => return Err(Error::io("clearing host job fence", error)),
++            }
++        }
++        state.accepting_work = true;
++        Ok(())
++    }
++
++    pub(crate) async fn spawn_configured(
++        self: &Arc<Self>,
++        program: &str,
++        args: &[String],
++        options: CommandOptions<'_>,
++    ) -> Result<HostChild> {
++        let mut state = self.state.lock().await;
++        let _lock = self.lock().await?;
++        if !state.accepting_work || self.is_fenced().await? {
++            return Err(
++                ProviderError::new(host_kind(), "cannot execute in a stopped sandbox").into(),
++            );
++        }
++        let mut command = command::prepare(program, args, options.env)?;
++        if !state.recovered {
++            self.reclaim_recovered().await?;
++            state.recovered = true;
++        }
++        state.reclaim_completed().await?;
++        let id = win32::random_name()
++            .map_err(|error| Error::io("generating host job identity", error))?;
++        let job = Arc::new(
++            Job::create(&job_name(&id)).map_err(|error| Error::io("creating host job", error))?,
++        );
++        let record = self.records().join(id);
++        // Publish the empty job before starting the workload. This metadata
++        // operation stays synchronous under admission so cancellation cannot
++        // leave a record created by a detached filesystem task.
++        OpenOptions::new()
++            .write(true)
++            .create_new(true)
++            .open(&record)
++            .map_err(|error| Error::io("recording host job", error))?;
++        // Cancellation can leave an empty durable record. Mark recovery
++        // pending before the launch first yields.
++        state.recovered = false;
++        let child = win32::spawn(
++            &job,
++            &command.program,
++            options.directory,
++            &mut command.line,
++            &command.environment,
++            options.pipe_stdin,
++        ).await;
++        let child = match child {
++            Ok(child) => child,
++            Err(error) => {
++                // The native launch guard requests termination before
++                // returning an error. Keep the record until the kernel
++                // confirms the job is empty. On cancellation or timeout the
++                // last owning handle closes and the next admission sweeps
++                // the retained record.
++                if matches!(time::timeout(DRAIN, wait_empty(&job)).await, Ok(Ok(()))) {
++                    match remove_if_present(&record).await {
++                        Ok(()) => state.recovered = true,
++                        Err(error) => tracing::warn!(%error, "removing failed host launch record failed"),
++                    }
++                }
++                return Err(Error::io("spawning host command in job", error));
++            }
++        };
++        state.recovered = true;
++        state.jobs.push((record, job.clone()));
++        Ok(HostChild {
++            stdin: child.stdin,
++            stdout: Some(child.stdout),
++            stderr: Some(child.stderr),
++            process: child.process,
++            job,
++            _groups: self.clone(),
++        })
++    }
++
++    pub(crate) async fn stop(&self) -> Result<()> {
++        let mut state = self.state.lock().await;
++        let _lock = self.lock().await?;
++        // Keep fence publication and removal under the admission lock, even
++        // when a stop or start future is cancelled.
++        OpenOptions::new()
++            .write(true)
++            .create(true)
++            .truncate(false)
++            .open(self.root.join(FENCED))
++            .map_err(|error| Error::io("writing host job fence", error))?;
++        state.accepting_work = false;
++        self.drain().await?;
++        state.jobs.clear();
++        Ok(())
++    }
++
++    fn records(&self) -> PathBuf {
++        self.root.join("jobs")
++    }
++
++    async fn is_fenced(&self) -> Result<bool> {
++        fs::try_exists(self.root.join(FENCED))
++            .await
++            .map_err(|error| Error::io("checking host job fence", error))
++    }
++
++    async fn lock(&self) -> Result<File> {
++        fs::create_dir_all(self.records())
++            .await
++            .map_err(|error| Error::io("creating host job directory", error))?;
++        let path = self.root.join("admission.lock");
++        // Advisory-lock metadata is deliberately in other files. On
++        // Windows even opening the locked file can report contention.
++        let deadline = time::Instant::now() + DRAIN;
++        loop {
++            let lock = OpenOptions::new()
++                .read(true)
++                .write(true)
++                .create(true)
++                .truncate(false)
++                .open(&path)
++                .and_then(|file| {
++                    FileExt::try_lock_exclusive(&file)?;
++                    Ok(file)
++                });
++            match lock {
++                Ok(file) => return Ok(file),
++                Err(error)
++                    if error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
++                        && time::Instant::now() < deadline =>
++                {
++                    time::sleep(POLL).await;
++                }
++                Err(error) => return Err(Error::io("locking host job admission", error)),
++            }
++        }
++    }
++
++    async fn drain(&self) -> Result<()> {
++        let mut records = fs::read_dir(self.records())
++            .await
++            .map_err(|error| Error::io("listing host jobs", error))?;
++        let mut terminated = Vec::new();
++        while let Some(record) = records
++            .next_entry()
++            .await
++            .map_err(|error| Error::io("reading host job record", error))?
++        {
++            let path = record.path();
++            let Some(name) = recorded_name(&path) else {
++                continue;
++            };
++            let job = Job::open_for_stop(&name)
++                .map_err(|error| Error::io("opening recorded host job", error))?;
++            if let Some(job) = job {
++                job.terminate()
++                    .map_err(|error| Error::io("terminating host job", error))?;
++                terminated.push((path, job));
++            } else {
++                remove_if_present(&path).await?;
++            }
++        }
++        let deadline = time::Instant::now() + DRAIN;
++        for (path, job) in terminated {
++            time::timeout_at(deadline, wait_empty(&job))
++                .await
++                .map_err(|error| Error::io("draining host job", io::Error::other(error)))?
++                .map_err(|error| Error::io("querying host job membership", error))?;
++            remove_if_present(&path).await?;
++        }
++        Ok(())
++    }
++
++    /// On first admission after recovery, collect records left by a previous
++    /// provider. An independent live owner's job still has active members
++    /// and remains recorded.
++    async fn reclaim_recovered(&self) -> Result<()> {
++        let mut records = fs::read_dir(self.records())
++            .await
++            .map_err(|error| Error::io("listing host jobs for recovery", error))?;
++        while let Some(record) = records.next_entry().await
++            .map_err(|error| Error::io("reading recovered host job record", error))?
++        {
++            let path = record.path();
++            let Some(name) = recorded_name(&path) else {
++                continue;
++            };
++            let job = Job::open_for_stop(&name)
++                .map_err(|error| Error::io("opening recovered host job", error))?;
++            let empty = match job {
++                Some(job) => job.is_empty()
++                    .map_err(|error| Error::io("querying recovered host job membership", error))?,
++                None => true,
++            };
++            if empty {
++                remove_if_present(&path).await?;
++            }
++        }
++        Ok(())
++    }
++}
++
++impl State {
++    async fn reclaim_completed(&mut self) -> Result<()> {
++        for index in (0..self.jobs.len()).rev() {
++            let (record, job) = &self.jobs[index];
++            // The leader's exit is insufficient. The job must have no active
++            // members before its record or owning handle can be discarded.
++            if job.is_empty()
++                .map_err(|error| Error::io("querying host job membership", error))?
++            {
++                remove_if_present(record).await?;
++                self.jobs.swap_remove(index);
++            }
++        }
++        Ok(())
++    }
++}
++
++impl Drop for ProcessGroups {
++    fn drop(&mut self) {
++        // Close the owning handles before removing their private records.
++        self.state.get_mut().jobs.clear();
++        if self.cleanup_on_drop {
++            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
++                let root = self.root.clone();
++                runtime.spawn(async move {
++                    let _ = fs::remove_dir_all(root).await;
++                });
++            }
++        }
++    }
++}
++
++fn job_name(id: &str) -> String {
++    format!("Global\\sandbox-driver-host-{id}")
++}
++
++fn recorded_name(path: &Path) -> Option<String> {
++    let id = path.file_name()?.to_str()?;
++    (id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())).then(|| job_name(id))
++}
++
++async fn remove_if_present(path: &Path) -> Result<()> {
++    match fs::remove_file(path).await {
++        Ok(()) => Ok(()),
++        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
++        Err(error) => Err(Error::io("removing host job record", error)),
++    }
++}
++
++async fn wait_empty(job: &Job) -> io::Result<()> {
++    while !job.is_empty()? {
++        time::sleep(POLL).await;
++    }
++    Ok(())
++}
++
++pub(crate) struct HostChild {
++    pub(crate) stdin:  Option<ChildStdin>,
++    pub(crate) stdout: Option<ChildStdout>,
++    pub(crate) stderr: Option<ChildStderr>,
++    process: Process,
++    job: Arc<Job>,
++    _groups: Arc<ProcessGroups>,
++}
++
++impl HostChild {
++    /// Windows has no process-tree SIGTERM equivalent. Termination requests
++    /// use the same forceful tree operation as kill.
++    pub(crate) fn term(&self) {
++        if let Err(error) = self.job.terminate() {
++            tracing::warn!(?error, "terminating Windows host command tree failed");
++        }
++    }
++
++    pub(crate) async fn kill(&mut self) {
++        self.term();
++        match time::timeout(DRAIN, wait_empty(&self.job)).await {
++            Ok(Ok(())) => {}
++            Ok(Err(error)) => tracing::warn!(?error, "querying Windows host command tree failed"),
++            Err(error) => tracing::warn!(?error, "draining Windows host command tree timed out"),
++        }
++    }
++
++    pub(crate) async fn terminate(&mut self, _grace: Duration) {
++        self.kill().await;
++    }
++
++    pub(crate) async fn wait(&mut self) -> io::Result<ExitStatus> {
++        loop {
++            if let Some(status) = self.process.try_wait()? {
++                return Ok(status);
++            }
++            time::sleep(POLL).await;
++        }
++    }
++}
++
++impl Drop for HostChild {
++    fn drop(&mut self) {
++        // Match kill-on-drop for a still-running command. Descendants of a
++        // completed command stay fenced by ProcessGroups until stop.
++        if !matches!(self.process.try_wait(), Ok(Some(_))) {
++            self.term();
++        }
++    }
++}
++
++pub(crate) fn exec_result(
++    termination: Termination,
++    status: ExitStatus,
++    duration: Duration,
++) -> ExecResult {
++    ExecResult::new(termination, status.code(), duration)
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/crates/sandbox-driver-host/src/fence/job/command.rs b/crates/sandbox-driver-host/src/fence/job/command.rs
+new file mode 100644
+index 0000000..3b6089a
+--- /dev/null
++++ b/crates/sandbox-driver-host/src/fence/job/command.rs
+@@ -0,0 +1,169 @@
++//! Windows Job Object launches support native executables. Direct .bat and
++//! .cmd targets, including those discovered through PATHEXT, report an error
++//! with instructions to request cmd.exe explicitly. There is no implicit
++//! command interpreter.
++
++use std::collections::BTreeMap;
++use std::ffi::OsStr;
++use std::path::{self, Path, PathBuf};
++use std::{env, io};
++
++use sandbox_driver::{Error, ProviderError, Result};
++
++use crate::host_kind;
++use crate::shell_guard::{self, ShellDecision};
++use crate::win32;
++
++pub(super) struct Prepared {
++    pub(super) program: PathBuf,
++    pub(super) line: Vec<u16>,
++    pub(super) environment: Vec<u16>,
++}
++
++pub(super) fn prepare(
++    program: &str,
++    args: &[String],
++    env: &BTreeMap<String, String>,
++) -> Result<Prepared> {
++    refuse_batch(Path::new(program))?;
++    let command = prepare_inner(program, args, env)
++        .map_err(|error| Error::io("preparing native host command", error))?;
++    refuse_batch(&command.program)?;
++    // The effective child PATH can select a different target than the
++    // preflight guard's parent PATH, so check the actual executable too.
++    let decision = shell_guard::decide(&command.program.to_string_lossy(), None, env)?;
++    if decision != ShellDecision::Allow {
++        return Err(shell_guard::refusal(&decision));
++    }
++    Ok(command)
++}
++
++fn prepare_inner(
++    program: &str,
++    args: &[String],
++    env: &BTreeMap<String, String>,
++) -> io::Result<Prepared> {
++    if program.is_empty() || program.contains(['\0', '"']) || program.ends_with(['/', '\\']) {
++        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid host command executable"));
++    }
++    let program_path = Path::new(program);
++
++    // Windows environment names are case-insensitive. Use the last value
++    // in the input order, as Command::envs does, and order the resulting
++    // UTF-16 environment block by normalized name.
++    let mut values = Vec::with_capacity(env.len());
++    for (key, value) in env.iter().rev() {
++        let name = key.strip_prefix('=').unwrap_or(key);
++        if name.is_empty() || name.contains(['\0', '=']) || value.contains('\0') {
++            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid host command environment"));
++        }
++        values.push((key.encode_utf16().collect::<Vec<_>>(), value.as_str()));
++    }
++    values.sort_by(|(left, _), (right, _)| win32::compare_env_keys(left, right));
++    values.dedup_by(|(left, _), (right, _)| win32::compare_env_keys(left, right).is_eq());
++    let resolved = resolve(program_path, &values)?;
++    let mut line = Vec::new();
++    // argv[0] uses the caller's spelling, as std::process::Command does.
++    line.extend(std::iter::once(u16::from(b'"')).chain(program.encode_utf16()).chain([u16::from(b'"')]));
++    for arg in args {
++        if arg.contains('\0') {
++            return Err(io::Error::new(io::ErrorKind::InvalidInput, "NUL in host command argument"));
++        }
++        line.push(u16::from(b' '));
++        append_argument(&mut line, arg);
++    }
++    line.push(0);
++
++    let mut environment = Vec::new();
++    for (key, value) in values {
++        environment.extend(key.into_iter().chain([u16::from(b'=')]).chain(value.encode_utf16()).chain([0]));
++    }
++    if environment.is_empty() {
++        environment.push(0);
++    }
++    environment.push(0);
++    Ok(Prepared { program: resolved, line, environment })
++}
++
++fn resolve(program: &Path, values: &[(Vec<u16>, &str)]) -> io::Result<PathBuf> {
++    let var = |key: &str| {
++        let key: Vec<_> = key.encode_utf16().collect();
++        values.iter()
++            .find(|(candidate, _)| win32::compare_env_keys(candidate, &key).is_eq())
++            .map(|(_, value)| *value)
++    };
++    let extensions = var("PATHEXT")
++        .map(str::to_owned)
++        .or_else(|| env::var("PATHEXT").ok())
++        .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".into());
++    let extensions = extensions.split(';').map(str::trim).filter(|ext| ext.starts_with('.'));
++    let mut dirs = Vec::new();
++    if program.file_name() == Some(program.as_os_str()) {
++        if let Some(path) = var("PATH") {
++            dirs.extend(env::split_paths(OsStr::new(path)).filter(|path| !path.as_os_str().is_empty()));
++        }
++        if let Some(dir) = env::current_exe().ok().and_then(|p| p.parent().map(Path::to_owned)) {
++            dirs.push(dir);
++        }
++        dirs.extend(win32::system_search_dirs());
++        if let Some(path) = env::var_os("PATH") {
++            dirs.extend(env::split_paths(&path).filter(|path| !path.as_os_str().is_empty()));
++        }
++    } else {
++        dirs.push(PathBuf::new());
++    }
++    for dir in dirs {
++        let candidate = dir.join(program);
++        if candidate.is_file() {
++            return path::absolute(candidate);
++        }
++        for extension in extensions.clone() {
++            let mut with_extension = candidate.as_os_str().to_os_string();
++            with_extension.push(extension);
++            let with_extension = PathBuf::from(with_extension);
++            if with_extension.is_file() {
++                return path::absolute(with_extension);
++            }
++        }
++    }
++    Err(io::Error::new(io::ErrorKind::NotFound, "host command executable not found"))
++}
++
++fn refuse_batch(program: &Path) -> Result<()> {
++    if program.extension().and_then(OsStr::to_str).is_some_and(|ext| {
++        ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd")
++    }) {
++        return Err(ProviderError::new(
++            host_kind(),
++            "invoke cmd.exe explicitly to run a .bat or .cmd file on the Windows host",
++        )
++        .into());
++    }
++    Ok(())
++}
++
++/// Encode one argument for Windows programs using the standard CRT argv
++/// rules. The quoting applies to executable arguments, never shell source.
++fn append_argument(line: &mut Vec<u16>, arg: &str) {
++    const QUOTE: u16 = b'"' as u16;
++    const SLASH: u16 = b'\\' as u16;
++    let quote = arg.is_empty() || arg.contains([' ', '\t']);
++    if quote {
++        line.push(QUOTE);
++    }
++    let mut slashes = 0;
++    for unit in arg.encode_utf16() {
++        if unit == SLASH {
++            slashes += 1;
++            continue;
++        }
++        let emit = if unit == QUOTE { slashes * 2 + 1 } else { slashes };
++        line.extend(std::iter::repeat_n(SLASH, emit));
++        line.push(unit);
++        slashes = 0;
++    }
++    line.extend(std::iter::repeat_n(SLASH, if quote { slashes * 2 } else { slashes }));
++    if quote {
++        line.push(QUOTE);
++    }
++}
+diff --git a/crates/sandbox-driver-host/src/fence/job/tests.rs b/crates/sandbox-driver-host/src/fence/job/tests.rs
+new file mode 100644
+index 0000000..f989cad
+--- /dev/null
++++ b/crates/sandbox-driver-host/src/fence/job/tests.rs
+@@ -0,0 +1,454 @@
++#![allow(clippy::unwrap_used, reason = "fixtures and assertions in native fence tests")]
++
++use std::collections::BTreeMap;
++use std::env;
++use std::fs;
++use std::future::{Future, poll_fn};
++use std::io::{self, Read, Write};
++use std::path::{Path, PathBuf};
++use std::process::{self, Command};
++use std::sync::Arc;
++use std::task::Poll;
++use std::thread;
++use std::time::Duration;
++
++use tokio::io::{AsyncReadExt, AsyncWriteExt};
++use tokio::process::Command as TokioCommand;
++use tokio::runtime::Builder;
++
++use super::{
++    CommandOptions, DRAIN, Job, POLL, Process, ProcessGroups, command, job_name, time, win32,
++};
++
++const FIXTURE: &str = "fence::job::tests::fixture";
++const ROLE: &str = "SANDBOX_DRIVER_JOB_TEST_ROLE";
++const ROOT: &str = "SANDBOX_DRIVER_JOB_TEST_ROOT";
++const TIMEOUT: Duration = Duration::from_secs(10);
++
++#[test]
++#[ignore = "launched as a child by the native fence tests"]
++fn fixture() {
++    let role = env::var(ROLE).unwrap();
++    let root = PathBuf::from(env::var_os(ROOT).unwrap());
++    match role.as_str() {
++        "owner" => {
++            Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
++                let groups = groups(&root);
++                let mut tree = spawn_fixture(&groups, &root, "root").await.unwrap();
++                tree.wait().await.unwrap();
++                // The tree being stopped must not stop the provider.
++                time::sleep(Duration::from_secs(60)).await;
++            });
++        }
++        "stopper" => {
++            Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
++                groups(&root).stop().await.unwrap();
++            });
++        }
++        "stdio" => {
++            let mut input = Vec::new();
++            io::stdin().read_to_end(&mut input).unwrap();
++            io::stdout().write_all(&input).unwrap();
++            io::stderr().write_all(b"native fixture stderr").unwrap();
++        }
++        "noop" => {}
++        "root" | "short-root" | "branch" | "leaf" | "sibling" => {
++            if role != "sibling" {
++                // Assert membership in this exact job before creating any
++                // descendants. Drop the observer before the ready signal.
++                assert!(open_tree_job(&root).contains_current_process().unwrap());
++            }
++            let next = match role.as_str() {
++                "root" | "short-root" => Some("branch"),
++                "branch" => Some("leaf"),
++                _ => None,
++            };
++            let _descendant = next.map(|next| {
++                Command::new(env::current_exe().unwrap())
++                    .args(fixture_args())
++                    .env(ROLE, next)
++                    .spawn()
++                    .unwrap()
++            });
++            // Publish all digits together so an observer never opens a
++            // partial PID. The processes stay alive until the test acts.
++            let pending = root.join(format!("{role}.pending"));
++            fs::write(&pending, process::id().to_string()).unwrap();
++            fs::rename(&pending, root.join(&role)).unwrap();
++            if role != "short-root" {
++                thread::sleep(Duration::from_secs(60));
++            }
++        }
++        _ => panic!("unrecognized job fixture role {role}"),
++    }
++}
++
++#[tokio::test]
++async fn fresh_stopper_kills_the_nested_tree_and_preserves_outer_members() {
++    let fixture = TestRoot::new();
++    let outer = Job::create(&job_name(&win32::random_name().unwrap())).unwrap();
++    let sibling = spawn_in_job(&outer, &fixture.0, "sibling").await;
++    let owner = spawn_in_job(&outer, &fixture.0, "owner").await;
++    let members = tree_members(&fixture.0).await;
++    let _sibling_observer = observe(&fixture.0, "sibling").await;
++
++    // The owner and sibling belong only to the outer job. The root, its
++    // child and grandchild have joined the inner job as they start.
++    let inner = open_tree_job(&fixture.0);
++    for member in &members {
++        assert!(inner.contains(member).unwrap());
++    }
++    assert!(!inner.contains(&sibling.process).unwrap());
++    drop(inner);
++
++    let mut stopper = TokioCommand::new(env::current_exe().unwrap())
++        .args(fixture_args())
++        .env(ROLE, "stopper")
++        .env(ROOT, &fixture.0)
++        .kill_on_drop(true)
++        .spawn()
++        .unwrap();
++    assert!(time::timeout(TIMEOUT, stopper.wait()).await.unwrap().unwrap().success());
++    assert_dead(&members).await;
++    assert!(owner.process.try_wait().unwrap().is_none());
++    assert!(sibling.process.try_wait().unwrap().is_none());
++    let fresh = groups(&fixture.0);
++    assert!(spawn_fixture(&fresh, &fixture.0, "noop").await.is_err());
++
++    // Reap the owners of the enclosing fixture explicitly.
++    outer.terminate().unwrap();
++    assert_dead(&[owner.process, sibling.process]).await;
++}
++
++#[tokio::test]
++async fn nested_provider_crash_closes_the_tree_job() {
++    let fixture = TestRoot::new();
++    let outer = Job::create(&job_name(&win32::random_name().unwrap())).unwrap();
++    let sibling = spawn_in_job(&outer, &fixture.0, "sibling").await;
++    let owner = spawn_in_job(&outer, &fixture.0, "owner").await;
++    let members = tree_members(&fixture.0).await;
++
++    // Only process observation handles are open here. Kill the owner
++    // directly without running its destructor or opening its job.
++    owner.process.abort_fixture().unwrap();
++    assert_dead(&[owner.process]).await;
++    assert_dead(&members).await;
++    assert!(sibling.process.try_wait().unwrap().is_none());
++
++    let recovered = groups(&fixture.0);
++    recovered.stop().await.unwrap();
++    assert_eq!(fs::read_dir(recovered.records()).unwrap().count(), 0);
++    outer.terminate().unwrap();
++    assert_dead(&[sibling.process]).await;
++}
++
++#[tokio::test]
++async fn term_kills_the_tree_and_start_reopens_admission() {
++    let fixture = TestRoot::new();
++    let groups = groups(&fixture.0);
++    let mut child = spawn_fixture(&groups, &fixture.0, "root").await.unwrap();
++    let members = tree_members(&fixture.0).await;
++    child.term();
++    assert!(!time::timeout(DRAIN, child.wait()).await.unwrap().unwrap().success());
++    assert_dead(&members).await;
++
++    groups.stop().await.unwrap();
++    assert!(spawn_fixture(&groups, &fixture.0, "sibling").await.is_err());
++    groups.start().await.unwrap();
++    let mut sibling = spawn_fixture(&groups, &fixture.0, "sibling").await.unwrap();
++    let observer = observe(&fixture.0, "sibling").await;
++    sibling.kill().await;
++    assert_dead(&[observer]).await;
++    groups.stop().await.unwrap();
++}
++
++#[tokio::test]
++async fn contending_start_cannot_clear_a_fence_when_cancelled() {
++    let fixture = TestRoot::new();
++    let owner = groups(&fixture.0);
++    let contender = groups(&fixture.0);
++    let gate = owner.lock().await.unwrap();
++
++    // The distinct ProcessGroups mutexes cannot serialize these calls.
++    // Both must wait for the admission file held by the third handle.
++    let mut stopping = Box::pin(owner.stop());
++    let result = tokio::select! {
++        result = &mut stopping => panic!("stop bypassed the admission lock: {result:?}"),
++        result = time::timeout(POLL * 3, contender.start()) => result,
++    };
++    assert!(result.is_err(), "start bypassed the admission lock");
++    assert!(!owner.is_fenced().await.unwrap());
++    drop(gate);
++    time::timeout(TIMEOUT, stopping).await.unwrap().unwrap();
++
++    let gate = owner.lock().await.unwrap();
++    assert!(time::timeout(POLL * 3, contender.start()).await.is_err());
++    drop(gate);
++    assert!(owner.is_fenced().await.unwrap());
++    assert!(spawn_fixture(&contender, &fixture.0, "noop").await.is_err());
++    contender.start().await.unwrap();
++    assert!(!owner.is_fenced().await.unwrap());
++}
++
++#[tokio::test]
++async fn failed_or_cancelled_drain_keeps_admission_closed() {
++    let fixture = TestRoot::new();
++    let owner = groups(&fixture.0);
++    let fresh = groups(&fixture.0);
++    drop(owner.lock().await.unwrap());
++    // A directory with job-record naming makes the drain fail when it tries
++    // to remove the empty record. The fence must already be published.
++    let broken_record = owner.records().join(win32::random_name().unwrap());
++    fs::create_dir(&broken_record).unwrap();
++    assert!(owner.stop().await.is_err());
++    assert!(fresh.start().await.is_err());
++    assert!(spawn_fixture(&fresh, &fixture.0, "noop").await.is_err());
++    fs::remove_dir(broken_record).unwrap();
++    fresh.start().await.unwrap();
++
++    // Give the drain filesystem work so the first pending read can be
++    // cancelled after durable publication, before draining is complete.
++    for _ in 0..32 {
++        fs::File::create(owner.records().join(win32::random_name().unwrap())).unwrap();
++    }
++    let mut stopping = Box::pin(fresh.stop());
++    time::timeout(TIMEOUT, poll_fn(|cx| match stopping.as_mut().poll(cx) {
++        Poll::Pending if fresh.root.join(super::FENCED).exists() => Poll::Ready(()),
++        Poll::Pending => Poll::Pending,
++        Poll::Ready(result) => panic!("drain completed before cancellation: {result:?}"),
++    })).await.unwrap();
++    drop(stopping);
++    assert!(spawn_fixture(&groups(&fixture.0), &fixture.0, "noop").await.is_err());
++    fresh.stop().await.unwrap();
++    assert_eq!(fs::read_dir(fresh.records()).unwrap().count(), 0);
++}
++
++#[tokio::test]
++async fn reclaims_empty_and_failed_jobs_but_keeps_live_descendants() {
++    let fixture = TestRoot::new();
++    let groups = groups(&fixture.0);
++    for _ in 0..16 {
++        let mut child = spawn_fixture(&groups, &fixture.0, "noop").await.unwrap();
++        assert!(time::timeout(TIMEOUT, child.wait()).await.unwrap().unwrap().success());
++        assert_eq!(fs::read_dir(groups.records()).unwrap().count(), 1);
++        assert_eq!(groups.state.lock().await.jobs.len(), 1);
++        // A process handle can signal before Windows updates job
++        // accounting. Reclamation is defined by the latter.
++        time::timeout(TIMEOUT, super::wait_empty(&child.job)).await.unwrap().unwrap();
++    }
++
++    let path = env::current_exe().unwrap();
++    let error = groups
++        .spawn_configured(
++            path.to_str().unwrap(),
++            &fixture_args(),
++            CommandOptions {
++                directory: &fixture.0.join("missing-cwd"),
++                env: &fixture_env(&fixture.0, "noop"),
++                pipe_stdin: false,
++            },
++        )
++        .await
++        .err()
++        .unwrap();
++    assert!(format!("{error:#}").contains("spawning host command in job"));
++    assert_eq!(fs::read_dir(groups.records()).unwrap().count(), 0);
++    assert!(groups.state.lock().await.jobs.is_empty());
++
++    let mut root = spawn_fixture(&groups, &fixture.0, "short-root").await.unwrap();
++    let descendants = [observe(&fixture.0, "branch").await, observe(&fixture.0, "leaf").await];
++    assert!(time::timeout(TIMEOUT, root.wait()).await.unwrap().unwrap().success());
++    drop(root);
++
++    let mut next = spawn_fixture(&groups, &fixture.0, "noop").await.unwrap();
++    assert!(time::timeout(TIMEOUT, next.wait()).await.unwrap().unwrap().success());
++    assert_eq!(fs::read_dir(groups.records()).unwrap().count(), 2);
++    for process in &descendants {
++        assert!(process.try_wait().unwrap().is_none());
++    }
++    groups.stop().await.unwrap();
++    assert_dead(&descendants).await;
++    assert_eq!(fs::read_dir(groups.records()).unwrap().count(), 0);
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn concurrent_native_launches_keep_stdio_separate() {
++    let fixture = TestRoot::new();
++    let other_fixture = TestRoot::new();
++    let other = groups(&other_fixture.0);
++    let groups = groups(&fixture.0);
++    let also_launching = Arc::new(tokio::sync::Barrier::new(2));
++    let sibling_launch = {
++        let barrier = also_launching.clone();
++        let other = other.clone();
++        let root = other_fixture.0.clone();
++        tokio::spawn(async move {
++            barrier.wait().await;
++            spawn_fixture(&other, &root, "sibling").await.unwrap()
++        })
++    };
++    let path = env::current_exe().unwrap();
++    also_launching.wait().await;
++    let mut child = groups
++        .spawn_configured(
++            path.to_str().unwrap(),
++            &fixture_args(),
++            CommandOptions {
++                directory: &fixture.0,
++                env: &fixture_env(&fixture.0, "stdio"),
++                pipe_stdin: true,
++            },
++        )
++        .await
++        .unwrap();
++    let _sibling = sibling_launch.await.unwrap();
++    let sibling = observe(&other_fixture.0, "sibling").await;
++    let mut stdin = child.stdin.take().unwrap();
++    let mut stdout = child.stdout.take().unwrap();
++    let mut stderr = child.stderr.take().unwrap();
++    let mut out = String::new();
++    let mut err = String::new();
++    let stdin_fut = async move { stdin.write_all(b"native fixture stdin").await };
++    let (input, output, errors, status) = time::timeout(TIMEOUT, async {
++        tokio::join!(
++            stdin_fut,
++            stdout.read_to_string(&mut out),
++            stderr.read_to_string(&mut err),
++            child.wait(),
++        )
++    })
++    .await
++    .expect("the routed pipes reach EOF");
++    input.unwrap();
++    output.unwrap();
++    errors.unwrap();
++    assert!(status.unwrap().success());
++    assert!(out.contains("native fixture stdin"));
++    assert!(err.contains("native fixture stderr"));
++    assert!(sibling.try_wait().unwrap().is_none());
++    other.stop().await.unwrap();
++    groups.stop().await.unwrap();
++}
++
++#[tokio::test]
++async fn batch_targets_require_an_explicit_cmd_exe() {
++    let fixture = TestRoot::new();
++    let path = fixture.0.join("fixture.cmd");
++    fs::write(&path, "@echo never launched").unwrap();
++    let groups = groups(&fixture.0);
++    let mut env = BTreeMap::from([
++        ("Path".into(), fixture.0.to_str().unwrap().into()),
++        ("PATHEXT".into(), ".EXE;.CMD".into()),
++    ]);
++    for program in [path.to_str().unwrap(), "fixture"] {
++        let error = groups
++            .spawn_configured(
++                program, &[],
++                CommandOptions { directory: &fixture.0, env: &env, pipe_stdin: false },
++            )
++            .await
++            .err()
++            .unwrap();
++        assert!(format!("{error:#}").contains("invoke cmd.exe explicitly"), "{error:#}");
++    }
++    assert_eq!(fs::read_dir(groups.records()).unwrap().count(), 0);
++
++    if let Ok(root) = env::var("SystemRoot") {
++        env.insert("SystemRoot".into(), root);
++    }
++    let mut child = groups
++        .spawn_configured(
++            "cmd.exe",
++            &["/d".into(), "/c".into(), "echo".into(), "native-w29".into()],
++            CommandOptions { directory: &fixture.0, env: &env, pipe_stdin: false },
++        )
++        .await
++        .unwrap();
++    let mut stdout = child.stdout.take().unwrap();
++    let mut output = String::new();
++    time::timeout(TIMEOUT, stdout.read_to_string(&mut output)).await.unwrap().unwrap();
++    assert!(time::timeout(TIMEOUT, child.wait()).await.unwrap().unwrap().success());
++    assert_eq!(output.trim(), "native-w29");
++}
++
++fn groups(root: &Path) -> Arc<ProcessGroups> {
++    Arc::new(ProcessGroups::new(root.join("fence"), true, false))
++}
++
++fn open_tree_job(root: &Path) -> Job {
++    let records = groups(root).records();
++    let id = fs::read_dir(records).unwrap().next().unwrap().unwrap().file_name();
++    Job::open_for_stop(&job_name(id.to_str().unwrap())).unwrap().unwrap()
++}
++
++async fn spawn_fixture(
++    groups: &Arc<ProcessGroups>,
++    root: &Path,
++    role: &str,
++) -> sandbox_driver::Result<super::HostChild> {
++    groups.spawn_configured(
++        env::current_exe().unwrap().to_str().unwrap(),
++        &fixture_args(),
++        CommandOptions { directory: root, env: &fixture_env(root, role), pipe_stdin: false },
++    ).await
++}
++
++async fn spawn_in_job(job: &Job, root: &Path, role: &str) -> win32::Spawned {
++    let exe = env::current_exe().unwrap();
++    let mut cmd = command::prepare(exe.to_str().unwrap(), &fixture_args(), &fixture_env(root, role)).unwrap();
++    win32::spawn(job, &cmd.program, root, &mut cmd.line, &cmd.environment, false).await.unwrap()
++}
++
++fn fixture_args() -> [String; 3] {
++    ["--exact".into(), FIXTURE.into(), "--ignored".into()]
++}
++
++fn fixture_env(root: &Path, role: &str) -> BTreeMap<String, String> {
++    let mut env: BTreeMap<_, _> = env::vars().collect();
++    env.insert(ROOT.into(), root.to_str().unwrap().into());
++    env.insert(ROLE.into(), role.into());
++    env
++}
++
++async fn tree_members(root: &Path) -> [Process; 3] {
++    [observe(root, "root").await, observe(root, "branch").await, observe(root, "leaf").await]
++}
++
++async fn observe(root: &Path, role: &str) -> Process {
++    let path = root.join(role);
++    time::timeout(TIMEOUT, async {
++        loop {
++            match fs::read_to_string(&path) {
++                Ok(pid) => return Process::observe(pid.parse().unwrap()).unwrap(),
++                Err(error) if error.kind() == io::ErrorKind::NotFound => time::sleep(POLL).await,
++                Err(error) => panic!("reading {role} fixture readiness: {error}"),
++            }
++        }
++    }).await.unwrap_or_else(|_| panic!("{role} fixture never reached its readiness barrier"))
++}
++
++async fn assert_dead(processes: &[Process]) {
++    time::timeout(TIMEOUT, async {
++        for process in processes {
++            while process.try_wait().unwrap().is_none() {
++                time::sleep(POLL).await;
++            }
++        }
++    }).await.expect("every saved process handle is signaled");
++}
++
++struct TestRoot(PathBuf);
++
++impl TestRoot {
++    fn new() -> Self {
++        let root = env::temp_dir().join(format!("sandbox-driver-job-{}", win32::random_name().unwrap()));
++        fs::create_dir(&root).unwrap();
++        Self(root)
++    }
++}
++
++impl Drop for TestRoot {
++    fn drop(&mut self) {
++        let _ = fs::remove_dir_all(&self.0);
++    }
++}
+diff --git a/crates/sandbox-driver-host/src/fence/mod.rs b/crates/sandbox-driver-host/src/fence/mod.rs
+index 2acf05e..84afb75 100644
+--- a/crates/sandbox-driver-host/src/fence/mod.rs
++++ b/crates/sandbox-driver-host/src/fence/mod.rs
+@@ -1,24 +1,73 @@
+-//! Process ownership for host commands, one backend per platform. Both
++//! Process ownership for host commands, one backend per platform. The
+ //! backends present the same `ProcessGroups` and `HostChild` API and the same
+ //! `exec_result` constructor, so the lifecycle and exec code above them holds
+ //! no platform conditionals.
+ //!
+ //! - [`sentinel`] (Linux and macOS): a sentinel pins each process group until
+ //!   stop, records survive a provider crash, and stop fences all work.
+-//! - [`direct`] (other platforms): each command runs directly and dies with its
++//! - Windows: a Job Object contains each tree from process creation and
++//!   terminates the tree on stop or provider exit.
++//! - Direct execution (other platforms): each command runs directly and dies with its
+ //!   handle. Nothing is recorded and stop fences nothing.
+ //!
+ //! `HostChild` exposes `term`, `kill`, `terminate(grace)`, and `wait`;
+ //! `ProcessGroups` exposes `new`, `start`, `spawn`, and `stop`.
+
+-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
++use std::collections::BTreeMap;
++use std::path::Path;
++#[cfg(not(windows))]
++use std::process::Stdio;
++#[cfg(not(windows))]
++use std::sync::Arc;
++
++#[cfg(not(windows))]
++use sandbox_driver::Result;
++
++#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+ mod direct;
++#[cfg(windows)]
++mod job;
+ #[cfg(any(target_os = "linux", target_os = "macos"))]
+ mod observation;
+ #[cfg(any(target_os = "linux", target_os = "macos"))]
+ mod sentinel;
+
+-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
++#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+ pub(crate) use direct::{HostChild, ProcessGroups, exec_result};
++#[cfg(windows)]
++pub(crate) use job::{HostChild, ProcessGroups, exec_result};
+ #[cfg(any(target_os = "linux", target_os = "macos"))]
+ pub(crate) use sentinel::{HostChild, ProcessGroups, exec_result};
++
++/// The launch configuration shared by the standard and native Windows spawners.
++pub(crate) struct CommandOptions<'a> {
++    pub(crate) directory:  &'a Path,
++    pub(crate) env:        &'a BTreeMap<String, String>,
++    pub(crate) pipe_stdin: bool,
++}
++
++#[cfg(not(windows))]
++impl ProcessGroups {
++    pub(crate) async fn spawn_configured(
++        self: &Arc<Self>,
++        program: &str,
++        args: &[String],
++        options: CommandOptions<'_>,
++    ) -> Result<HostChild> {
++        let stdin = if options.pipe_stdin {
++            Stdio::piped()
++        } else {
++            Stdio::null()
++        };
++        self.spawn(program, args, |command| {
++            command.current_dir(options.directory);
++            command.env_clear();
++            command.envs(options.env);
++            command
++                .stdin(stdin)
++                .stdout(Stdio::piped())
++                .stderr(Stdio::piped());
++        })
++        .await
++    }
++}
+diff --git a/crates/sandbox-driver-host/src/win32.rs b/crates/sandbox-driver-host/src/win32.rs
+index 88c95eb..25e3507 100644
+--- a/crates/sandbox-driver-host/src/win32.rs
++++ b/crates/sandbox-driver-host/src/win32.rs
+@@ -2,18 +2,50 @@
+ //!
+ //! This is the only module allowed to contain `unsafe`; the crate denies
+ //! `unsafe_code` everywhere else. Each function is a thin, audited wrapper
+-//! over one Win32 call. Keep it small and keep the safety comments honest.
++//! over Win32 calls. The launch path keeps the workload outside user code
++//! until Windows has assigned its job at process creation.
+
+-#![allow(unsafe_code)]
++#![allow(unsafe_code, reason = "audited boundary for native Windows handles and process creation")]
+ #![cfg(windows)]
+
+-use std::os::windows::ffi::OsStrExt;
++use std::cmp::Ordering;
++use std::ffi::{OsStr, OsString};
++use std::fmt::Write as _;
++use std::io;
++use std::os::windows::ffi::{OsStrExt, OsStringExt};
++use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
++use std::os::windows::process::ExitStatusExt;
+ use std::path::{Path, PathBuf};
++use std::process::ExitStatus;
++use std::ptr::{null, null_mut};
+
+-use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
++use windows_sys::Win32::Foundation::{
++    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, SetLastError,
++    INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
++};
++use windows_sys::Win32::Globalization::{
++    CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN, CompareStringOrdinal,
++};
++use windows_sys::Win32::Security::Cryptography::{
++    BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
++};
+ use windows_sys::Win32::Storage::FileSystem::{
+     CreateFileW, GetFinalPathNameByHandleW, FILE_SHARE_READ, OPEN_EXISTING,
+ };
++use windows_sys::Win32::System::JobObjects::{
++    CreateJobObjectW, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
++    IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JobObjectBasicAccountingInformation,
++    JobObjectExtendedLimitInformation, OpenJobObjectW, QueryInformationJobObject,
++    SetInformationJobObject, TerminateJobObject,
++};
++use windows_sys::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW};
++use windows_sys::Win32::System::SystemServices::{JOB_OBJECT_QUERY, JOB_OBJECT_TERMINATE};
++use windows_sys::Win32::System::Threading::{GetExitCodeProcess, TerminateProcess, WaitForSingleObject};
++
++mod launch;
++pub(crate) use launch::spawn;
++#[cfg(test)]
++pub(crate) use launch::Spawned;
+
+ const GENERIC_READ: u32 = 0x8000_0000;
+ const FILE_ATTRIBUTE_NORMAL: u32 = 0x0080_0000;
+@@ -53,4 +85,230 @@ pub(crate) fn final_path(path: &Path) -> PathBuf {
+         return path.to_path_buf();
+     }
+     PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]))
+-}
+\ No newline at end of file
++}
++
++/// The default job DACL comes from the provider's token. Independent
++/// providers running as that user open the job with query and terminate
++/// rights only. Same-user access failures are surfaced to stop.
++pub(crate) struct Job(OwnedHandle);
++
++impl Job {
++    pub(crate) fn create(name: &str) -> io::Result<Self> {
++        let name = wide_nul(name.as_ref())?;
++        // SAFETY: name is NUL-terminated. NULL attributes request the
++        // default DACL and a non-inheritable handle.
++        let handle = unsafe {
++            SetLastError(0);
++            CreateJobObjectW(null(), name.as_ptr())
++        };
++        // SAFETY: GetLastError reads the calling thread's error slot.
++        let status = unsafe { GetLastError() };
++        if handle.is_null() {
++            return Err(io::Error::last_os_error());
++        }
++        // SAFETY: successful creation returned one owned job handle.
++        let job = Self(unsafe { OwnedHandle::from_raw_handle(handle) });
++        if status == ERROR_ALREADY_EXISTS {
++            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "host job already exists"));
++        }
++        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
++        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
++        // SAFETY: the open job handle and initialized limits buffer match
++        // this information class. No silent or explicit breakaway is enabled.
++        let result = unsafe {
++            SetInformationJobObject(
++                job.raw(),
++                JobObjectExtendedLimitInformation,
++                (&raw const limits).cast(),
++                struct_size::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>(),
++            )
++        };
++        if result == 0 {
++            return Err(io::Error::last_os_error());
++        }
++        Ok(job)
++    }
++
++    pub(crate) fn open_for_stop(name: &str) -> io::Result<Option<Self>> {
++        let name = wide_nul(name.as_ref())?;
++        // SAFETY: name is NUL-terminated and the result is non-inheritable.
++        let handle =
++            unsafe { OpenJobObjectW(JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE, 0, name.as_ptr()) };
++        if handle.is_null() {
++            let error = io::Error::last_os_error();
++            return if error.kind() == io::ErrorKind::NotFound {
++                Ok(None)
++            } else {
++                Err(error)
++            };
++        }
++        // SAFETY: successful open returned one owned job handle.
++        Ok(Some(Self(unsafe { OwnedHandle::from_raw_handle(handle) })))
++    }
++
++    pub(crate) fn terminate(&self) -> io::Result<()> {
++        if self.is_empty()? {
++            return Ok(());
++        }
++        // SAFETY: self owns a handle opened with JOB_OBJECT_TERMINATE.
++        if unsafe { TerminateJobObject(self.raw(), 1) } == 0 {
++            return Err(io::Error::last_os_error());
++        }
++        Ok(())
++    }
++
++    pub(crate) fn is_empty(&self) -> io::Result<bool> {
++        Ok(self.active_processes()? == 0)
++    }
++
++    pub(crate) fn active_processes(&self) -> io::Result<u32> {
++        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
++        // SAFETY: self owns a query-capable handle; the initialized output
++        // buffer matches the information class and has the given size.
++        let result = unsafe {
++            QueryInformationJobObject(
++                self.raw(),
++                JobObjectBasicAccountingInformation,
++                (&raw mut info).cast(),
++                struct_size::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>(),
++                null_mut(),
++            )
++        };
++        if result == 0 {
++            return Err(io::Error::last_os_error());
++        }
++        Ok(info.ActiveProcesses)
++    }
++
++    fn raw(&self) -> HANDLE {
++        self.0.as_raw_handle()
++    }
++
++    pub(crate) fn contains(&self, process: &Process) -> io::Result<bool> {
++        let mut member = 0;
++        // SAFETY: both handles are live and query-capable; member is writable.
++        if unsafe { IsProcessInJob(process.0.as_raw_handle(), self.raw(), &raw mut member) } == 0 {
++            return Err(io::Error::last_os_error());
++        }
++        Ok(member != 0)
++    }
++
++    #[cfg(test)]
++    pub(crate) fn contains_current_process(&self) -> io::Result<bool> {
++        use windows_sys::Win32::System::JobObjects::IsProcessInJob;
++        use windows_sys::Win32::System::Threading::GetCurrentProcess;
++
++        let mut member = 0;
++        // SAFETY: GetCurrentProcess supplies the current process pseudo
++        // handle, self owns a query-capable job handle, and member is writable.
++        if unsafe { IsProcessInJob(GetCurrentProcess(), self.raw(), &raw mut member) } == 0 {
++            return Err(io::Error::last_os_error());
++        }
++        Ok(member != 0)
++    }
++}
++
++pub(crate) struct Process(OwnedHandle);
++
++impl Process {
++    pub(crate) fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
++        // SAFETY: the owned process handle has SYNCHRONIZE access.
++        match unsafe { WaitForSingleObject(self.0.as_raw_handle(), 0) } {
++            WAIT_OBJECT_0 => {
++                let mut code = 0;
++                // SAFETY: the process handle is valid and code is writable.
++                if unsafe { GetExitCodeProcess(self.0.as_raw_handle(), &raw mut code) } == 0 {
++                    return Err(io::Error::last_os_error());
++                }
++                Ok(Some(ExitStatus::from_raw(code)))
++            }
++            WAIT_TIMEOUT => Ok(None),
++            _ => Err(io::Error::last_os_error()),
++        }
++    }
++
++    #[cfg(test)]
++    pub(crate) fn observe(pid: u32) -> io::Result<Self> {
++        use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
++        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
++
++        // SAFETY: this test-only open requests wait and query rights. The
++        // fixture is alive at the readiness barrier and holds its identity.
++        let handle = unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
++        if handle.is_null() {
++            return Err(io::Error::last_os_error());
++        }
++        // SAFETY: a successful open transfers ownership of one process handle.
++        Ok(Self(unsafe { OwnedHandle::from_raw_handle(handle) }))
++    }
++
++    fn terminate(&self) -> io::Result<()> {
++        // SAFETY: the owned process handle was returned by CreateProcessW and
++        // has PROCESS_TERMINATE. This targets only that process.
++        if unsafe { TerminateProcess(self.0.as_raw_handle(), 1) } == 0 {
++            return Err(io::Error::last_os_error());
++        }
++        Ok(())
++    }
++
++    #[cfg(test)]
++    pub(crate) fn abort_fixture(&self) -> io::Result<()> {
++        self.terminate()
++    }
++}
++
++pub(crate) fn random_name() -> io::Result<String> {
++    let mut bytes = [0u8; 16];
++    // SAFETY: the system-preferred generator requires a NULL algorithm
++    // handle. bytes is writable for exactly the supplied length.
++    let status = unsafe {
++        BCryptGenRandom(null_mut(), bytes.as_mut_ptr(), 16, BCRYPT_USE_SYSTEM_PREFERRED_RNG)
++    };
++    if status != 0 {
++        return Err(io::Error::other(format!("BCryptGenRandom failed with NTSTATUS {status:#x}")));
++    }
++    let mut name = String::with_capacity(32);
++    for byte in bytes {
++        let _ = write!(name, "{byte:02x}");
++    }
++    Ok(name)
++}
++
++pub(crate) fn compare_env_keys(left: &[u16], right: &[u16]) -> Ordering {
++    let (Ok(left_len), Ok(right_len)) = (i32::try_from(left.len()), i32::try_from(right.len())) else {
++        return left.cmp(right);
++    };
++    // SAFETY: each pointer covers its respective length in UTF-16 code units.
++    match unsafe { CompareStringOrdinal(left.as_ptr(), left_len, right.as_ptr(), right_len, 1) } {
++        CSTR_LESS_THAN => Ordering::Less,
++        CSTR_EQUAL => Ordering::Equal,
++        CSTR_GREATER_THAN => Ordering::Greater,
++        _ => left.cmp(right),
++    }
++}
++
++pub(crate) fn system_search_dirs() -> impl Iterator<Item = PathBuf> {
++    let mut buffer = [0u16; 260];
++    let mut read = |call: unsafe extern "system" fn(*mut u16, u32) -> u32| {
++        // SAFETY: both directory APIs take a writable UTF-16 buffer and
++        // return the required length if the fixed buffer is too small.
++        let len = unsafe { call(buffer.as_mut_ptr(), 260) } as usize;
++        (len != 0 && len < buffer.len())
++            .then(|| PathBuf::from(OsString::from_wide(&buffer[..len])))
++    };
++    [read(GetSystemDirectoryW), read(GetWindowsDirectoryW)].into_iter().flatten()
++}
++
++fn wide_nul(value: &OsStr) -> io::Result<Vec<u16>> {
++    let mut wide: Vec<_> = value.encode_wide().collect();
++    if wide.contains(&0) {
++        return Err(io::Error::new(io::ErrorKind::InvalidInput, "unexpected NUL in Windows launch data"));
++    }
++    wide.push(0);
++    Ok(wide)
++}
++
++#[expect(clippy::cast_possible_truncation, reason = "used only for fixed-size Win32 ABI structs")]
++const fn struct_size<T>() -> u32 {
++    size_of::<T>() as u32
++}
+diff --git a/crates/sandbox-driver-host/src/win32/launch.rs b/crates/sandbox-driver-host/src/win32/launch.rs
+new file mode 100644
+index 0000000..177053b
+--- /dev/null
++++ b/crates/sandbox-driver-host/src/win32/launch.rs
+@@ -0,0 +1,376 @@
++use std::marker::PhantomData;
++use std::mem::{size_of, size_of_val};
++use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
++use std::path::Path;
++use std::ptr::{null, null_mut};
++use std::time::Duration;
++use std::{env, io};
++
++use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
++use windows_sys::Win32::Foundation::{
++    DUPLICATE_SAME_ACCESS, DuplicateHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
++};
++use windows_sys::Win32::Storage::FileSystem::{
++    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
++    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND,
++};
++use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS};
++use windows_sys::Win32::System::Threading::{
++    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
++    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
++    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
++    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
++    PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW,
++    UpdateProcThreadAttribute,
++};
++
++use super::{Job, Process, random_name, struct_size, wide_nul};
++
++const HELPER_WAIT: Duration = Duration::from_secs(5);
++const HELPER_POLL: Duration = Duration::from_millis(5);
++
++pub(crate) struct Spawned {
++    pub(crate) process: Process,
++    pub(crate) stdin: Option<ChildStdin>,
++    pub(crate) stdout: ChildStdout,
++    pub(crate) stderr: ChildStderr,
++}
++
++/// Launch into a job from creation on Windows 10 and later. A sterile,
++/// suspended process in that same job acts as the parent for handle
++/// inheritance. Host handles stay non-inheritable, even when unrelated code
++/// launches a child with blanket inheritance.
++pub(crate) async fn spawn(
++    job: &Job,
++    program: &Path,
++    directory: &Path,
++    command_line: &mut [u16],
++    environment: &[u16],
++    pipe_stdin: bool,
++) -> io::Result<Spawned> {
++    let (stdin, child_stdin) = if pipe_stdin {
++        let (parent, child) = pipe(true)?;
++        (Some(ChildStdin::from_std(parent.into())?), child)
++    } else {
++        (None, open_child_stdio("NUL", GENERIC_READ)?)
++    };
++    let (stdout, child_stdout) = pipe(false)?;
++    let (stderr, child_stderr) = pipe(false)?;
++    let stdout = ChildStdout::from_std(stdout.into())?;
++    let stderr = ChildStderr::from_std(stderr.into())?;
++
++    let launch = Launch::new(job, &[&child_stdin, &child_stdout, &child_stderr])?;
++    drop((child_stdin, child_stdout, child_stderr));
++    let child = launch.create_workload(program, directory, command_line, environment)?;
++    let process = launch.start_workload(child).await?;
++    Ok(Spawned { process, stdin, stdout, stderr })
++}
++
++/// Owns an unfinished launch. The helper never runs. Until the workload is
++/// resumed, any failure rolls back all members of this new job.
++struct Launch<'a> {
++    job: &'a Job,
++    helper: Process,
++    // Numeric handle values local to the suspended helper. No pointer from
++    // that process is dereferenced here.
++    inherited: [usize; 3],
++    started: bool,
++}
++
++impl<'a> Launch<'a> {
++    fn new(job: &'a Job, stdio: &[&OwnedHandle; 3]) -> io::Result<Self> {
++        let executable = env::current_exe()?;
++        let jobs = [job.raw()];
++        let mut attributes = Attributes::with_capacity(1)?;
++        attributes.set_handles(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?;
++        let helper = create_suspended(
++            &executable, None, None, &[0, 0], &mut attributes, None,
++        )?;
++        let mut launch = Self {
++            job,
++            helper: helper.process,
++            inherited: [0; 3],
++            started: false,
++        };
++        drop(helper.thread);
++        launch.check_membership(&launch.helper)?;
++        for (slot, source) in launch.inherited.iter_mut().zip(stdio) {
++            *slot = duplicate_into(source, &launch.helper)? as usize;
++        }
++        Ok(launch)
++    }
++
++    fn create_workload(
++        &self,
++        program: &Path,
++        directory: &Path,
++        command_line: &mut [u16],
++        environment: &[u16],
++    ) -> io::Result<Suspended> {
++        let parent = [self.helper.0.as_raw_handle()];
++        let inherited = self.inherited.map(|handle| handle as HANDLE);
++        let mut attributes = Attributes::with_capacity(2)?;
++        attributes.set_handles(PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, &parent)?;
++        attributes.set_handles(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &inherited)?;
++        // The kernel inherits the parent's existing job chain. The helper
++        // joined the workload job under any enclosing non-breakaway jobs,
++        // and no breakaway flags are requested for the workload.
++        let child = create_suspended(
++            program, Some(directory), Some(command_line), environment, &mut attributes,
++            Some(inherited),
++        )?;
++        if let Err(error) = self.check_membership(&child.process) {
++            if let Err(cleanup_error) = child.process.terminate() {
++                tracing::warn!(error = ?cleanup_error, "terminating an unverified host process failed");
++            }
++            return Err(error);
++        }
++        Ok(child)
++    }
++
++    async fn start_workload(self, child: Suspended) -> io::Result<Process> {
++        // Terminate the helper by process handle. The shared job remains
++        // armed and the child keeps its inherited stdio. Waiting until the
++        // helper exits also closes its copies before user code runs.
++        self.helper.terminate()?;
++        self.resume_after_helper_exit(child).await
++    }
++
++    async fn resume_after_helper_exit(mut self, child: Suspended) -> io::Result<Process> {
++        // The launch guard remains in this future across the wait. Dropping
++        // it terminates the job while the workload is still suspended.
++        tokio::time::timeout(HELPER_WAIT, async {
++            while self.helper.try_wait()?.is_none() {
++                tokio::time::sleep(HELPER_POLL).await;
++            }
++            Ok::<(), io::Error>(())
++        })
++        .await
++        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "waiting for host stdio helper"))??;
++        // SAFETY: the owned handle is the workload's initial thread;
++        // its process has already been checked against this job.
++        match unsafe { ResumeThread(child.thread.as_raw_handle()) } {
++            1 => {
++                self.started = true;
++                Ok(child.process)
++            }
++            u32::MAX => Err(io::Error::last_os_error()),
++            _ => Err(io::Error::other("unexpected initial suspension count for host command")),
++        }
++    }
++
++    fn check_membership(&self, process: &Process) -> io::Result<()> {
++        if self.job.contains(process)? {
++            Ok(())
++        } else {
++            Err(io::Error::other("suspended host process did not inherit the workload job"))
++        }
++    }
++}
++
++impl Drop for Launch<'_> {
++    fn drop(&mut self) {
++        if !self.started {
++            if let Err(error) = self.job.terminate() {
++                tracing::warn!(?error, "terminating an unfinished Windows host launch failed");
++            }
++            if matches!(self.helper.try_wait(), Ok(None)) {
++                let _ = self.helper.terminate();
++            }
++        }
++    }
++}
++
++struct Suspended {
++    process: Process,
++    thread: OwnedHandle,
++}
++
++fn create_suspended(
++    executable: &Path,
++    directory: Option<&Path>,
++    command_line: Option<&mut [u16]>,
++    environment: &[u16],
++    attributes: &mut Attributes<'_>,
++    stdio: Option<[HANDLE; 3]>,
++) -> io::Result<Suspended> {
++    let application = wide_nul(executable.as_os_str())?;
++    let directory = directory.map(|path| wide_nul(path.as_os_str())).transpose()?;
++    if command_line.as_ref().is_some_and(|line| line.last() != Some(&0))
++        || !environment.ends_with(&[0, 0])
++    {
++        return Err(io::Error::new(io::ErrorKind::InvalidInput, "unterminated Windows launch data"));
++    }
++    let mut startup = STARTUPINFOEXW::default();
++    startup.StartupInfo.cb = struct_size::<STARTUPINFOEXW>();
++    startup.lpAttributeList = attributes.raw();
++    if let Some([input, output, error]) = stdio {
++        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
++        startup.StartupInfo.hStdInput = input;
++        startup.StartupInfo.hStdOutput = output;
++        startup.StartupInfo.hStdError = error;
++    }
++    let mut process = PROCESS_INFORMATION::default();
++    // SAFETY: all supplied paths and the optional writable command line are
++    // NUL-terminated. The environment block is double-NUL-terminated.
++    // StartupInfo is the leading member of STARTUPINFOEXW. The attributes
++    // and their handle arrays stay alive, along with every referenced handle.
++    // The helper has inheritance disabled. The workload gets only its three
++    // designated parent stdio handles, without an inherited console.
++    let created = unsafe {
++        CreateProcessW(
++            application.as_ptr(),
++            command_line.map_or(null_mut(), <[u16]>::as_mut_ptr),
++            null(),
++            null(),
++            i32::from(stdio.is_some()),
++            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED | CREATE_NO_WINDOW,
++            environment.as_ptr().cast(),
++            directory.as_ref().map_or(null(), |path| path.as_ptr()),
++            &raw const startup.StartupInfo,
++            &raw mut process,
++        )
++    };
++    if created == 0 {
++        return Err(io::Error::last_os_error());
++    }
++    // SAFETY: a successful create returned both handles with ownership.
++    Ok(unsafe {
++        Suspended {
++            process: Process(OwnedHandle::from_raw_handle(process.hProcess)),
++            thread: OwnedHandle::from_raw_handle(process.hThread),
++        }
++    })
++}
++
++fn duplicate_into(source: &OwnedHandle, helper: &Process) -> io::Result<HANDLE> {
++    let mut target = null_mut();
++    // SAFETY: both process handles and source are valid; target is writable.
++    // The result is a handle in the suspended helper only. It remains valid
++    // until that process exits and must never be closed in this process.
++    if unsafe {
++        DuplicateHandle(
++            GetCurrentProcess(), source.as_raw_handle(), helper.0.as_raw_handle(),
++            &raw mut target, 0, 1, DUPLICATE_SAME_ACCESS,
++        )
++    } == 0 {
++        return Err(io::Error::last_os_error());
++    }
++    Ok(target)
++}
++
++/// The child uses synchronous stdio. The parent pipe is overlapped, as
++/// required by the standard library's Windows ChildStdin/Stdout/Stderr.
++fn pipe(parent_writes: bool) -> io::Result<(OwnedHandle, OwnedHandle)> {
++    let name = format!(r"\\.\pipe\sandbox-driver-host-{}", random_name()?);
++    let wide_name = wide_nul(name.as_ref())?;
++    let (direction, access) = if parent_writes {
++        (PIPE_ACCESS_OUTBOUND, GENERIC_READ)
++    } else {
++        (PIPE_ACCESS_INBOUND, GENERIC_WRITE)
++    };
++    // SAFETY: the pipe name is NUL-terminated; the server is non-inheritable.
++    // One instance and remote-client rejection keep the pipe local to the
++    // paired endpoint. CreateFileW connects that endpoint synchronously.
++    let handle = unsafe {
++        CreateNamedPipeW(
++            wide_name.as_ptr(),
++            direction | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
++            PIPE_REJECT_REMOTE_CLIENTS,
++            1,
++            65_536,
++            65_536,
++            0,
++            null(),
++        )
++    };
++    if handle == INVALID_HANDLE_VALUE {
++        return Err(io::Error::last_os_error());
++    }
++    // SAFETY: successful pipe creation returned an owned handle.
++    let parent = unsafe { OwnedHandle::from_raw_handle(handle) };
++    let child = open_child_stdio(&name, access)?;
++    Ok((parent, child))
++}
++
++fn open_child_stdio(name: &str, access: u32) -> io::Result<OwnedHandle> {
++    let wide = wide_nul(name.as_ref())?;
++    // SAFETY: the name is NUL-terminated. NULL security attributes select
++    // the default descriptor and a non-inheritable handle.
++    let handle = unsafe {
++        CreateFileW(
++            wide.as_ptr(),
++            access,
++            FILE_SHARE_READ | FILE_SHARE_WRITE,
++            null(),
++            OPEN_EXISTING,
++            FILE_ATTRIBUTE_NORMAL,
++            null_mut(),
++        )
++    };
++    if handle == INVALID_HANDLE_VALUE {
++        return Err(io::Error::last_os_error());
++    }
++    // SAFETY: successful open returned one owned handle.
++    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
++}
++
++struct Attributes<'a> {
++    storage: Vec<usize>,
++    _values: PhantomData<&'a [HANDLE]>,
++}
++
++impl<'a> Attributes<'a> {
++    fn with_capacity(count: u32) -> io::Result<Self> {
++        let mut bytes = 0;
++        // SAFETY: a NULL list queries the required allocation size.
++        unsafe { InitializeProcThreadAttributeList(null_mut(), count, 0, &raw mut bytes) };
++        if bytes == 0 {
++            return Err(io::Error::last_os_error());
++        }
++        let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
++        // SAFETY: storage has at least the requested byte count and
++        // pointer alignment. On success it is owned by Attributes.
++        if unsafe {
++            InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), count, 0, &raw mut bytes)
++        } == 0
++        {
++            return Err(io::Error::last_os_error());
++        }
++        Ok(Self { storage, _values: PhantomData })
++    }
++
++    fn set_handles(&mut self, kind: u32, handles: &'a [HANDLE]) -> io::Result<()> {
++        // SAFETY: the initialized list is mutable. The attribute kind
++        // expects a handle array whose storage outlives the list.
++        if unsafe {
++            UpdateProcThreadAttribute(
++                self.raw(),
++                0,
++                kind as usize,
++                handles.as_ptr().cast(),
++                size_of_val(handles),
++                null_mut(),
++                null(),
++            )
++        } == 0
++        {
++            return Err(io::Error::last_os_error());
++        }
++        Ok(())
++    }
++
++    fn raw(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
++        self.storage.as_mut_ptr().cast()
++    }
++}
++
++#[cfg(test)]
++mod tests;
++
++impl Drop for Attributes<'_> {
++    fn drop(&mut self) {
++        // SAFETY: the list was initialized and has not yet been deleted.
++        unsafe { DeleteProcThreadAttributeList(self.raw()) };
++    }
++}
+diff --git a/crates/sandbox-driver-host/src/win32/launch/tests.rs b/crates/sandbox-driver-host/src/win32/launch/tests.rs
+new file mode 100644
+index 0000000..ed4b55e
+--- /dev/null
++++ b/crates/sandbox-driver-host/src/win32/launch/tests.rs
+@@ -0,0 +1,277 @@
++#![allow(clippy::unwrap_used, reason = "bounded Windows launch probes")]
++
++use std::ffi::OsStr;
++use std::io::{Read, Write};
++use std::path::PathBuf;
++use std::process::Stdio;
++use std::time::Duration;
++use std::{env, fs};
++
++use tokio::io::{AsyncReadExt, AsyncWriteExt};
++use tokio::process::Command;
++use tokio::runtime::Builder;
++use tokio::time;
++use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
++use windows_sys::Win32::System::Threading::{CREATE_SUSPENDED, GetProcessId};
++
++use super::{AsRawHandle, Job, Launch, OwnedHandle, Path, Process, io, pipe, random_name, spawn};
++
++const TIMEOUT: Duration = Duration::from_secs(8);
++const FIXTURE: &str = "win32::launch::tests::fixture";
++const ROLES: &str = "W29_PROBE_ROLE";
++const ROOT: &str = "W29_PROBE_ROOT";
++const OUTER: &str = "W29_PROBE_OUTER";
++const EXPIRY: Duration = Duration::from_secs(25);
++const TOKEN: &[u8] = b"bounded W29 native stdin";
++
++#[tokio::test]
++async fn designated_parent_preserves_outer_job_and_isolates_piped_stdio() {
++    verify_owner("roundtrip").await;
++}
++
++#[tokio::test]
++async fn designated_parent_crash_cleans_both_launch_stages() {
++    verify_owner("before-workload").await;
++    verify_owner("after-workload").await;
++}
++
++#[tokio::test(flavor = "current_thread")]
++async fn delayed_helper_exit_yields_and_cancel_kills_the_suspended_launch() {
++    let root = Scratch::new();
++    let name = format!("Global\\sandbox-driver-host-probe-{}", random_name().unwrap());
++    let job = Job::create(&name).unwrap();
++    let executable = env::current_exe().unwrap();
++    let (_stdin, input) = pipe(true).unwrap();
++    let (_stdout, output) = pipe(false).unwrap();
++    let (_stderr, error) = pipe(false).unwrap();
++    let launch = Launch::new(&job, &[&input, &output, &error]).unwrap();
++    let mut line = fixture_line(&executable);
++    let env = environment(&[(ROLES, "workload")]);
++    let child = launch.create_workload(&executable, &root.0, &mut line, &env).unwrap();
++    let helper = Process::observe(pid(&launch.helper)).unwrap();
++    let workload = Process::observe(pid(&child.process)).unwrap();
++    // Withhold the termination request so the real exit wait is forced to
++    // stay pending. On this single-thread runtime the short timer can only
++    // win if the wait yields.
++    let mut pending = Box::pin(launch.resume_after_helper_exit(child));
++    tokio::select! {
++        result = &mut pending => panic!("unexpected launch completion: {:?}", result.err()),
++        () = time::sleep(Duration::from_millis(50)) => {}
++    }
++    assert!(helper.try_wait().unwrap().is_none());
++    assert!(workload.try_wait().unwrap().is_none());
++    drop(pending);
++    exited(&helper).await;
++    exited(&workload).await;
++}
++
++#[test]
++#[ignore = "subprocess for designated-parent probes"]
++fn fixture() {
++    let role = env::var(ROLES).unwrap();
++    if role == "workload" {
++        let mut input = Vec::new();
++        io::stdin().read_to_end(&mut input).unwrap();
++        assert_eq!(input, TOKEN);
++        io::stdout().write_all(&input).unwrap();
++        io::stderr().write_all(TOKEN).unwrap();
++        return;
++    }
++    let outer = Job::open_for_stop(&env::var(OUTER).unwrap()).unwrap().unwrap();
++    let root = PathBuf::from(env::var_os(ROOT).unwrap());
++    Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
++        probe_owner(&role, &root, &outer).await;
++    });
++}
++
++async fn verify_owner(role: &str) {
++    let root = Scratch::new();
++    let name = format!("Global\\sandbox-driver-host-probe-{}", random_name().unwrap());
++    let outer = Job::create(&name).unwrap();
++    let executable = env::current_exe().unwrap();
++    let mut line = fixture_line(&executable);
++    let environment = environment(&[(OUTER, &name), (ROLES, role), (ROOT, root.0.to_str().unwrap())]);
++    let owner = spawn(&outer, &executable, &root.0, &mut line, &environment, false).await.unwrap();
++    if role == "roundtrip" {
++        let status = exited(&owner.process).await;
++        let mut stdout = owner.stdout;
++        let mut stderr = owner.stderr;
++        let mut output = String::new();
++        let mut message = String::new();
++        time::timeout(TIMEOUT, async {
++            stdout.read_to_string(&mut output).await.unwrap();
++            stderr.read_to_string(&mut message).await.unwrap();
++        }).await.unwrap();
++        assert!(status.success(), "designated-parent fixture failed: {output}\n{message}");
++        return;
++    }
++    let members = time::timeout(TIMEOUT, async {
++        loop {
++            if let Ok(pids) = fs::read_to_string(root.0.join("barrier")) {
++                return pids.split_whitespace()
++                    .map(|pid| Process::observe(pid.parse().unwrap()).unwrap())
++                    .collect::<Vec<_>>();
++            }
++            assert!(owner.process.try_wait().unwrap().is_none(), "probe owner exited before barrier");
++            time::sleep(Duration::from_millis(20)).await;
++        }
++    }).await.unwrap();
++    assert_eq!(members.len(), if role == "before-workload" { 1 } else { 2 });
++    assert!(members.iter().all(|member| member.try_wait().unwrap().is_none()));
++    owner.process.abort_fixture().unwrap();
++    assert!(!exited(&owner.process).await.success());
++    for member in &members {
++        // Windows can report zero when the kernel applies kill-on-close.
++        // The retained process handle becoming signaled proves exit.
++        exited(member).await;
++    }
++    time::timeout(TIMEOUT, async {
++        while !outer.is_empty().unwrap() {
++            time::sleep(Duration::from_millis(20)).await;
++        }
++    }).await.unwrap();
++}
++
++async fn probe_owner(role: &str, root: &Path, outer: &Job) {
++    // A separate designated-parent job is deliberately avoided. The helper
++    // and workload should be siblings in terms of lifetime, sharing this job.
++    let name = format!("Global\\sandbox-driver-host-probe-{}", random_name().unwrap());
++    let workload = Job::create(&name).unwrap();
++    let executable = env::current_exe().unwrap();
++    let (stdin, source_stdin) = pipe(true).unwrap();
++    let (stdout, source_stdout) = pipe(false).unwrap();
++    let (stderr, source_stderr) = pipe(false).unwrap();
++    let launch = Launch::new(&workload, &[&source_stdin, &source_stdout, &source_stderr]).unwrap();
++    assert!(outer.contains(&launch.helper).unwrap());
++    assert!(workload.contains(&launch.helper).unwrap());
++    for handle in [&stdin, &source_stdin, &stdout, &source_stdout, &stderr, &source_stderr, &launch.helper.0] {
++        assert!(not_inheritable(handle));
++    }
++    drop((source_stdin, source_stdout, source_stderr));
++    if role == "before-workload" {
++        pause(root, &[pid(&launch.helper)]).await;
++        unreachable!();
++    }
++
++    // Start an unrelated blanket-inheriting process while the remote
++    // inheritable handles exist, and keep it alive until after checking EOF.
++    let mut unrelated = (role == "roundtrip").then(unrelated);
++    let mut line = fixture_line(&executable);
++    let environment = environment(&[(ROLES, "workload")]);
++    let child = launch.create_workload(&executable, root, &mut line, &environment).unwrap();
++    assert!(outer.contains(&child.process).unwrap());
++    assert!(workload.contains(&child.process).unwrap());
++    if role == "after-workload" {
++        pause(root, &[pid(&launch.helper), pid(&child.process)]).await;
++        unreachable!();
++    }
++
++    let helper = Process::observe(pid(&launch.helper)).unwrap();
++    let child = launch.start_workload(child).await.unwrap();
++    assert!(!helper.try_wait().unwrap().unwrap().success());
++    assert!(child.try_wait().unwrap().is_none(), "helper-only termination affected the workload");
++
++    let mut stdin = tokio::process::ChildStdin::from_std(stdin.into()).unwrap();
++    let mut stdout = tokio::process::ChildStdout::from_std(stdout.into()).unwrap();
++    let mut stderr = tokio::process::ChildStderr::from_std(stderr.into()).unwrap();
++    let mut out = Vec::new();
++    let mut err = Vec::new();
++    let sent = async move { stdin.write_all(TOKEN).await };
++    let result = time::timeout(TIMEOUT, async {
++        tokio::join!(sent, stdout.read_to_end(&mut out), stderr.read_to_end(&mut err), exited(&child))
++    }).await;
++    let mut sibling = unrelated.take().unwrap();
++    let alive_at_eof = sibling.try_wait().unwrap().is_none();
++    time::timeout(TIMEOUT, sibling.kill()).await.unwrap().unwrap();
++    if result.is_err() && child.try_wait().unwrap().is_none() {
++        child.abort_fixture().unwrap();
++    }
++    let (input, output, errors, status) = result.expect("piped stdin and EOF settle with sibling alive");
++    input.unwrap();
++    output.unwrap();
++    errors.unwrap();
++    assert!(alive_at_eof);
++    assert!(status.success(), "workload stderr: {}", String::from_utf8_lossy(&err));
++    assert!(out.windows(TOKEN.len()).any(|window| window == TOKEN));
++    assert!(err.windows(TOKEN.len()).any(|window| window == TOKEN));
++}
++
++fn not_inheritable(handle: &OwnedHandle) -> bool {
++    let mut flags = 0;
++    // SAFETY: the handle is live and flags is writable.
++    assert_ne!(unsafe { GetHandleInformation(handle.as_raw_handle(), &raw mut flags) }, 0);
++    flags & HANDLE_FLAG_INHERIT == 0
++}
++
++fn pid(process: &Process) -> u32 {
++    // SAFETY: querying a process whose identity is held by an owned handle.
++    let id = unsafe { GetProcessId(process.0.as_raw_handle()) };
++    assert_ne!(id, 0);
++    id
++}
++
++async fn exited(process: &Process) -> std::process::ExitStatus {
++    time::timeout(TIMEOUT, async {
++        loop {
++            if let Some(status) = process.try_wait().unwrap() {
++                return status;
++            }
++            time::sleep(Duration::from_millis(20)).await;
++        }
++    }).await.expect("owned process exited before deadline")
++}
++
++async fn pause(root: &Path, pids: &[u32]) {
++    let pending = root.join("pending");
++    let data: Vec<String> = pids.iter().map(ToString::to_string).collect();
++    fs::write(&pending, data.join(" ")).unwrap();
++    fs::rename(&pending, root.join("barrier")).unwrap();
++    time::sleep(EXPIRY).await;
++}
++
++fn environment(values: &[(&str, &str)]) -> Vec<u16> {
++    let mut block = Vec::new();
++    for (key, value) in values {
++        block.extend(key.encode_utf16().chain([u16::from(b'=')]).chain(value.encode_utf16()).chain([0]));
++    }
++    block.push(0);
++    block
++}
++
++fn fixture_line(executable: &Path) -> Vec<u16> {
++    use std::os::windows::ffi::OsStrExt;
++
++    [u16::from(b'"')].into_iter()
++        .chain(executable.as_os_str().encode_wide())
++        .chain(OsStr::new(&format!("\" --exact {FIXTURE} --ignored")).encode_wide())
++        .chain([0])
++        .collect()
++}
++
++fn unrelated() -> tokio::process::Child {
++    Command::new(env::current_exe().unwrap())
++        .creation_flags(CREATE_SUSPENDED)
++        .env_clear()
++        .stdin(Stdio::null())
++        .stdout(Stdio::null())
++        .stderr(Stdio::null())
++        .kill_on_drop(true)
++        .spawn()
++        .unwrap()
++}
++
++struct Scratch(PathBuf);
++
++impl Scratch {
++    fn new() -> Self {
++        let path = env::temp_dir().join(format!("sandbox-w29-probe-{}", random_name().unwrap()));
++        fs::create_dir(&path).unwrap();
++        Self(path)
++    }
++}
++
++impl Drop for Scratch {
++    fn drop(&mut self) {
++        let _ = fs::remove_dir_all(&self.0);
++    }
++}
