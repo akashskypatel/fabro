@@ -6,7 +6,7 @@
 mod store;
 
 use std::collections::HashMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::{fmt, io};
 
 use chrono::{DateTime, Utc};
@@ -14,6 +14,8 @@ pub use fabro_db::ImportReport;
 use fabro_static::EnvVars;
 pub use fabro_types::SecretType;
 use fabro_types::{SecretMetadata, is_env_style_name};
+#[cfg(windows)]
+use fabro_util::private_file;
 pub use store::{
     SecretSnapshot, SecretStore, SecretStoreError, SecretStoreWrite, import_legacy_json_once,
 };
@@ -230,18 +232,12 @@ impl Vault {
             return Ok(());
         }
 
-        if !name.starts_with('/') || name.ends_with('/') || name.contains('\0') {
-            return Err(Error::InvalidName(name.to_string()));
-        }
-
-        let path = Path::new(name);
-        if !path.is_absolute() {
-            return Err(Error::InvalidName(name.to_string()));
-        }
-
-        if path
-            .components()
-            .any(|component| matches!(component, Component::ParentDir))
+        // The name addresses the run sandbox. A drive prefix on the server
+        // does not determine whether the destination is absolute.
+        if !name.starts_with('/')
+            || name.ends_with('/')
+            || name.contains('\0')
+            || name.split(['/', '\\']).any(|component| component == "..")
         {
             return Err(Error::InvalidName(name.to_string()));
         }
@@ -259,23 +255,31 @@ impl Vault {
         std::fs::create_dir_all(&parent)
             .map_err(|err| io_context("create vault directory", &parent, &err))?;
 
-        let file_name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("secrets.json");
-        let tmp_path = parent.join(format!(".{file_name}.tmp-{}", ulid::Ulid::new()));
         let json = serde_json::to_vec_pretty(&self.entries)?;
-        std::fs::write(&tmp_path, json)
-            .map_err(|err| io_context("write vault temp file", &tmp_path, &err))?;
-        set_private_permissions(&tmp_path)?;
-        std::fs::rename(&tmp_path, path).map_err(|err| {
-            io_context(
-                &format!("rename vault temp file to {}", path.display()),
-                &tmp_path,
-                &err,
-            )
-        })?;
-        Ok(())
+
+        #[cfg(windows)]
+        return private_file::write_atomic(path, &json)
+            .map_err(|err| io_context("write private vault file", path, &err).into());
+
+        #[cfg(not(windows))]
+        {
+            let file_name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("secrets.json");
+            let tmp_path = parent.join(format!(".{file_name}.tmp-{}", ulid::Ulid::new()));
+            std::fs::write(&tmp_path, json)
+                .map_err(|err| io_context("write vault temp file", &tmp_path, &err))?;
+            set_private_permissions(&tmp_path)?;
+            std::fs::rename(&tmp_path, path).map_err(|err| {
+                io_context(
+                    &format!("rename vault temp file to {}", path.display()),
+                    &tmp_path,
+                    &err,
+                )
+            })?;
+            Ok(())
+        }
     }
 }
 
@@ -294,7 +298,7 @@ fn set_private_permissions(path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn set_private_permissions(_path: &Path) -> Result<(), Error> {
     Ok(())
 }
@@ -302,6 +306,33 @@ fn set_private_permissions(_path: &Path) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn legacy_vault_creates_and_replaces_private_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy secrets.json");
+        let mut vault = Vault::load(path.clone()).unwrap();
+        vault
+            .set("TEST_TOKEN", "first", SecretType::Token, None)
+            .unwrap();
+        assert!(private_file::is_private(&path).unwrap());
+
+        let output = std::process::Command::new("icacls")
+            .arg(&path)
+            .args(["/grant", "*S-1-1-0:(R)"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(!private_file::is_private(&path).unwrap());
+
+        vault
+            .set("TEST_TOKEN", "second", SecretType::Token, None)
+            .unwrap();
+        assert!(private_file::is_private(&path).unwrap());
+        let reloaded = Vault::load(path).unwrap();
+        assert_eq!(reloaded.get("TEST_TOKEN"), Some("second"));
+    }
 
     #[test]
     fn load_missing_file_returns_empty_store() {
@@ -354,6 +385,34 @@ mod tests {
         store.remove("OPENAI_API_KEY").unwrap();
 
         assert_eq!(store.get("OPENAI_API_KEY"), None);
+    }
+
+    #[test]
+    fn file_secret_names_use_the_sandbox_path_namespace() {
+        for name in [
+            "/home/fabro/.netrc",
+            "/run/secrets/key with spaces.pem",
+            "GITHUB_APP_PRIVATE_KEY",
+        ] {
+            assert!(Vault::validate_name(name, SecretType::File).is_ok(), "{name:?}");
+        }
+
+        for name in [
+            "",
+            "/",
+            "/run/secrets/",
+            "relative/key.pem",
+            r"C:\run\secrets\key.pem",
+            "/run/../key.pem",
+            r"/run\../key.pem",
+            r"/run/..\key.pem",
+            "/run/key\0.pem",
+        ] {
+            assert!(matches!(
+                Vault::validate_name(name, SecretType::File),
+                Err(super::Error::InvalidName(ref rejected)) if rejected == name
+            ));
+        }
     }
 
     #[test]

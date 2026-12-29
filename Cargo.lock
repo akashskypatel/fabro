@@ -2948,6 +2948,7 @@ dependencies = [
  "fabro-db",
  "fabro-static",
  "fabro-types",
+ "fabro-util",
  "serde",
  "serde_json",
  "sqlx",
