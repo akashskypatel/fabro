@@ -1,0 +1,248 @@
+From db58d18f846c4f1d24dfa14d1c2c1fffcfe54b9f Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Mon, 28 Dec 2026 18:41:53 -0800
+Subject: [PATCH] Run selected host exec fixtures natively on Windows
+
+---
+ .../sandbox-driver-host/tests/exec_drain.rs   | 41 +++++++++---
+ crates/sandbox-driver-host/tests/host.rs      | 66 ++++++++++++++++---
+ .../tests/support/native_exec.rs              | 28 ++++++++
+ 3 files changed, 116 insertions(+), 19 deletions(-)
+ create mode 100644 crates/sandbox-driver-host/tests/support/native_exec.rs
+
+diff --git a/crates/sandbox-driver-host/tests/exec_drain.rs b/crates/sandbox-driver-host/tests/exec_drain.rs
+index 6b8aa46..286fe59 100644
+--- a/crates/sandbox-driver-host/tests/exec_drain.rs
++++ b/crates/sandbox-driver-host/tests/exec_drain.rs
+@@ -13,6 +13,10 @@ use tokio::task::JoinSet;
+ use tokio::time;
+ use tokio_util::sync::CancellationToken;
+
++#[cfg(windows)]
++#[path = "support/native_exec.rs"]
++mod native_exec;
++
+ #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+ async fn concurrent_sandboxes_do_not_keep_each_others_output_open() {
+     let provider = HostProvider::new();
+@@ -32,10 +36,17 @@ async fn concurrent_sandboxes_do_not_keep_each_others_output_open() {
+         let barrier = Arc::clone(&barrier);
+         jobs.spawn(async move {
+             barrier.wait().await;
++            #[cfg(not(windows))]
++            let spec = ExecSpec::bash("printf stdout; printf stderr >&2");
++            #[cfg(windows)]
++            let spec = native_exec::powershell(
++                "[Console]::Write('stdout'); [Console]::Error.Write('stderr')",
++            )
++            .timeout(Duration::from_secs(15));
+             for _ in 0..16 {
+                 let result = sandbox
+                     .exec()
+-                    .run(&ExecSpec::bash("printf stdout; printf stderr >&2"))
++                    .run(&spec)
+                     .await?;
+                 assert!(result.success());
+                 assert_eq!(result.stdout, b"stdout");
+@@ -89,18 +100,30 @@ async fn blocked_drain(leader_exits: bool, timeout: bool) {
+         retained_output_limit: Some(2),
+         ..ExecControls::buffered()
+     };
+-    let script = if leader_exits {
+-        "printf output"
+-    } else {
+-        "printf output; exec sleep 300"
+-    };
++    #[cfg(not(windows))]
++    let (spec, deadline, test_bound) = (
++        ExecSpec::bash(if leader_exits { "printf output" } else { "printf output; exec sleep 300" }),
++        Duration::from_millis(300),
++        Duration::from_secs(3),
++    );
++    #[cfg(windows)]
++    let (spec, deadline, test_bound) = (
++        native_exec::powershell(if leader_exits {
++            "[Console]::Write('output')"
++        } else {
++            "[Console]::Write('output'); [Console]::Out.Flush(); Start-Sleep -Seconds 30"
++        }),
++        // Allow the native shell to initialize before testing a blocked sink.
++        Duration::from_secs(3),
++        Duration::from_secs(8),
++    );
+     let spec = if timeout {
+-        ExecSpec::bash(script).timeout(Duration::from_millis(300))
++        spec.timeout(deadline)
+     } else {
+-        ExecSpec::bash(script).no_timeout()
++        spec.no_timeout()
+     };
+     let exec = sandbox.exec();
+-    let outcome = time::timeout(Duration::from_secs(3), async {
++    let outcome = time::timeout(test_bound, async {
+         tokio::join!(exec.run_streaming(&spec, controls), async {
+             entered.notified().await;
+             if !timeout {
+diff --git a/crates/sandbox-driver-host/tests/host.rs b/crates/sandbox-driver-host/tests/host.rs
+index fd836fb..e7bb6cf 100644
+--- a/crates/sandbox-driver-host/tests/host.rs
++++ b/crates/sandbox-driver-host/tests/host.rs
+@@ -20,6 +20,10 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+ use tokio::{fs as tokio_fs, time};
+ use tokio_util::sync::CancellationToken;
+
++#[cfg(windows)]
++#[path = "support/native_exec.rs"]
++mod native_exec;
++
+ type SeenChunks = Arc<Mutex<Vec<(OutputStream, Vec<u8>)>>>;
+
+ #[derive(Default)]
+@@ -290,7 +294,21 @@ async fn exec_honors_env_working_dir_and_stdin() {
+     let provider = HostProvider::new();
+     let sandbox = provider.create(&host_spec(), None).await.expect("create");
+
+-    let spec = ExecSpec::bash("echo \"$GREETING $(basename \"$PWD\")\"; cat")
++    #[cfg(not(windows))]
++    let spec = ExecSpec::bash("echo \"$GREETING $(basename \"$PWD\")\"; cat");
++    #[cfg(windows)]
++    let spec = {
++        sandbox
++            .fs()
++            .write("native-cwd/marker", b"")
++            .await
++            .expect("create working directory");
++        native_exec::powershell(
++            "[Console]::WriteLine($env:GREETING + ' ' + [IO.Path]::GetFileName([Environment]::CurrentDirectory)); [Console]::OpenStandardInput().CopyTo([Console]::OpenStandardOutput())",
++        )
++        .working_dir("native-cwd")
++    };
++    let spec = spec
+         .env_var("GREETING", "hello")
+         .stdin(b"from-stdin".to_vec())
+         .timeout(Duration::from_secs(10));
+@@ -299,6 +317,8 @@ async fn exec_honors_env_working_dir_and_stdin() {
+     let stdout = result.stdout_lossy();
+     assert!(stdout.starts_with("hello "), "stdout: {stdout}");
+     assert!(stdout.contains("from-stdin"));
++    #[cfg(windows)]
++    assert_eq!(stdout.lines().next(), Some("hello native-cwd"));
+
+     sandbox.delete().await.expect("delete");
+ }
+@@ -405,9 +425,11 @@ async fn exec_timeout_kills_the_process_tree() {
+     let provider = HostProvider::new();
+     let sandbox = provider.create(&host_spec(), None).await.expect("create");
+
+-    let spec = ExecSpec::new("sleep")
+-        .arg("30")
+-        .timeout(Duration::from_millis(300));
++    #[cfg(not(windows))]
++    let spec = ExecSpec::new("sleep").arg("30");
++    #[cfg(windows)]
++    let spec = native_exec::powershell("Start-Sleep -Seconds 30");
++    let spec = spec.timeout(Duration::from_millis(300));
+     let started = Instant::now();
+     let result = sandbox
+         .exec()
+@@ -550,9 +572,14 @@ async fn streaming_separates_streams_and_caps_retention() {
+         retained_output_limit: Some(1000),
+         ..ExecControls::buffered()
+     };
++    #[cfg(not(windows))]
+     let spec =
+-        ExecSpec::bash("echo err-line >&2; for i in $(seq 1 2000); do echo payload-$i; done")
+-            .timeout(Duration::from_secs(30));
++        ExecSpec::bash("echo err-line >&2; for i in $(seq 1 2000); do echo payload-$i; done");
++    #[cfg(windows)]
++    let spec = native_exec::powershell(
++        "[Console]::Error.WriteLine('err-line'); for ($i = 1; $i -le 2000; $i++) { [Console]::WriteLine('payload-' + $i) }",
++    );
++    let spec = spec.timeout(Duration::from_secs(30));
+     let result = sandbox
+         .exec()
+         .run_streaming(&spec, controls)
+@@ -590,16 +617,28 @@ async fn spawn_stdio_round_trips_lines() {
+     let provider = HostProvider::new();
+     let sandbox = provider.create(&host_spec(), None).await.expect("create");
+
++    #[cfg(not(windows))]
++    let spec = SpawnSpec::new("cat");
++    #[cfg(windows)]
++    let spec = {
++        let [program, args @ ..] = native_exec::powershell_argv(
++            "while ($null -ne ($line = [Console]::ReadLine())) { [Console]::Write($line + [char]10); [Console]::Out.Flush() }",
++        );
++        SpawnSpec::new(program).args(args)
++    };
+     let mut process = sandbox
+         .exec()
+-        .spawn_stdio(&SpawnSpec::new("cat"))
++        .spawn_stdio(&spec)
+         .await
+-        .expect("spawn cat");
++        .expect("spawn line echo");
+     process.stdin.write_all(b"ping\n").await.expect("write");
+     process.stdin.flush().await.expect("flush");
+     let mut reader = BufReader::new(process.stdout);
+     let mut line = String::new();
+-    reader.read_line(&mut line).await.expect("read");
++    time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
++        .await
++        .expect("line echoed before deadline")
++        .expect("read");
+     assert_eq!(line, "ping\n");
+
+     process.handle.terminate().await;
+@@ -614,9 +653,16 @@ async fn spawn_stdio_terminate_interrupts_an_inflight_wait() {
+     let provider = HostProvider::new();
+     let sandbox = provider.create(&host_spec(), None).await.expect("create");
+
++    #[cfg(not(windows))]
++    let spec = SpawnSpec::new("sleep").arg("30");
++    #[cfg(windows)]
++    let spec = {
++        let [program, args @ ..] = native_exec::powershell_argv("Start-Sleep -Seconds 30");
++        SpawnSpec::new(program).args(args)
++    };
+     let process = sandbox
+         .exec()
+-        .spawn_stdio(&SpawnSpec::new("sleep").arg("30"))
++        .spawn_stdio(&spec)
+         .await
+         .expect("spawn");
+     let handle: Arc<dyn StdioProcessHandle> = Arc::from(process.handle);
+diff --git a/crates/sandbox-driver-host/tests/support/native_exec.rs b/crates/sandbox-driver-host/tests/support/native_exec.rs
+new file mode 100644
+index 0000000..81edf7f
+--- /dev/null
++++ b/crates/sandbox-driver-host/tests/support/native_exec.rs
+@@ -0,0 +1,28 @@
++//! Windows-only commands for local, non-PTY host integration tests.
++
++use std::env;
++use std::path::PathBuf;
++
++use sandbox_driver::ExecSpec;
++
++pub(super) fn powershell(script: &str) -> ExecSpec {
++    let [program, args @ ..] = powershell_argv(script);
++    ExecSpec::new(program).args(args)
++}
++
++pub(super) fn powershell_argv(script: &str) -> [String; 6] {
++    let system_root = env::var_os("SystemRoot").expect("Windows SystemRoot");
++    let program = PathBuf::from(system_root)
++        .join("System32")
++        .join("WindowsPowerShell")
++        .join("v1.0")
++        .join("powershell.exe");
++    [
++        program.to_string_lossy().into_owned(),
++        "-NoLogo".into(),
++        "-NoProfile".into(),
++        "-NonInteractive".into(),
++        "-Command".into(),
++        script.into(),
++    ]
++}
