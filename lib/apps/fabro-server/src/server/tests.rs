@@ -182,6 +182,11 @@ fn test_app_with_scheduler(state: Arc<AppState>) -> Router {
     crate::test_support::build_test_router(state)
 }
 
+// Serialize the entire TOML string so backslashes and quotes survive parsing.
+fn toml_path(path: &Path) -> toml::Value {
+    toml::Value::String(path.to_str().expect("UTF-8 fixture path").to_owned())
+}
+
 fn test_app_state_with_isolated_storage() -> Arc<AppState> {
     let storage_dir = std::env::temp_dir().join(format!("fabro-server-test-{}", Ulid::new()));
     std::fs::create_dir_all(&storage_dir).expect("test storage dir should be creatable");
@@ -190,12 +195,12 @@ fn test_app_state_with_isolated_storage() -> Arc<AppState> {
 _version = 1
 
 [server.storage]
-root = "{}"
+root = {}
 
 [server.auth]
 methods = ["dev-token"]
 "#,
-        storage_dir.display()
+        toml_path(&storage_dir)
     );
 
     test_app_state_with_options(
@@ -1364,10 +1369,10 @@ id = "local"
 [[run.hooks]]
 name = "marker"
 event = "run_start"
-command = ["touch", "{}"]
+command = ["touch", {}]
 sandbox = false
 "#,
-        marker.display()
+        toml_path(marker)
     )
 }
 
@@ -2804,7 +2809,7 @@ fn worker_command_test_state_inner(
 _version = 1
 
 [server.storage]
-root = "{}"
+root = {}
 
 [server.auth]
 methods = [{}]
@@ -2813,7 +2818,7 @@ methods = [{}]
 allowed_usernames = ["octocat"]
 {extra_config}
 "#,
-        storage_dir.display(),
+        toml_path(storage_dir),
         methods
             .iter()
             .map(|method| format!("\"{method}\""))

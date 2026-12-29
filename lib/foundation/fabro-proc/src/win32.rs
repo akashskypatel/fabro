@@ -329,32 +329,24 @@ pub(crate) fn kill_process(pid: u32) -> bool {
     true
 }
 
-/// Native liveness probe for tests: is a process with this pid still present?
-///
-/// Uses `OpenProcess` with a limited-information query instead of a `tasklist`
-/// shell-out, so a test that must not depend on the labelled tasklist fallback
-/// (contract clause 5) can still observe whether a process is gone. Returns
-/// `false` when the process object no longer exists or cannot be opened.
-///
-/// Test-only: gated so no production code path gains this, and `pub(crate)` so
-/// it stays out of the crate's public API.
-#[cfg(test)]
+/// A process object stays openable after exit while another handle exists.
+/// Only a signaled object or a nonexistent PID establishes that it is gone.
+/// Treat an inaccessible process as live so a failed probe cannot certify cleanup.
 pub(crate) fn process_live(pid: u32) -> bool {
-    // SAFETY: OpenProcess with a limited-information query on a pid is safe; it
-    // either returns a handle or null. The handle is closed immediately below.
-    let handle = unsafe {
-        windows_sys::Win32::System::Threading::OpenProcess(
-            windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION,
-            0,
-            pid,
-        )
-    };
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+
+    // SAFETY: Request only wait access and keep the handle private to this call.
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
     if handle.is_null() {
-        return false;
+        // SAFETY: Read the failure code immediately after OpenProcess.
+        return unsafe { GetLastError() } != ERROR_INVALID_PARAMETER;
     }
-    // SAFETY: CloseHandle on the valid handle OpenProcess just returned.
-    unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
-    true
+    // SAFETY: The process handle remains valid throughout the nonblocking wait.
+    let state = unsafe { WaitForSingleObject(handle, 0) };
+    // SAFETY: This is the only owner of the handle returned by OpenProcess.
+    unsafe { CloseHandle(handle) };
+    state != WAIT_OBJECT_0
 }
 
 #[cfg(test)]

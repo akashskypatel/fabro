@@ -605,11 +605,11 @@ mod tests {
         (holder, child_pid, grandchild_pid)
     }
 
-    /// Wait until neither `a` nor `b` is alive, or panic after `timeout`.
+    /// Wait until all specified processes have exited, or panic after `timeout`.
     #[cfg(windows)]
-    async fn wait_until_dead(a: u32, b: u32, timeout: Duration) {
+    async fn wait_until_dead(pids: &[u32], timeout: Duration) {
         let deadline = Instant::now() + timeout;
-        while crate::win32::process_live(a) || crate::win32::process_live(b) {
+        while pids.iter().copied().any(crate::win32::process_live) {
             if Instant::now() >= deadline {
                 panic!("a process-tree member survived");
             }
@@ -859,8 +859,11 @@ mod tests {
         // Cleanup: holder and tree are detached (no job), so reap them by pid.
         crate::win32::kill_process(child_pid);
         crate::win32::kill_process(grandchild_pid);
-        let _ = holder.kill();
-        let _ = holder.wait().await;
+        time::timeout(Duration::from_secs(5), holder.kill())
+            .await
+            .expect("holder cleanup timed out")
+            .expect("kill and reap the detached holder");
+        wait_until_dead(&[child_pid, grandchild_pid], Duration::from_secs(5)).await;
     }
 
     /// Release-semantics row 2: the holder dies **without** running release (a
@@ -897,10 +900,12 @@ mod tests {
         assert!(crate::win32::kill_process(holder_pid), "the holder is terminated");
         let status = holder.wait().await.expect("the holder is reaped");
         assert!(!status.success(), "the holder was killed: {status}");
+        wait_until_dead(
+            &[holder_pid, child_pid, grandchild_pid],
+            Duration::from_secs(5),
+        )
+        .await;
         assert!(!crate::win32::process_live(holder_pid), "the holder is gone");
-
-        // The tree is killed.
-        wait_until_dead(child_pid, grandchild_pid, Duration::from_secs(5)).await;
 
         // The lock is free.
         let lock = ProcessLock::try_hold(&path)
@@ -942,7 +947,7 @@ mod tests {
         assert!(!status.success(), "the holder was killed: {status}");
 
         // The tree is killed.
-        wait_until_dead(child_pid, grandchild_pid, Duration::from_secs(5)).await;
+        wait_until_dead(&[child_pid, grandchild_pid], Duration::from_secs(5)).await;
 
         // The lock is free.
         let lock = ProcessLock::try_hold(&path)

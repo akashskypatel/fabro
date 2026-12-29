@@ -289,8 +289,7 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::{
-        browser_origin, build_browser_url, dev_token_auth_required_message_with_styles,
-        login_failure_message,
+        build_browser_url, dev_token_auth_required_message_with_styles, login_failure_message,
     };
     use crate::user_config::ServerTarget;
 
@@ -387,16 +386,18 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn auth_login_accepts_http_target() {
         let target = ServerTarget::http_url("http://fabro.example.com/api/v1").unwrap();
-        assert_eq!(browser_origin(&target).unwrap(), "http://fabro.example.com");
+        assert_eq!(super::browser_origin(&target).unwrap(), "http://fabro.example.com");
     }
 
+    #[cfg(unix)]
     #[test]
     fn auth_login_rejects_unix_socket_target() {
         let target = ServerTarget::unix_socket_path("/tmp/fabro.sock").unwrap();
-        let err = browser_origin(&target).unwrap_err();
+        let err = super::browser_origin(&target).unwrap_err();
         assert!(
             err.to_string()
                 .contains("fabro auth login requires an HTTP(S) server target")
