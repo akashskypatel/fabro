@@ -263,7 +263,8 @@ async fn replace_environment_updates_sqlite_and_returns_new_etag() {
     let revision = revision_from(&created);
     let mut replacement = environment_settings("local");
     replacement["labels"] = json!({ "tier": "dev" });
-    replacement["cwd"] = json!("/srv/fabro/local");
+    let local_cwd = temp_dir.path().to_string_lossy().into_owned();
+    replacement["cwd"] = json!(local_cwd);
 
     let response = app
         .oneshot(request_with_if_match(
@@ -291,7 +292,7 @@ async fn replace_environment_updates_sqlite_and_returns_new_etag() {
 
     assert_eq!(body["provider"], "local");
     assert_eq!(body["labels"]["tier"], "dev");
-    assert_eq!(body["cwd"], "/srv/fabro/local");
+    assert_eq!(body["cwd"], local_cwd);
     assert_ne!(body["revision"], revision);
     assert_eq!(etag, format!("\"{}\"", revision_from(&body)));
     assert!(!environment_dir.join("replace-env.toml").exists());
@@ -302,7 +303,7 @@ async fn replace_environment_updates_sqlite_and_returns_new_etag() {
         persisted.settings.labels.get("tier").map(String::as_str),
         Some("dev")
     );
-    assert_eq!(persisted.settings.cwd.as_deref(), Some("/srv/fabro/local"));
+    assert_eq!(persisted.settings.cwd.as_deref(), Some(local_cwd.as_str()));
 }
 
 #[tokio::test]
