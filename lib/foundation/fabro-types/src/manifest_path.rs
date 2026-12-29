@@ -1,5 +1,7 @@
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
+#[cfg(windows)]
+use std::path::Prefix;
 
 use serde::{Deserialize, Serialize};
 
@@ -182,7 +184,23 @@ fn relative_path_from(path: &Path, base: &Path) -> Option<PathBuf> {
         return None;
     }
 
+    // Canonicalization can add the Windows verbatim drive prefix while
+    // the cwd still uses an ordinary drive prefix. Compare drive letters
+    // without rewriting either path or changing how its tail is parsed.
     let mut common = 0;
+    #[cfg(windows)]
+    if path.is_absolute()
+        && base.is_absolute()
+        && let (Component::Prefix(path_prefix), Component::Prefix(base_prefix)) =
+            (path_components[0], base_components[0])
+        && matches!(
+            (path_prefix.kind(), base_prefix.kind()),
+            (Prefix::Disk(a), Prefix::VerbatimDisk(b))
+                | (Prefix::VerbatimDisk(a), Prefix::Disk(b)) if a.eq_ignore_ascii_case(&b)
+        )
+    {
+        common = 1;
+    }
     while common < path_components.len()
         && common < base_components.len()
         && path_components[common] == base_components[common]
@@ -294,6 +312,35 @@ mod tests {
         .unwrap();
 
         assert_eq!(path.as_path(), Path::new("workflow.fabro"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn from_absolute_accepts_mixed_prefixes_on_the_same_drive() {
+        for (file, cwd) in [
+            (r"\\?\C:\repo\.fabro\project.toml", r"C:\repo"),
+            (r"C:\repo\.fabro\project.toml", r"\\?\C:\repo"),
+        ] {
+            assert_eq!(
+                ManifestPath::from_absolute(Path::new(file), Path::new(cwd)),
+                Some(manifest_path(".fabro/project.toml"))
+            );
+            let nested_cwd = Path::new(cwd).join("nested");
+            assert_eq!(
+                ManifestPath::from_absolute(Path::new(file), &nested_cwd),
+                Some(manifest_path("../.fabro/project.toml"))
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn from_absolute_refuses_different_drives() {
+        for file in [r"C:\repo\.fabro\project.toml", r"\\?\C:\repo\.fabro\project.toml"] {
+            for cwd in [r"D:\repo", r"\\?\D:\repo"] {
+                assert!(ManifestPath::from_absolute(Path::new(file), Path::new(cwd)).is_none());
+            }
+        }
     }
 
     #[test]
