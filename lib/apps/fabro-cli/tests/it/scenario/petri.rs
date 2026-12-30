@@ -387,10 +387,16 @@ async fn wait_for_http_ready(
         }
         // The server binds port zero itself and publishes the actual address.
         // A SIGKILL leaves the previous record behind: only trust this child.
-        if let Some(daemon) = ServerDaemon::read(runtime_directory)
-            .expect("the server record reads")
-            .filter(|daemon| daemon.pid == child.id())
-        {
+        let record = match ServerDaemon::read(runtime_directory) {
+            Ok(record) => record,
+            // Publication renames the file just before closing the exclusive
+            // handle. Retry only this sharing violation under the same deadline.
+            #[cfg(windows)]
+            Err(error) if error.downcast_ref::<std::io::Error>()
+                .is_some_and(|cause| cause.raw_os_error() == Some(32)) => None,
+            Err(error) => panic!("the server record reads: {error:#}"),
+        };
+        if let Some(daemon) = record.filter(|daemon| daemon.pid == child.id()) {
             let base_url = daemon.bind.to_target();
             match client
                 .get(format!("{base_url}/health"))

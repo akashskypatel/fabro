@@ -884,7 +884,9 @@ where
 
     #[cfg(windows)]
     let stop = match &bind_addr {
-        Bind::Tcp(addr) => Some(fabro_proc::win32::ServerShutdown::listen(addr.port())?),
+        Bind::Tcp(addr) | Bind::LocalLoopback(addr) => {
+            Some(fabro_proc::win32::ServerShutdown::listen(addr.port())?)
+        }
         _ => None,
     };
     on_ready(&bind_addr)?;

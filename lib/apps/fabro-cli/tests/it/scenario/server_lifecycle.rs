@@ -132,3 +132,42 @@ fn start_status_stop_lifecycle() {
         "server.json should be removed after stop"
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn managed_stop_drains_the_worker_and_its_running_command() {
+    use super::petri;
+    use crate::cmd::support;
+
+    let mut context = test_context!();
+    let shared = context.storage_dir.clone();
+    context.ensure_home_server_auth_methods();
+    context.isolated_server();
+    assert_ne!(context.storage_dir, shared, "never stop the shared daemon");
+    let workflow = context.temp_dir.join("shutdown.fabro");
+    let gate = support::write_gated_workflow(&workflow, "shutdown", "Wait for server stop");
+    let output = context.run_cmd()
+        .args(["--detach", "--auto-approve", "--environment", "local"])
+        .arg(&workflow)
+        .timeout(std::time::Duration::from_secs(30))
+        .output()
+        .expect("run starts");
+    assert!(output.status.success(), "{output:?}");
+    let id = support::created_run_id(&output);
+    let worker = petri::wait_for_worker(&id);
+    let marker = workflow.with_extension("gate");
+    petri::wait_until_gate_is_polled(&marker);
+    let stopped = context.command()
+        .args(["server", "stop"])
+        .timeout(std::time::Duration::from_secs(20))
+        .output()
+        .expect("stop runs");
+    // Release the fixture even on a failed stop so it cannot outlive the test.
+    let alive = fabro_proc::process_exists(worker);
+    let polling = petri::gate_is_polled(&marker);
+    gate.release();
+    assert!(stopped.status.success(), "{stopped:?}");
+    assert!(!alive, "worker {worker} survived managed shutdown");
+    assert!(!polling, "the worker's command survived managed shutdown");
+    assert!(!context.storage_dir.join("server.json").exists());
+}

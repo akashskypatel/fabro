@@ -251,6 +251,10 @@ fn isolated_env_with_lookup(
     if let Some(value) = lookup("SystemRoot").and_then(|value| value.into_string().ok()) {
         env.insert("SystemRoot".to_string(), value);
     }
+    // Each parallel CLI test can start multiple Tokio processes. Avoid
+    // creating a full machine-sized thread pool in every child.
+    #[cfg(windows)]
+    env.insert("TOKIO_WORKER_THREADS".to_string(), "2".to_string());
     for name in EnvVars::PETRI_SANDBOX_PLUGIN_VARS
         .iter()
         .chain(EnvVars::DOCKER_VARS)
@@ -306,6 +310,8 @@ fn apply_test_isolation_with_lookup(
     if let Some(value) = lookup("SystemRoot") {
         cmd.env("SystemRoot", value);
     }
+    #[cfg(windows)]
+    cmd.env("TOKIO_WORKER_THREADS", "2");
     // Petri reads its sandbox settings from these, in the server a test
     // starts and in the workers that server launches; a developer's
     // override reaches them like `PATH` does, and so does the Docker daemon
@@ -1119,7 +1125,21 @@ fn ensure_home_server_auth_methods(
     force_server_target: bool,
 ) {
     let mut table = match std::fs::read_to_string(settings_path) {
-        Ok(contents) => parse_settings_table(&contents, settings_path),
+        Ok(contents) => {
+            let table = parse_settings_table(&contents, settings_path);
+            #[cfg(windows)]
+            let mut table = table;
+            // Re-serialization drops comments. Let sync_home_settings put
+            // the managed root and its marker back together so a later
+            // isolated_server() cannot take ownership of the shared daemon.
+            #[cfg(windows)]
+            if contents.starts_with(MANAGED_STORAGE_MARKER)
+                && !has_explicit_server_auth_methods(&table)
+            {
+                clear_server_storage(&mut table);
+            }
+            table
+        }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => TomlMap::new(),
         Err(err) => panic!("failed to read {}: {err}", settings_path.display()),
     };
@@ -1344,8 +1364,13 @@ fn stop_test_server(server: &ServerPaths) -> bool {
                 }
                 return daemon.remove_if_owned(&dir).is_ok();
             }
-            if let Err(err) = daemon.stop_managed(&dir, test_server_stop_timeout()) {
-                eprintln!("failed to stop test server in {}: {err:#}", server.storage_dir.display());
+            let stopped = std::thread::spawn(move || {
+                let runtime = TokioRuntimeBuilder::new_current_thread().enable_time().build()?;
+                runtime.block_on(daemon.shutdown_managed(&dir, Duration::from_secs(8)))
+            })
+            .join();
+            if !matches!(stopped, Ok(Ok(()))) {
+                eprintln!("failed to drain test server in {}: {stopped:?}", server.storage_dir.display());
                 return false;
             }
             true
@@ -2114,6 +2139,11 @@ impl TestContext {
         if self.fabro_bin.is_file() {
             ensure_server_running(&self.fabro_bin, &server, &settings_path);
         }
+        #[cfg(windows)]
+        self.filters.insert(0, (
+            windows_dir_filter_pattern(&server.storage_dir.to_string_lossy()),
+            "[STORAGE_DIR]".to_string(),
+        ));
         self.storage_dir.clone_from(&server.storage_dir);
         self.active_socket_path.clone_from(&server.socket_path);
         self.isolated_server = Some(server);
@@ -3223,6 +3253,8 @@ mod tests {
         let isolated = root.path().join("isolated");
         let socket = root.path().join("unused.sock");
         sync_home_settings(&settings, &shared, &socket, false);
+        ensure_home_server_auth_methods(&settings, &shared, &socket, false);
+        assert_eq!(settings_storage_dir(&settings), None);
         let table = parse_settings_table(&std::fs::read_to_string(&settings).unwrap(), &settings);
         assert_eq!(server_storage_root_from_table(&table), Some(shared));
         assert_eq!(server_target_from_table(&table), None);

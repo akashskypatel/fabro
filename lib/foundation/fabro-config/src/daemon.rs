@@ -239,6 +239,41 @@ impl ServerDaemon {
         self.process_creation_identity
     }
 
+    /// Let the server drain workers before it exits. Older managed servers
+    /// have no shutdown event and still need the identity-checked stop.
+    #[cfg(windows)]
+    pub async fn shutdown_managed(&self, dir: &RuntimeDirectory, timeout: Duration) -> Result<()> {
+        let Bind::LocalLoopback(addr) = &self.bind else {
+            anyhow::bail!("expected a managed local server");
+        };
+        let identity = self.creation_identity().context("missing server creation identity")?;
+        anyhow::ensure!(self.pid != std::process::id(), "cannot stop the calling process");
+        // Do not hold the publication lock across the wait. The foreground
+        // server takes it to remove its own record during graceful shutdown.
+        anyhow::ensure!(
+            Self::read_private_loopback(dir)?.as_ref() == Some(self),
+            "Managed server publication changed before stop"
+        );
+        if timeout.is_zero() {
+            // The server removes its own record once its workers have exited.
+            fabro_proc::win32::ServerShutdown::signal(self.pid, identity, addr.port())?;
+            return Ok(());
+        }
+        let stopped = fabro_proc::win32::ServerShutdown::request(
+            self.pid, identity, addr.port(), timeout,
+        ).await;
+        match stopped {
+            Ok(()) => {
+                self.remove_if_owned(dir)?;
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.stop_managed(dir, timeout)
+            }
+            Err(error) => Err(error).context("waiting for managed server shutdown"),
+        }
+    }
+
     /// Stop a managed Windows daemon and delete its publication after exit.
     ///
     /// The publication lock serializes this operation with new starts and

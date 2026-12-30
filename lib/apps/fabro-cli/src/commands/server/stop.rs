@@ -16,8 +16,7 @@ pub(crate) async fn stop_server(storage_dir: &Path, timeout: Duration) -> Result
 
     #[cfg(windows)]
     if matches!(daemon.bind, Bind::LocalLoopback(_)) {
-        tokio::task::spawn_blocking(move || daemon.stop_managed(&runtime_directory, timeout))
-            .await??;
+        daemon.shutdown_managed(&runtime_directory, timeout).await?;
         return Ok(true);
     }
 

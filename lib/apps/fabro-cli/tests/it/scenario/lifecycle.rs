@@ -118,10 +118,22 @@ fn local_run_lifecycle() {
     );
 }
 
+// A lookup by default run, file stem or slug must not race with other
+// tests submitting runs to the shared server.
+#[cfg(windows)]
+fn isolated_lookup_context(mut context: fabro_test::TestContext) -> fabro_test::TestContext {
+    let shared = context.storage_dir.clone();
+    context.isolated_server();
+    assert_ne!(context.storage_dir, shared);
+    context
+}
+
 #[test]
 fn dry_run_create_start_attach_works_with_default_run_lookup() {
     let context = test_context!();
     context.ensure_home_server_auth_methods();
+    #[cfg(windows)]
+    let context = isolated_lookup_context(context);
     let workflow = context.install_fixture("simple.fabro");
 
     let create = context
@@ -187,6 +199,8 @@ fn dry_run_create_start_attach_works_with_default_run_lookup() {
 fn dry_run_detach_attach_works_with_default_run_lookup() {
     let context = test_context!();
     context.ensure_home_server_auth_methods();
+    #[cfg(windows)]
+    let context = isolated_lookup_context(context);
     let workflow = context.install_fixture("simple.fabro");
 
     let run = context
@@ -230,6 +244,8 @@ fn dry_run_detach_attach_works_with_default_run_lookup() {
 fn completed_run_can_be_attached_by_entrypoint_slug() {
     let context = test_context!();
     context.ensure_home_server_auth_methods();
+    #[cfg(windows)]
+    let context = isolated_lookup_context(context);
     let project = tempfile::tempdir().unwrap();
     let workflow_dir = project.path().join("workflows").join("sluggy");
     let workflow_path = workflow_dir.join("workflow.fabro");
@@ -303,6 +319,8 @@ digraph BarBaz {
 fn completed_run_can_be_attached_by_file_stem() {
     let context = test_context!();
     context.ensure_home_server_auth_methods();
+    #[cfg(windows)]
+    let context = isolated_lookup_context(context);
     let workflow_dir = tempfile::tempdir().unwrap();
     let workflow_path = workflow_dir.path().join("alpha.fabro");
 
