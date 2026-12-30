@@ -1,0 +1,256 @@
+From 7f655907b6527ffecfed83fa9db13c071ab4a1b5 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Wed, 30 Dec 2026 00:37:11 -0800
+Subject: [PATCH] Verify Windows AppContainer workspace grants with the Job
+ Object launcher
+
+---
+ crates/sandbox-driver-host/Cargo.toml         |   6 +
+ .../sandbox-driver-host/src/win32/launch.rs   |  27 ++-
+ .../src/win32/launch/tests.rs                 |   2 +
+ .../src/win32/launch/tests/appcontainer.rs    | 168 ++++++++++++++++++
+ 4 files changed, 202 insertions(+), 1 deletion(-)
+ create mode 100644 crates/sandbox-driver-host/src/win32/launch/tests/appcontainer.rs
+
+diff --git a/crates/sandbox-driver-host/Cargo.toml b/crates/sandbox-driver-host/Cargo.toml
+index 07d05ed..f56625f 100644
+--- a/crates/sandbox-driver-host/Cargo.toml
++++ b/crates/sandbox-driver-host/Cargo.toml
+@@ -48,3 +48,9 @@ windows-sys = { version = "0.61", features = [
+ [dev-dependencies]
+ sandbox-driver-conformance.workspace = true
+ tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
++
++[target.'cfg(windows)'.dev-dependencies]
++windows-sys = { version = "0.61", features = [
++    "Win32_Security_Authorization",
++    "Win32_Security_Isolation",
++] }
+diff --git a/crates/sandbox-driver-host/src/win32/launch.rs b/crates/sandbox-driver-host/src/win32/launch.rs
+index 177053b..c4f15ca 100644
+--- a/crates/sandbox-driver-host/src/win32/launch.rs
++++ b/crates/sandbox-driver-host/src/win32/launch.rs
+@@ -106,10 +106,35 @@ impl<'a> Launch<'a> {
+         directory: &Path,
+         command_line: &mut [u16],
+         environment: &[u16],
++    ) -> io::Result<Suspended> {
++        self.create_with_security(program, directory, command_line, environment, None)
++    }
++
++    fn create_with_security(
++        &self,
++        program: &Path,
++        directory: &Path,
++        command_line: &mut [u16],
++        environment: &[u16],
++        security: Option<&windows_sys::Win32::Security::SECURITY_CAPABILITIES>,
+     ) -> io::Result<Suspended> {
+         let parent = [self.helper.0.as_raw_handle()];
+         let inherited = self.inherited.map(|handle| handle as HANDLE);
+-        let mut attributes = Attributes::with_capacity(2)?;
++        let mut attributes = Attributes::with_capacity(2 + u32::from(security.is_some()))?;
++        if let Some(capabilities) = security {
++            use windows_sys::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES;
++            // SAFETY: the descriptor and SID are borrowed through process creation.
++            // The attribute list is initialized and has a dedicated slot.
++            if unsafe {
++                UpdateProcThreadAttribute(
++                    attributes.raw(), 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
++                    std::ptr::from_ref(capabilities).cast(), size_of_val(capabilities),
++                    null_mut(), null(),
++                )
++            } == 0 {
++                return Err(io::Error::last_os_error());
++            }
++        }
+         attributes.set_handles(PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, &parent)?;
+         attributes.set_handles(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &inherited)?;
+         // The kernel inherits the parent's existing job chain. The helper
+diff --git a/crates/sandbox-driver-host/src/win32/launch/tests.rs b/crates/sandbox-driver-host/src/win32/launch/tests.rs
+index ed4b55e..817d365 100644
+--- a/crates/sandbox-driver-host/src/win32/launch/tests.rs
++++ b/crates/sandbox-driver-host/src/win32/launch/tests.rs
+@@ -275,3 +275,5 @@ impl Drop for Scratch {
+         let _ = fs::remove_dir_all(&self.0);
+     }
+ }
++
++mod appcontainer;
+diff --git a/crates/sandbox-driver-host/src/win32/launch/tests/appcontainer.rs b/crates/sandbox-driver-host/src/win32/launch/tests/appcontainer.rs
+new file mode 100644
+index 0000000..fde7d43
+--- /dev/null
++++ b/crates/sandbox-driver-host/src/win32/launch/tests/appcontainer.rs
+@@ -0,0 +1,168 @@
++//! Exercise the real Windows Job Object launcher against a temporary,
++//! capability-free AppContainer. Only this test provisions a profile.
++use super::*;
++#[tokio::test]
++async fn appcontainer_workspace_grant_is_scoped_and_revocable() {
++    use std::os::windows::io::FromRawHandle as _;
++    use windows_sys::Win32::Foundation::LocalFree;
++    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
++    use windows_sys::Win32::Security::Isolation::{
++        CreateAppContainerProfile, DeleteAppContainerProfile,
++    };
++    use windows_sys::Win32::Security::{
++        FreeSid, GetTokenInformation, PSID, SECURITY_CAPABILITIES, TOKEN_QUERY, TokenIsAppContainer,
++    };
++    use windows_sys::Win32::System::Threading::OpenProcessToken;
++
++    fn is_confined(process: &Process) -> bool {
++        let mut handle = std::ptr::null_mut();
++        // SAFETY: the live process handle and writable result slot are valid.
++        let ok =
++            unsafe { OpenProcessToken(process.0.as_raw_handle(), TOKEN_QUERY, &raw mut handle) };
++        assert_ne!(ok, 0, "{}", io::Error::last_os_error());
++        // SAFETY: OpenProcessToken returned a newly owned handle.
++        let token = unsafe { OwnedHandle::from_raw_handle(handle) };
++        let mut flag = 0u32;
++        let mut size = 0;
++        // SAFETY: TokenIsAppContainer returns one DWORD. Both out slots remain live.
++        let ok = unsafe {
++            GetTokenInformation(
++                token.as_raw_handle(),
++                TokenIsAppContainer,
++                (&raw mut flag).cast(),
++                size_of::<u32>() as u32,
++                &raw mut size,
++            )
++        };
++        assert_ne!(ok, 0, "{}", io::Error::last_os_error());
++        assert_eq!(size, 4);
++        flag != 0
++    }
++
++    struct Sid(PSID, Vec<u16>);
++    impl Drop for Sid {
++        fn drop(&mut self) {
++            // SAFETY: this fixture owns the SID and the uniquely named profile.
++            unsafe { FreeSid(self.0) };
++            // SAFETY: the original profile name is still NUL-terminated.
++            let result = unsafe { DeleteAppContainerProfile(self.1.as_ptr()) };
++            if result != 0 && !std::thread::panicking() {
++                panic!("cleanup of test profile failed: {result:#x}");
++            }
++        }
++    }
++    let root = Scratch::new();
++    let work = root.0.join("work");
++    fs::create_dir(&work).unwrap();
++    fs::write(root.0.join("private.txt"), "private-sibling-data").unwrap();
++    let name = format!("Fabro.Probe.{}", random_name().unwrap());
++    let wide = super::super::wide_nul(OsStr::new(&name)).unwrap();
++    let mut raw = std::ptr::null_mut();
++    // SAFETY: the name is NUL-terminated and the SID out parameter is writable.
++    let hr = unsafe {
++        CreateAppContainerProfile(
++            wide.as_ptr(),
++            wide.as_ptr(),
++            wide.as_ptr(),
++            std::ptr::null(),
++            0,
++            &raw mut raw,
++        )
++    };
++    assert_eq!(hr, 0);
++    let sid = Sid(raw, wide);
++    let mut text = std::ptr::null_mut();
++    // SAFETY: the owned package SID remains valid and the OS returns a terminated string.
++    assert_ne!(unsafe { ConvertSidToStringSidW(sid.0, &raw mut text) }, 0);
++    // SAFETY: the conversion succeeded. Copy before releasing the LocalAlloc buffer.
++    let principal = unsafe {
++        let mut len = 0;
++        while *text.add(len) != 0 {
++            len += 1;
++        }
++        let value = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
++        LocalFree(text.cast());
++        format!("*{value}")
++    };
++    let security = SECURITY_CAPABILITIES {
++        AppContainerSid: sid.0,
++        ..Default::default()
++    };
++    let system = crate::win32::system_search_dirs().next().unwrap();
++    let acl = |args: &[&str]| {
++        let result = std::process::Command::new(system.join("icacls.exe"))
++            .arg(&work)
++            .args(args)
++            .output()
++            .unwrap();
++        assert!(result.status.success(), "{result:?}");
++    };
++    acl(&["/setintegritylevel", "(OI)(CI)L"]);
++    for pass in 0..4 {
++        if pass == 1 || pass == 3 {
++            acl(&["/grant", &format!("{principal}:(OI)(CI)M")]);
++        } else if pass == 2 {
++            acl(&["/remove:g", &principal, "/T"]);
++        }
++        let job = Job::create(&random_name().unwrap()).unwrap();
++        let (input, child_in) = pipe(true).unwrap();
++        let (output, child_out) = pipe(false).unwrap();
++        let (error, child_err) = pipe(false).unwrap();
++        let launch = Launch::new(&job, &[&child_in, &child_out, &child_err]).unwrap();
++        drop((child_in, child_out, child_err));
++        let exe = system.join("cmd.exe");
++        let mut line = super::super::wide_nul(OsStr::new(
++            r#"cmd.exe /d /q /c type "%PROBE%\private.txt" & echo outside>"%PROBE%\outside.txt" & type "%PROBE%\work\retained.txt" & echo inside>"%PROBE%\work\proof.txt" & echo alive"#
++        )).unwrap();
++        let block = environment(&[
++            ("LOCALAPPDATA", &env::var("LOCALAPPDATA").unwrap()),
++            ("PROBE", root.0.to_str().unwrap()),
++            ("SystemRoot", system.parent().unwrap().to_str().unwrap()),
++            ("TEMP", work.to_str().unwrap()),
++            ("TMP", work.to_str().unwrap()),
++            ("USERPROFILE", &env::var("USERPROFILE").unwrap()),
++        ]);
++        let child = launch
++            .create_with_security(&exe, &work, &mut line, &block, Some(&security))
++            .unwrap();
++        assert!(is_confined(&child.process));
++        assert!(!is_confined(&launch.helper));
++        let process = launch.start_workload(child).await.unwrap();
++        drop(input);
++        let mut reader = tokio::process::ChildStdout::from_std(output.into()).unwrap();
++        let mut bytes = Vec::new();
++        time::timeout(TIMEOUT, reader.read_to_end(&mut bytes))
++            .await
++            .unwrap()
++            .unwrap();
++        assert!(
++            String::from_utf8_lossy(&bytes).contains("alive"),
++            "pass {pass}: {bytes:?}"
++        );
++        time::timeout(TIMEOUT, async {
++            while process.try_wait().unwrap().is_none() {
++                time::sleep(Duration::from_millis(10)).await;
++            }
++        })
++        .await
++        .unwrap();
++        drop(error);
++        assert!(!String::from_utf8_lossy(&bytes).contains("private-sibling-data"));
++        assert!(!root.0.join("outside.txt").exists(), "pass {pass}");
++        assert_eq!(
++            String::from_utf8_lossy(&bytes).contains("saved-on-first-grant"),
++            pass == 3,
++            "a retained file is accessible only after re-grant"
++        );
++        let proof = work.join("proof.txt");
++        assert_eq!(proof.exists(), pass % 2 == 1, "pass {pass}");
++        if proof.exists() {
++            assert_eq!(fs::read_to_string(&proof).unwrap().trim(), "inside");
++            if pass == 1 {
++                fs::write(work.join("retained.txt"), "saved-on-first-grant").unwrap();
++            }
++            fs::remove_file(proof).unwrap();
++        }
++    }
++    acl(&["/remove:g", &principal, "/T"]);
++}
+-- 
+2.56.1.windows.2
+
