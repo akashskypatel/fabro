@@ -1,0 +1,217 @@
+From f08548689597807e9a8a6876c9b7373999352bc4 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Wed, 30 Dec 2026 13:28:45 -0800
+Subject: [PATCH] Retire AppContainer profiles only on explicit deletion before
+ removing managed files
+
+---
+ crates/sandbox-driver-host/src/fence/job.rs   |  8 +--
+ crates/sandbox-driver-host/src/lib.rs         | 71 +++++++++++++++++--
+ .../src/win32/containment.rs                  | 20 ++++--
+ 3 files changed, 83 insertions(+), 16 deletions(-)
+
+diff --git a/crates/sandbox-driver-host/src/fence/job.rs b/crates/sandbox-driver-host/src/fence/job.rs
+index d8f6065..c196538 100644
+--- a/crates/sandbox-driver-host/src/fence/job.rs
++++ b/crates/sandbox-driver-host/src/fence/job.rs
+@@ -33,7 +33,6 @@ const FENCED: &str = "fenced";
+ 
+ pub(crate) struct ProcessGroups {
+     container: Option<win32::containment::Containment>,
+-    temporary_profile: bool,
+     root: PathBuf,
+     state: Mutex<State>,
+     cleanup_on_drop: bool,
+@@ -50,7 +49,6 @@ impl ProcessGroups {
+         Self {
+             root,
+             container: None,
+-            temporary_profile: false,
+             state: Mutex::new(State {
+                 accepting_work: running,
+                 recovered: false,
+@@ -60,8 +58,7 @@ impl ProcessGroups {
+         }
+     }
+ 
+-    pub(crate) fn with_container(mut self, name: Option<&str>, owner: bool) -> Result<Self> {
+-        self.temporary_profile = owner && self.cleanup_on_drop;
++    pub(crate) fn with_container(mut self, name: Option<&str>) -> Result<Self> {
+         self.container = name.map(win32::containment::Containment::from_name).transpose()
+             .map_err(|e| Error::io("opening AppContainer identity", e))?;
+         Ok(self)
+@@ -309,9 +306,6 @@ impl Drop for ProcessGroups {
+     fn drop(&mut self) {
+         // Close the owning handles before removing their private records.
+         self.state.get_mut().jobs.clear();
+-        if self.temporary_profile && let Some(container) = self.container() {
+-            let _ = container.remove_profile();
+-        }
+         if self.cleanup_on_drop {
+             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                 let root = self.root.clone();
+diff --git a/crates/sandbox-driver-host/src/lib.rs b/crates/sandbox-driver-host/src/lib.rs
+index 4f45c9a..8bd0d98 100644
+--- a/crates/sandbox-driver-host/src/lib.rs
++++ b/crates/sandbox-driver-host/src/lib.rs
+@@ -929,7 +929,7 @@ impl HostSandbox {
+             provider.cleanup_on_drop,
+         );
+         #[cfg(windows)]
+-        let groups = groups.with_container(record.appcontainer.as_deref(), !read_only)?;
++        let groups = groups.with_container(record.appcontainer.as_deref())?;
+         let groups = Arc::new(groups);
+         let state = Arc::new(Mutex::new(record.state));
+         let exec = HostExec::with_groups(
+@@ -1098,6 +1098,24 @@ impl HostSandbox {
+         if self.record.ownership != WorkspaceOwnership::Managed {
+             return Ok(());
+         }
++        // Only explicit owner deletion retires a profile. Do this after job
++        // drain but before irreversible workspace removal so a failed cleanup
++        // leaves the original directory available for a retry.
++        #[cfg(windows)]
++        if let Some(container) = self.groups.container() {
++            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
++            loop {
++                match container.remove_profile() {
++                    Ok(()) => break,
++                    Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 170))
++                        && tokio::time::Instant::now() < deadline =>
++                    {
++                        tokio::time::sleep(Duration::from_millis(50)).await;
++                    }
++                    Err(e) => return Err(Error::io("removing workload profile", e)),
++                }
++            }
++        }
+         #[cfg(windows)]
+         let removed = {
+             // A terminated process can briefly retain its working directory
+@@ -1119,10 +1137,6 @@ impl HostSandbox {
+         };
+         #[cfg(not(windows))]
+         let removed = tokio_fs::remove_dir_all(&self.record.workspace).await;
+-        #[cfg(windows)]
+-        if removed.is_ok() && let Some(container) = self.groups.container() {
+-            container.remove_profile().map_err(|e| Error::io("removing workload profile", e))?;
+-        }
+         match removed {
+             Ok(()) => Ok(()),
+             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+@@ -1244,6 +1258,53 @@ impl Sandbox for HostSandbox {
+ mod tests {
+     use super::*;
+ 
++    #[cfg(windows)]
++    #[tokio::test]
++    async fn temporary_owner_drop_keeps_profile_until_explicit_delete() {
++        let owner = HostProvider::new().require_appcontainer();
++        let root = owner.root.clone();
++        let sandbox = owner
++            .create(&SandboxSpec::new(SandboxSource::HostDirectory), None)
++            .await
++            .expect("create");
++        let id = sandbox.id().clone();
++        let observer = HostProvider::observe_registry(&root);
++        let observed = observer.load(&id).await.expect("observer");
++        let profile = observed.groups.container().expect("confined");
++        assert!(profile.ensure_profile().expect("initial registration"));
++        drop(sandbox);
++        drop(owner);
++        let retained = !profile.ensure_profile().expect("check existing registration");
++        let reopened = HostProvider::with_registry(&root).await.expect("reopen");
++        reopened.attach(&id, None).await.expect("attach").delete().await.expect("delete");
++        let removed = profile.ensure_profile().expect("check explicit removal");
++        profile.remove_profile().expect("remove probe registration");
++        assert!(retained && removed);
++    }
++
++    #[cfg(windows)]
++    #[tokio::test]
++    async fn failed_profile_removal_preserves_workspace_for_retry() {
++        use std::sync::atomic::Ordering;
++        let owner = HostProvider::new().require_appcontainer();
++        let sandbox = owner
++            .create(&SandboxSpec::new(SandboxSource::HostDirectory), None)
++            .await
++            .expect("create");
++        let handle = owner.load(sandbox.id()).await.expect("owner handle");
++        let profile = handle.groups.container().expect("confined");
++        profile.ensure_profile().expect("register");
++        sandbox.fs().write("keep", b"original").await.expect("marker");
++        profile.fail_removal.store(true, Ordering::Relaxed);
++        assert!(sandbox.delete().await.is_err());
++        assert_eq!(sandbox.fs().read("keep").await.expect("retained"), b"original");
++        assert_eq!(registry::read(&owner.root, sandbox.id()).await.expect("record").state,
++            SandboxState::Running);
++        profile.fail_removal.store(false, Ordering::Relaxed);
++        sandbox.delete().await.expect("retry");
++        assert!(!handle.record.workspace.exists());
++    }
++
+     #[cfg(windows)]
+     #[tokio::test]
+     async fn required_container_never_upgrades_an_existing_workspace() {
+diff --git a/crates/sandbox-driver-host/src/win32/containment.rs b/crates/sandbox-driver-host/src/win32/containment.rs
+index aaa9be6..c33c447 100644
+--- a/crates/sandbox-driver-host/src/win32/containment.rs
++++ b/crates/sandbox-driver-host/src/win32/containment.rs
+@@ -49,6 +49,8 @@ const MAX_NAME_LEN: usize = 64;
+ pub(crate) struct Containment {
+     sid: PSID,
+     name: Vec<u16>,
++    #[cfg(test)]
++    pub(crate) fail_removal: std::sync::atomic::AtomicBool,
+ }
+ 
+ // SAFETY: `sid` is an exclusively owned heap allocation returned by Windows.
+@@ -89,11 +91,16 @@ impl Containment {
+                 "Windows returned an invalid AppContainer SID",
+             ));
+         }
+-        Ok(Self { sid, name: wide })
++        Ok(Self {
++            sid,
++            name: wide,
++            #[cfg(test)]
++            fail_removal: std::sync::atomic::AtomicBool::new(false),
++        })
+     }
+ 
+     /// CreateProcessW needs a registered profile even with a derived SID.
+-    pub(crate) fn ensure_profile(&self) -> io::Result<()> {
++    pub(crate) fn ensure_profile(&self) -> io::Result<bool> {
+         let mut sid = ptr::null_mut();
+         let name = self.name.as_ptr();
+         // SAFETY: all three strings are NUL-terminated and sid is writable.
+@@ -103,19 +110,24 @@ impl Containment {
+         if hr == 0 {
+             // SAFETY: this allocation belongs to the successful create call.
+             unsafe { FreeSid(sid) };
+-            Ok(())
++            Ok(true)
+         } else if hr as u32 == 0x8007_00b7 {
+-            Ok(()) // HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)
++            Ok(false) // HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)
+         } else {
+             Err(io::Error::other(format!("creating AppContainer profile: {hr:#x}")))
+         }
+     }
+ 
+     pub(crate) fn remove_profile(&self) -> io::Result<()> {
++        #[cfg(test)]
++        if self.fail_removal.load(std::sync::atomic::Ordering::Relaxed) {
++            return Err(io::Error::other("injected profile removal failure"));
++        }
+         // SAFETY: the persisted name is NUL-terminated.
+         let hr = unsafe { DeleteAppContainerProfile(self.name.as_ptr()) };
+         match hr as u32 {
+             0 | 0x8007_0002 | 0x8007_0003 | 0x8007_0490 => Ok(()),
++            0x8007_0005 | 0x8007_0020 | 0x8007_00aa => Err(io::Error::from_raw_os_error(hr & 0xffff)),
+             _ => Err(io::Error::other(format!("removing AppContainer profile: {hr:#x}"))),
+         }
+     }
+-- 
+2.56.1.windows.2
+
