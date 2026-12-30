@@ -570,7 +570,10 @@ async fn relative_environment_cwd_over_rest_returns_unprocessable_entity() {
 async fn nul_in_environment_cwd_returns_unprocessable_entity() {
     let (app, temp_dir, _environment_dir) = environment_app();
     let mut body = environment_body("nul-cwd", "local");
-    body["cwd"] = json!("/work\0space");
+    // Use a native absolute path so validation reaches the embedded NUL.
+    let cwd = temp_dir.path().join("work\0space");
+    assert!(cwd.is_absolute());
+    body["cwd"] = json!(cwd);
 
     let response = app
         .oneshot(json_request(Method::POST, "/environments", &body))
