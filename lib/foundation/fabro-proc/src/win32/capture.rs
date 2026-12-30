@@ -1243,6 +1243,10 @@ mod tests {
             .await
             .unwrap();
             assert!(crate::process_running_strict(helper));
+            // Retain this exact descendant across termination, even if
+            // Windows would otherwise recycle its PID immediately.
+            let process = crate::win32::open_identity_process(helper, 0).unwrap();
+            assert!(crate::win32::is_unsignaled(&process).unwrap());
             assert!(!task.is_finished());
             match mode {
                 "timeout" => assert!(matches!(
@@ -1267,13 +1271,17 @@ mod tests {
                     assert!(task.await.err().unwrap().is_cancelled());
                 }
             }
-            time::timeout(Duration::from_secs(4), async {
-                while crate::process_running_strict(helper) {
-                    time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .unwrap();
+            if mode == "drop" {
+                // Drop can request termination but cannot await it.
+                time::timeout(Duration::from_secs(4), async {
+                    while crate::win32::is_unsignaled(&process).unwrap() {
+                        time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+            assert!(!crate::win32::is_unsignaled(&process).unwrap(), "{mode}");
             assert!(sibling.0.try_wait().unwrap().is_none());
         }
     }

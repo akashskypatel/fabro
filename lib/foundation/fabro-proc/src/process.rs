@@ -47,7 +47,7 @@ impl std::fmt::Debug for ProcessError {
 /// On Unix, drop requests group KILL and Tokio owns direct-child reaping.
 /// On Windows, a kill-on-close job contains the command from creation
 /// and remains armed until successful completion. Orderly cleanup waits
-/// for the direct child on both platforms.
+/// for the direct child and, on Windows, an empty capture job.
 ///
 /// Normal completion, including nonzero exit, preserves helpers that closed
 /// inherited pipes. Dropping an unfinished owner always requests cleanup.
@@ -61,7 +61,7 @@ struct ProcessOwner {
     armed: bool,
 }
 
-// Bounds direct-child reaping after immediate termination. Output readers
+// Bounds reaping and Windows job cleanup together. Output readers
 // are dropped when capture fails, so there is no separate drain allowance.
 const CLEANUP_ALLOWANCE: Duration = Duration::from_secs(2);
 
@@ -146,13 +146,17 @@ impl ProcessOwner {
         if let Some(group) = self.group {
             kill_group(group)?;
         }
-        #[cfg(windows)]
-        self.job.terminate()?;
         #[cfg(not(windows))]
         self.child.start_kill()?;
-        time::timeout(CLEANUP_ALLOWANCE, self.child.wait())
+        time::timeout(CLEANUP_ALLOWANCE, self.reap_tree())
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "process reaping timed out"))??;
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "process reaping timed out"))?
+    }
+
+    async fn reap_tree(&mut self) -> io::Result<()> {
+        #[cfg(windows)]
+        self.job.terminate_and_wait().await?;
+        self.child.wait().await?;
         Ok(())
     }
 }
@@ -209,7 +213,7 @@ pub struct CapturedOutput {
 /// stdin is closed before waiting); stdout/stderr are captured concurrently.
 ///
 /// Timeout/cancellation covers both leader exit and EOF. On failure, readers
-/// close immediately, the owned group is killed, and direct-child reaping gets
+/// close immediately, the owned group is killed, and cleanup gets
 /// up to two seconds. Dropping this future also requests group KILL; Tokio
 /// owns eventual direct-child reaping while its runtime remains alive.
 /// On Windows, scope exit closes the job handle and the kernel kills the tree.

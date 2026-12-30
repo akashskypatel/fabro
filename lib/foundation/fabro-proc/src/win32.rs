@@ -255,6 +255,107 @@ impl Job {
         Ok(())
     }
 
+    /// Capture wait handles before termination. Job accounting can reach
+    /// zero before the last process handle signals. Only the job is ever
+    /// terminated, and membership is verified on each opened wait handle.
+    fn member_handles(&self) -> io::Result<Vec<OwnedHandle>> {
+        use windows_sys::Win32::Foundation::ERROR_MORE_DATA;
+        use windows_sys::Win32::System::JobObjects::{
+            JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicProcessIdList,
+            QueryInformationJobObject,
+        };
+
+        const HEADER: usize = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
+        let mut capacity = 16;
+        loop {
+            let mut buffer = vec![0usize; HEADER / size_of::<usize>() + capacity];
+            let bytes = u32::try_from(size_of_val(buffer.as_slice()))
+                .map_err(|_| io::Error::other("job member list too large"))?;
+            let list = buffer.as_mut_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
+            // SAFETY: the usize buffer is aligned for the header and its
+            // pointer-sized array. The byte count includes both.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.handle,
+                    JobObjectBasicProcessIdList,
+                    list.cast(),
+                    bytes,
+                    ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(ERROR_MORE_DATA as i32) && capacity < 1 << 20 {
+                    capacity *= 2;
+                    continue;
+                }
+                return Err(error);
+            }
+            // SAFETY: the successful query initialized the fixed header.
+            let count = unsafe { (*list).NumberOfProcessIdsInList } as usize;
+            let ids = buffer[HEADER / size_of::<usize>()..].get(..count)
+                .ok_or_else(|| io::Error::other("invalid job member count"))?;
+            let mut members = Vec::with_capacity(count);
+            for &id in ids {
+                let pid = u32::try_from(id).map_err(|_| io::Error::other("invalid process id"))?;
+                let process = match open_identity_process(pid, 0) {
+                    Ok(handle) => handle,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error),
+                };
+                if self.contains(&process)? {
+                    members.push(process);
+                }
+            }
+            return Ok(members);
+        }
+    }
+
+    pub(crate) async fn terminate_and_wait(&mut self) -> io::Result<()> {
+        let members = self.member_handles();
+        // Failing to open a wait handle must not prevent the job kill.
+        self.terminate()?;
+        let mut members = members?;
+        loop {
+            while let Some(process) = members.last() {
+                if is_unsignaled(process)? {
+                    break;
+                }
+                members.pop();
+            }
+            if members.is_empty() && self.is_empty()? {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// TerminateJobObject initiates termination. Waiting for the leader
+    /// alone cannot establish that its descendants have exited.
+    fn is_empty(&self) -> io::Result<bool> {
+        use windows_sys::Win32::System::JobObjects::{
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
+            QueryInformationJobObject,
+        };
+
+        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        // SAFETY: This job owns a query-capable handle. The output structure
+        // and its size match the requested accounting information class.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.handle,
+                JobObjectBasicAccountingInformation,
+                (&raw mut info).cast(),
+                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(last_error("QueryInformationJobObject"));
+        }
+        Ok(info.ActiveProcesses == 0)
+    }
+
     /// Voluntarily release this job: disarm `KILL_ON_JOB_CLOSE`, then close the
     /// handle so the members survive.
     ///
@@ -832,6 +933,24 @@ mod tests {
         }
         job_a.terminate().expect("terminate the outer-only fixture");
         outer_only.wait().expect("reap the outer-only fixture");
+    }
+
+    #[tokio::test]
+    async fn termination_waits_for_more_members_than_the_initial_buffer() -> std::io::Result<()> {
+        let mut job = Job::new()?;
+        job.set_kill_on_close()?;
+        let mut members = Vec::new();
+        for _ in 0..17 {
+            members.push(spawn_member(&job)?);
+        }
+        assert_eq!(job.member_handles()?.len(), members.len());
+        tokio::time::timeout(Duration::from_secs(2), job.terminate_and_wait())
+            .await
+            .expect("job cleanup is bounded")?;
+        for child in &mut members {
+            assert!(child.try_wait()?.is_some(), "job member still running");
+        }
+        Ok(())
     }
 
     fn spawn_member(job: &Job) -> std::io::Result<std::process::Child> {
