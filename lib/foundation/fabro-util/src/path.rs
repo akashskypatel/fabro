@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use fabro_static::EnvVars;
@@ -32,11 +33,43 @@ pub fn contract_tilde(path: &Path) -> PathBuf {
     reason = "Program resolution reads PATH and PATHEXT from the process environment as OS strings."
 )]
 pub fn resolve_program(program: &Path) -> Option<PathBuf> {
+    let cwd = std::env::current_dir().ok();
+    let path = std::env::var_os(EnvVars::PATH);
+    #[cfg(windows)]
+    let pathext = std::env::var_os(EnvVars::PATHEXT);
+    #[cfg(not(windows))]
+    let pathext = None;
+    let lookup_cwd = if program.parent() == Some(Path::new("")) {
+        cwd.as_deref()
+    } else {
+        None
+    };
+    resolve_program_in(
+        program,
+        lookup_cwd,
+        path.as_deref(),
+        pathext.as_deref(),
+    )
+}
+
+/// Locate a program using the supplied working directory and child environment.
+///
+/// `path` and `pathext` must be the effective values the child will receive.
+/// `None` for `path` means that the child has no PATH value. On Windows, a
+/// missing PATHEXT uses the platform default extensions.
+#[must_use]
+pub fn resolve_program_in(
+    program: &Path,
+    cwd: Option<&Path>,
+    path: Option<&OsStr>,
+    pathext: Option<&OsStr>,
+) -> Option<PathBuf> {
+    #[cfg(not(windows))]
+    let _ = pathext;
     program.file_name()?;
     let bare = program.parent() == Some(Path::new(""));
     #[cfg(windows)]
-    let extensions =
-        std::env::var_os(EnvVars::PATHEXT).unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".into());
+    let extensions = pathext.unwrap_or_else(|| OsStr::new(".COM;.EXE;.BAT;.CMD"));
     let probe = |path: PathBuf| {
         if path.is_file() {
             return Some(path);
@@ -58,16 +91,30 @@ pub fn resolve_program(program: &Path) -> Option<PathBuf> {
         None
     };
     if !bare {
-        return probe(program.to_owned());
+        let candidate = if program.is_absolute() {
+            program.to_owned()
+        } else {
+            cwd.map_or_else(|| program.to_owned(), |cwd| cwd.join(program))
+        };
+        return probe(candidate);
     }
     #[cfg(windows)]
-    if let Some(local) = std::env::current_dir()
-        .ok()
-        .and_then(|dir| probe(dir.join(program)))
+    if let Some(local) = cwd.and_then(|dir| probe(dir.join(program)))
     {
         return Some(local);
     }
-    std::env::split_paths(&std::env::var_os(EnvVars::PATH)?).find_map(|dir| probe(dir.join(program)))
+    std::env::split_paths(path?).find_map(|dir| probe(dir.join(program)))
+}
+
+/// Return the final filesystem path for an existing Windows file.
+///
+/// This follows reparse points and can return the `\\?\` prefix used by
+/// Windows. It is used only for classification; callers still launch their
+/// original command unless an explicit pinned path is part of the decision.
+#[cfg(windows)]
+#[must_use]
+pub fn final_path(path: &Path) -> std::io::Result<PathBuf> {
+    path.canonicalize()
 }
 
 #[cfg(test)]
@@ -103,6 +150,72 @@ mod tests {
             let resolved = super::resolve_program(&candidate).unwrap();
             assert_eq!(resolved.canonicalize().unwrap(), exe.canonicalize().unwrap());
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_program_in_handles_path_written_extensions_and_directories() {
+        use std::ffi::OsStr;
+
+        let cwd = tempfile::tempdir().unwrap();
+        let path_dir = tempfile::tempdir().unwrap();
+        let path_written = path_dir.path().join("path-written");
+        let executable = path_written.with_extension("exe");
+        std::fs::File::create(&executable).unwrap();
+        assert_eq!(
+            super::resolve_program_in(
+                &path_written,
+                Some(cwd.path()),
+                Some(path_dir.path().as_os_str()),
+                Some(OsStr::new(".exe")),
+            ),
+            Some(executable.clone())
+        );
+
+        let directory = path_dir.path().join("directory.exe");
+        std::fs::create_dir(&directory).unwrap();
+        assert_eq!(
+            super::resolve_program_in(
+                &directory,
+                Some(cwd.path()),
+                Some(path_dir.path().as_os_str()),
+                Some(OsStr::new(".exe")),
+            ),
+            None
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_program_in_uses_the_supplied_cwd_and_child_path() {
+        use std::ffi::OsStr;
+
+        let cwd = tempfile::tempdir().unwrap();
+        let path_dir = tempfile::tempdir().unwrap();
+        let other_cwd = tempfile::tempdir().unwrap();
+        let local = cwd.path().join("local.exe");
+        let on_path = path_dir.path().join("local.exe");
+        std::fs::File::create(&local).unwrap();
+        std::fs::File::create(&on_path).unwrap();
+
+        assert_eq!(
+            super::resolve_program_in(
+                Path::new("local"),
+                Some(cwd.path()),
+                Some(path_dir.path().as_os_str()),
+                Some(OsStr::new(".exe")),
+            ),
+            Some(local)
+        );
+        assert_eq!(
+            super::resolve_program_in(
+                Path::new("local"),
+                Some(other_cwd.path()),
+                Some(path_dir.path().as_os_str()),
+                Some(OsStr::new(".exe")),
+            ),
+            Some(on_path)
+        );
     }
 
     #[test]

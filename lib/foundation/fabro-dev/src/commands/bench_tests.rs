@@ -93,8 +93,7 @@ pub(crate) fn bench_tests(args: BenchTestsArgs) -> Result<()> {
         let started_at = Utc::now().to_rfc3339();
         let nextest =
             build_nextest_command(&profile, filter.as_deref(), &nextest_args, &tool_config);
-        let mut child = command(&nextest)
-            .current_dir(&root)
+        let mut child = command(&root, &nextest)?
             .stdin(Stdio::null())
             .spawn()
             .with_context(|| format!("spawning {}", nextest.to_shell_line()))?;

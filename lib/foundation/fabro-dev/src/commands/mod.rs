@@ -12,12 +12,17 @@ mod spa_refresh;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[cfg(windows)]
+use std::ffi::OsString;
+
 use anyhow::{Context, Result};
 pub(crate) use bench_tests::{BenchTestsArgs, bench_tests};
 pub(crate) use build::{BuildArgs, build};
 pub(crate) use docker_build::{DockerBuildArgs, docker_build};
 pub(crate) use docs::{DocsArgs, docs};
 use fabro_util::shell::shell_quote;
+#[cfg(windows)]
+use fabro_util::{path as program_path, shell_guard};
 pub(crate) use release::{ReleaseArgs, release};
 pub(crate) use spa::{SpaArgs, spa};
 
@@ -114,8 +119,14 @@ impl PlannedCommand {
     clippy::disallowed_methods,
     reason = "fabro-dev intentionally builds synchronous subprocess commands"
 )]
-pub(crate) fn command(planned: &PlannedCommand) -> Command {
-    let mut command = Command::new(&planned.program);
+pub(crate) fn command(cwd: &Path, planned: &PlannedCommand) -> Result<Command> {
+    #[cfg(windows)]
+    let program = guarded_program(cwd, planned)?;
+    #[cfg(not(windows))]
+    let program = planned.program.clone();
+
+    let mut command = Command::new(program);
+    command.current_dir(cwd);
     command.args(&planned.args);
     if planned.program == "cargo" {
         scrub_nested_cargo_env(&mut command);
@@ -126,12 +137,11 @@ pub(crate) fn command(planned: &PlannedCommand) -> Command {
     for (key, value) in &planned.env {
         command.env(key, value);
     }
-    command
+    Ok(command)
 }
 
 pub(crate) fn run_command(cwd: &Path, planned: &PlannedCommand) -> Result<()> {
-    let status = command(planned)
-        .current_dir(cwd)
+    let status = command(cwd, planned)?
         .status()
         .with_context(|| format!("running {}", planned.to_shell_line()))?;
     if !status.success() {
@@ -142,10 +152,105 @@ pub(crate) fn run_command(cwd: &Path, planned: &PlannedCommand) -> Result<()> {
 }
 
 pub(crate) fn capture_command(cwd: &Path, planned: &PlannedCommand) -> Result<Output> {
-    command(planned)
-        .current_dir(cwd)
+    command(cwd, planned)?
         .output()
         .with_context(|| format!("running {}", planned.to_shell_line()))
+}
+
+#[cfg(windows)]
+fn guarded_program(cwd: &Path, planned: &PlannedCommand) -> Result<String> {
+    let child_has_wsl_markers = effective_child_env_value(planned, "WSL_DISTRO_NAME").is_some()
+        || effective_child_env_value(planned, "WSL_INTEROP").is_some();
+    let windows_dir = std::env::var_os("WINDIR")
+        .or_else(|| std::env::var_os("SystemRoot"))
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    if child_has_wsl_markers {
+        let decision = shell_guard::decide(None, true, &windows_dir, None);
+        anyhow::bail!(
+            "{}",
+            decision
+                .refusal_message()
+                .expect("WSL marker decisions always refuse")
+        );
+    }
+
+    let path = effective_child_env_value(planned, "PATH");
+    let pathext = effective_child_env_value(planned, "PATHEXT");
+    let requested_program = Path::new(&planned.program);
+    let resolved = program_path::resolve_program_in(
+        requested_program,
+        Some(cwd),
+        path.as_deref(),
+        pathext.as_deref(),
+    );
+    let Some(resolved) = resolved else {
+        if shell_guard::is_guarded_shell_name(requested_program) {
+            anyhow::bail!(
+                "refusing to run `{}` because its executable path could not be resolved and checked for WSL; use a native Windows command",
+                planned.program
+            );
+        }
+        return Ok(planned.program.clone());
+    };
+    let resolved_final = match program_path::final_path(&resolved) {
+        Ok(path) => path,
+        Err(error) if shell_guard::is_guarded_shell_name(requested_program) => {
+            anyhow::bail!(
+                "refusing to run `{}` because its final executable path could not be verified ({error}); use a native Windows command",
+                resolved.display()
+            );
+        }
+        Err(_) => return Ok(planned.program.clone()),
+    };
+
+    if shell_guard::is_guarded_shell_name(requested_program)
+        && !shell_guard::shell_request_matches_final(requested_program, &resolved_final)
+    {
+        anyhow::bail!(
+            "refusing to run '{}' because it resolved to unexpected executable '{}'; use a native Windows command",
+            planned.program,
+            resolved_final.display()
+        );
+    }
+
+    let decision = shell_guard::decide(Some(&resolved_final), false, &windows_dir, None);
+    if let Some(message) = decision.refusal_message() {
+        anyhow::bail!("{message}");
+    }
+    if let shell_guard::ShellGuardDecision::UsePinned(path) = decision {
+        return Ok(path.to_string_lossy().into_owned());
+    }
+    Ok(planned.program.clone())
+}
+
+#[cfg(windows)]
+fn effective_child_env_value(planned: &PlannedCommand, name: &str) -> Option<OsString> {
+    effective_child_env_value_from(std::env::var_os(name), planned, name)
+}
+
+#[cfg(windows)]
+fn effective_child_env_value_from(
+    mut value: Option<OsString>,
+    planned: &PlannedCommand,
+    name: &str,
+) -> Option<OsString> {
+    for removed in &planned.unset_env {
+        if env_name_eq(removed, name) {
+            value = None;
+        }
+    }
+    for (key, entry) in &planned.env {
+        if env_name_eq(key, name) {
+            value = Some(entry.into());
+        }
+    }
+    value
+}
+
+#[cfg(windows)]
+fn env_name_eq(left: &str, right: &str) -> bool {
+    left.eq_ignore_ascii_case(right)
 }
 
 pub(crate) fn resolve_git_revision(root: &Path, revision: &str) -> Result<String> {
@@ -215,16 +320,74 @@ mod tests {
     use std::ffi::OsStr;
 
     use super::{PlannedCommand, command};
+    use std::path::Path;
 
     #[test]
     fn cargo_commands_do_not_inherit_outer_manifest_dir() {
-        let prepared = command(&PlannedCommand::new("cargo").arg("build"));
+        let prepared = command(Path::new("."), &PlannedCommand::new("cargo").arg("build"))
+            .expect("cargo should not be blocked by the shell guard");
 
         assert!(
             prepared
                 .get_envs()
                 .any(|(key, value)| { key == OsStr::new("CARGO_MANIFEST_DIR") && value.is_none() }),
             "nested cargo commands should scrub CARGO_MANIFEST_DIR from cargo run"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn command_builder_refuses_a_user_installed_shell_without_spawning_it() {
+        use std::fs::File;
+
+        let cwd = tempfile::tempdir().expect("create command cwd");
+        let path_dir = tempfile::tempdir().expect("create shell PATH directory");
+        let shell = path_dir.path().join("bash.exe");
+        File::create(&shell).expect("create inert shell path fixture");
+        let planned = PlannedCommand::new("bash")
+            .env("PATH", path_dir.path().to_string_lossy())
+            .env_remove("WSL_DISTRO_NAME")
+            .env_remove("WSL_INTEROP");
+
+        let error = command(cwd.path(), &planned)
+            .expect_err("a PATH-found POSIX shell must be refused by default");
+        let message = error.to_string();
+        assert!(message.contains("bash.exe"), "{message}");
+        assert!(message.contains("not enabled"), "{message}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn command_builder_refuses_wsl_even_when_child_path_is_removed() {
+        let cwd = tempfile::tempdir().expect("create command cwd");
+        for name in ["wsl", "wsl.exe"] {
+            let planned = PlannedCommand::new(name)
+                .env_remove("PATH")
+                .env_remove("WSL_DISTRO_NAME")
+                .env_remove("WSL_INTEROP");
+
+            let error = command(cwd.path(), &planned)
+                .expect_err("explicit WSL launcher names must fail closed without PATH");
+            assert!(error.to_string().contains("could not be resolved"), "{error}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn child_environment_markers_are_case_insensitive_and_removable() {
+        use super::effective_child_env_value_from;
+        use std::ffi::OsString;
+
+        let plan = PlannedCommand::new("cmd")
+            .env("wsl_distro_name", "Ubuntu")
+            .env_remove("WSL_INTEROP");
+        assert_eq!(
+            effective_child_env_value_from(None, &plan, "WSL_DISTRO_NAME"),
+            Some(OsString::from("Ubuntu"))
+        );
+        assert_eq!(
+            effective_child_env_value_from(Some(OsString::from("inherited")), &plan, "wsl_interop"),
+            None
         );
     }
 }
