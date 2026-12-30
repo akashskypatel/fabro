@@ -1,0 +1,447 @@
+From 1cf35e9848d5c6d5944203f5a6f0b2a4dd4b077c Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Wed, 30 Dec 2026 01:45:33 -0800
+Subject: [PATCH] Run local Git writes with native Windows arguments
+
+---
+ .../sandbox-driver-host/tests/windows_git.rs  | 131 +++++++++++++++++-
+ .../sandbox-driver/src/derived/git/command.rs |  54 +++++++-
+ crates/sandbox-driver/src/derived/git/mod.rs  | 131 +++++++++++++-----
+ 3 files changed, 273 insertions(+), 43 deletions(-)
+
+diff --git a/crates/sandbox-driver-host/tests/windows_git.rs b/crates/sandbox-driver-host/tests/windows_git.rs
+index 2fefbb2..4ed2669 100644
+--- a/crates/sandbox-driver-host/tests/windows_git.rs
++++ b/crates/sandbox-driver-host/tests/windows_git.rs
+@@ -1,5 +1,5 @@
+-//! Windows-only real local-repo coverage for the derived Git read verbs that
+-//! now use native argv (`git_read_spec`) instead of a Bash script.
++//! Windows-only real local-repo coverage for the derived Git read and
++//! local-only write verbs that now use native argv instead of a Bash script.
+ 
+ #![cfg(windows)]
+ 
+@@ -10,8 +10,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
+ 
+ use anyhow::{Context, Result, ensure};
+ use sandbox_driver::{
+-    Exec, ExecSpec, Git, GitLogOptions, GitRevisionRange, SandboxProvider, SandboxSource,
+-    SandboxSpec,
++    Exec, ExecSpec, Git, GitCheckoutOptions, GitCommitOptions, GitLogOptions, GitRevisionRange,
++    SandboxProvider, SandboxSource, SandboxSpec,
+ };
+ use sandbox_driver_host::HostProvider;
+ use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+@@ -248,3 +248,126 @@ fn temp_root_cleanup_does_not_follow_junctions() -> Result<()> {
+     assert!(outside.path().is_dir());
+     Ok(())
+ }
++
++#[tokio::test]
++async fn native_git_local_write_verbs_work_on_a_real_windows_repository() -> Result<()> {
++    let root = TempRoot::new("writes")?;
++    let repo = root.path().join("repo with 'quotes'");
++    std::fs::create_dir(&repo)?;
++
++    let provider = HostProvider::with_registry(root.path().join("registry")).await?;
++    let sandbox = provider
++        .create(&SandboxSpec::new(SandboxSource::HostDirectory), None)
++        .await?;
++    let exec = sandbox.exec();
++    git_in(exec, &repo, &["init", "-q", "-b", "main"]).await?;
++
++    let git = sandbox.git().context("derived git facet")?;
++    let repo_arg = repo.to_string_lossy().into_owned();
++
++    // config_set keeps literal values and still validates keys.
++    git.config_set(&repo_arg, "user.name", "Config Author")
++        .await?;
++    git.config_set(&repo_arg, "user.email", "config@example.com")
++        .await?;
++    let literal_value = "value with spaces and 'quotes'";
++    git.config_set(&repo_arg, "fabro.test", literal_value)
++        .await?;
++    assert_eq!(
++        git_in(exec, &repo, &["config", "--local", "--get", "fabro.test"]).await?,
++        literal_value
++    );
++    assert!(
++        git.config_set(&repo_arg, "--global", "value")
++            .await
++            .is_err(),
++        "config key validation stays active"
++    );
++
++    // add stages literal paths, including spaces and apostrophes.
++    let odd_path = "a'b with spaces.txt";
++    std::fs::write(repo.join(odd_path), b"odd\n")?;
++    std::fs::write(repo.join("other.txt"), b"other\n")?;
++    git.add(&repo_arg, &[odd_path.to_owned()]).await?;
++    assert_eq!(
++        git_in(exec, &repo, &["diff", "--cached", "--name-only", "-z"])
++            .await?
++            .trim_end_matches('\0')
++            .replace('\0', ","),
++        odd_path
++    );
++
++    // commit carries per-call identity and returns the new HEAD sha.
++    let options = GitCommitOptions::new(
++        "message with 'quotes' and spaces",
++        "Commit Author",
++        "commit@example.com",
++    );
++    let first = git.commit(&repo_arg, &options).await?;
++    assert_eq!(first.len(), 40, "sha: {first}");
++    assert_eq!(git_in(exec, &repo, &["rev-parse", "HEAD"]).await?, first);
++    assert_eq!(git.rev_parse(&repo_arg, "HEAD").await?, first);
++
++    // add_all stages everything under empty pathspecs, and restricted pathspecs.
++    let nested = repo.join("sub dir");
++    std::fs::create_dir(&nested)?;
++    let nested_file = "sub dir/c'd.txt";
++    std::fs::write(nested.join("c'd.txt"), b"nested\n")?;
++    git.add_all(&repo_arg, &["sub dir".to_owned()]).await?;
++    assert_eq!(
++        git_in(exec, &repo, &["diff", "--cached", "--name-only", "-z"])
++            .await?
++            .trim_end_matches('\0')
++            .replace('\0', ","),
++        nested_file
++    );
++    git.add_all(&repo_arg, &[]).await?;
++    let second = git.commit(&repo_arg, &options).await?;
++    assert_ne!(second, first);
++    assert_eq!(git.rev_parse(&repo_arg, "HEAD").await?, second);
++    assert!(git.status(&repo_arg).await?.dirty_paths.is_empty());
++    let commits = git
++        .log(
++            &repo_arg,
++            &GitLogOptions::new(GitRevisionRange::new(first.clone()).to("HEAD")).max_count(1),
++        )
++        .await?;
++    let [commit] = commits.as_slice() else {
++        panic!("expected one commit, got {commits:?}");
++    };
++    assert_eq!(commit.sha, second, "commit returned HEAD");
++    assert_eq!(commit.author.name, "Commit Author");
++    assert_eq!(commit.author.email, "commit@example.com");
++    assert_eq!(commit.message, "message with 'quotes' and spaces");
++
++    // checkout creates, attaches, and switches literal branch names.
++    let literal_branch = "feature+with'quote";
++    git.checkout(
++        &repo_arg,
++        &GitCheckoutOptions::new(literal_branch)
++            .create()
++            .start_point(&first),
++    )
++    .await?;
++    assert_eq!(
++        git.branches(&repo_arg).await?.current.as_deref(),
++        Some(literal_branch)
++    );
++    assert_eq!(git.rev_parse(&repo_arg, "HEAD").await?, first);
++    git.checkout(&repo_arg, &GitCheckoutOptions::new("main"))
++        .await?;
++    assert_eq!(
++        git.branches(&repo_arg).await?.current.as_deref(),
++        Some("main")
++    );
++    assert_eq!(git.rev_parse(&repo_arg, "HEAD").await?, second);
++    assert!(
++        git.checkout(&repo_arg, &GitCheckoutOptions::new("-q"))
++            .await
++            .is_err(),
++        "flag-shaped branch validation stays active"
++    );
++
++    sandbox.delete().await?;
++    Ok(())
++}
+diff --git a/crates/sandbox-driver/src/derived/git/command.rs b/crates/sandbox-driver/src/derived/git/command.rs
+index 40af507..1670cd4 100644
+--- a/crates/sandbox-driver/src/derived/git/command.rs
++++ b/crates/sandbox-driver/src/derived/git/command.rs
+@@ -128,11 +128,12 @@ fn push_quoted(command: &mut String, word: &str) {
+     command.push_str(&shell_quote(word));
+ }
+ 
+-/// Build a native read invocation. Only the fixed hardening prefix is split.
+-/// Arguments supplied by callers stay separate through the provider boundary.
+-pub(super) fn git_read_spec(command: &GitCommand, repo: &str) -> ExecSpec {
+-    debug_assert!(command.read_only);
+-    let mut spec = ExecSpec::new("git").args(GIT_READ.split_ascii_whitespace().skip(1));
++/// Build a native invocation from one `GitCommand`. Only the fixed hardening
++/// prefix is split; configs and caller arguments stay separate through the
++/// provider boundary. Read commands also refuse the file transport.
++pub(super) fn git_native_spec(command: &GitCommand, repo: &str) -> ExecSpec {
++    let prefix = if command.read_only { GIT_READ } else { GIT };
++    let mut spec = ExecSpec::new("git").args(prefix.split_ascii_whitespace().skip(1));
+     for config in &command.configs {
+         spec = spec.arg("-c").arg(config);
+     }
+@@ -144,6 +145,12 @@ pub(super) fn git_read_spec(command: &GitCommand, repo: &str) -> ExecSpec {
+     )
+ }
+ 
++/// Build a native read invocation with the read-only hardening prefix.
++pub(super) fn git_read_spec(command: &GitCommand, repo: &str) -> ExecSpec {
++    debug_assert!(command.read_only);
++    git_native_spec(command, repo)
++}
++
+ /// The spec every derived git script runs as: the Bash helper, the git
+ /// environment, the repository as working directory, and an optional
+ /// secret in the environment.
+@@ -273,4 +280,41 @@ mod tests {
+             path.to_owned(),
+         ]));
+     }
++
++    #[test]
++    fn native_write_spec_keeps_hardening_without_the_read_transport_refusal() {
++        let path = "folder with spaces/a'b.txt";
++        let command = GitCommand::new("git add", "add")
++            .config("user.name=Author Name")
++            .args(["--", path])
++            .timeout(Duration::from_secs(9));
++        let spec = git_native_spec(&command, "repo with spaces");
++
++        assert_eq!(spec.program, "git");
++        assert_eq!(spec.working_dir.as_deref(), Some("repo with spaces"));
++        assert_eq!(spec.timeout, Some(Duration::from_secs(9)));
++        assert_eq!(
++            spec.env.get("GIT_TERMINAL_PROMPT").map(String::as_str),
++            Some("0")
++        );
++        assert!(
++            spec.args
++                .windows(2)
++                .any(|pair| pair == ["-c", "core.hooksPath=/dev/null"])
++        );
++        assert!(
++            !spec
++                .args
++                .iter()
++                .any(|arg| arg.contains("protocol.file.allow")),
++            "writes keep the standard GIT prefix"
++        );
++        assert!(spec.args.ends_with(&[
++            "-c".to_owned(),
++            "user.name=Author Name".to_owned(),
++            "add".to_owned(),
++            "--".to_owned(),
++            path.to_owned(),
++        ]));
++    }
+ }
+diff --git a/crates/sandbox-driver/src/derived/git/mod.rs b/crates/sandbox-driver/src/derived/git/mod.rs
+index 73f2c0e..2ce185a 100644
+--- a/crates/sandbox-driver/src/derived/git/mod.rs
++++ b/crates/sandbox-driver/src/derived/git/mod.rs
+@@ -8,8 +8,8 @@ use std::time::Duration;
+ use async_trait::async_trait;
+ 
+ use self::command::{
+-    GIT_TIMEOUT, GitCommand, NETWORK_TIMEOUT, git_failure, git_read_spec, git_spec,
+-    lossy,
++    GIT_TIMEOUT, GitCommand, NETWORK_TIMEOUT, git_failure, git_read_spec,
++    git_spec, lossy,
+ };
+ use self::parse::{
+     LOG_FORMAT, batch_header, count_mismatch, parse_batch, parse_log, parse_numstat,
+@@ -72,6 +72,18 @@ impl<'e> DerivedGit<'e> {
+         self.run(Some(repo), command).await
+     }
+ 
++    /// Keep local-only write arguments literal on Windows with the same
++    /// hardening as the Unix script, leaving non-Windows behavior unchanged.
++    async fn run_write(&self, repo: &str, command: GitCommand) -> Result<ExecResult> {
++        #[cfg(windows)]
++        {
++            self.run_spec(command.label, command::git_native_spec(&command, repo))
++                .await
++        }
++        #[cfg(not(windows))]
++        self.run(Some(repo), command).await
++    }
++
+     /// Runs a Bash script and reports a failed one as a classified git
+     /// failure under `label`. `secret` travels in the command's
+     /// environment, never in its text.
+@@ -147,7 +159,7 @@ impl Git for DerivedGit<'_> {
+ 
+     async fn add(&self, repo_path: &str, paths: &[String]) -> Result<()> {
+         let add = GitCommand::new("git add", "add").arg("--").args(paths);
+-        self.run(Some(repo_path), add).await?;
++        self.run_write(repo_path, add).await?;
+         Ok(())
+     }
+ 
+@@ -158,10 +170,10 @@ impl Git for DerivedGit<'_> {
+             .arg("-m")
+             .arg(&options.message)
+             .flag_if(options.allow_empty, "--allow-empty");
+-        self.run(Some(repo_path), commit).await?;
++        self.run_write(repo_path, commit).await?;
+         let sha = self
+-            .run(
+-                Some(repo_path),
++            .run_read(
++                repo_path,
+                 GitCommand::new("git rev-parse", "rev-parse").arg("HEAD"),
+             )
+             .await?
+@@ -384,7 +396,7 @@ impl Git for DerivedGit<'_> {
+     async fn config_set(&self, repo_path: &str, key: &str, value: &str) -> Result<()> {
+         validate_config_key(key)?;
+         let config = GitCommand::new("git config", "config").args(["--local", "--", key, value]);
+-        self.run(Some(repo_path), config).await?;
++        self.run_write(repo_path, config).await?;
+         Ok(())
+     }
+ 
+@@ -408,7 +420,7 @@ impl Git for DerivedGit<'_> {
+         } else {
+             add.args(pathspecs)
+         };
+-        self.run(Some(repo_path), add).await?;
++        self.run_write(repo_path, add).await?;
+         Ok(())
+     }
+ 
+@@ -424,7 +436,7 @@ impl Git for DerivedGit<'_> {
+             // Forces branch interpretation: a branch that also matches a
+             // path would otherwise restore the file instead.
+             .arg("--");
+-        self.run(Some(repo_path), checkout).await?;
++        self.run_write(repo_path, checkout).await?;
+         Ok(())
+     }
+ }
+@@ -569,18 +581,35 @@ mod tests {
+             .await
+             .expect("plain checkout succeeds");
+         let commands = exec.commands();
+-        assert!(
+-            commands[0].contains(
+-                "'checkout' '-B' 'run/42' '0123456789abcdef0123456789abcdef01234567' '--'"
+-            ),
+-            "checkout: {}",
+-            commands[0]
+-        );
+-        assert!(
+-            commands[1].contains("'checkout' 'main' '--'"),
+-            "checkout: {}",
+-            commands[1]
+-        );
++        #[cfg(windows)]
++        {
++            assert!(
++                commands[0]
++                    .ends_with(" checkout -B run/42 0123456789abcdef0123456789abcdef01234567 --"),
++                "checkout: {}",
++                commands[0]
++            );
++            assert!(
++                commands[1].ends_with(" checkout main --"),
++                "checkout: {}",
++                commands[1]
++            );
++        }
++        #[cfg(not(windows))]
++        {
++            assert!(
++                commands[0].contains(
++                    "'checkout' '-B' 'run/42' '0123456789abcdef0123456789abcdef01234567' '--'"
++                ),
++                "checkout: {}",
++                commands[0]
++            );
++            assert!(
++                commands[1].contains("'checkout' 'main' '--'"),
++                "checkout: {}",
++                commands[1]
++            );
++        }
+ 
+         assert!(
+             GitCheckoutOptions::new("main")
+@@ -629,9 +658,24 @@ mod tests {
+             .expect("commit succeeds");
+         assert_eq!(sha, "abc123");
+         let commands = exec.commands();
+-        assert!(commands[0].contains("'user.name=Author'"));
+-        assert!(commands[0].contains("'commit' '-m' 'msg'"));
+-        assert!(commands[1].contains("'rev-parse' 'HEAD'"));
++        #[cfg(windows)]
++        {
++            assert!(commands[0].starts_with(GIT), "{}", commands[0]);
++            assert!(
++                commands[0]
++                    .ends_with(" -c user.name=Author -c user.email=a@example.com commit -m msg"),
++                "{}",
++                commands[0]
++            );
++            assert!(commands[1].starts_with(GIT_READ), "{}", commands[1]);
++            assert!(commands[1].ends_with(" rev-parse HEAD"), "{}", commands[1]);
++        }
++        #[cfg(not(windows))]
++        {
++            assert!(commands[0].contains("'user.name=Author'"));
++            assert!(commands[0].contains("'commit' '-m' 'msg'"));
++            assert!(commands[1].contains("'rev-parse' 'HEAD'"));
++        }
+     }
+ 
+     #[tokio::test]
+@@ -696,16 +740,35 @@ mod tests {
+             "{}",
+             commands[0]
+         );
+-        assert!(
+-            commands[1].contains("'config' '--local' '--' 'user.name' 'Fabro Bot'"),
+-            "{}",
+-            commands[1]
+-        );
+-        assert!(
+-            commands[2].contains("'add' '-A' '--' '.'"),
+-            "{}",
+-            commands[2]
+-        );
++        #[cfg(windows)]
++        {
++            assert!(commands[1].starts_with(GIT), "{}", commands[1]);
++            assert!(
++                !commands[1].contains("protocol.file.allow"),
++                "{}",
++                commands[1]
++            );
++            assert!(
++                commands[1].ends_with(" config --local -- user.name Fabro Bot"),
++                "{}",
++                commands[1]
++            );
++            assert!(commands[2].starts_with(GIT), "{}", commands[2]);
++            assert!(commands[2].ends_with(" add -A -- ."), "{}", commands[2]);
++        }
++        #[cfg(not(windows))]
++        {
++            assert!(
++                commands[1].contains("'config' '--local' '--' 'user.name' 'Fabro Bot'"),
++                "{}",
++                commands[1]
++            );
++            assert!(
++                commands[2].contains("'add' '-A' '--' '.'"),
++                "{}",
++                commands[2]
++            );
++        }
+         assert!(
+             git.config_set("/repo", "--file=/etc/x", "y").await.is_err(),
+             "a flag-shaped key is refused"
+-- 
+2.56.1.windows.2
+
