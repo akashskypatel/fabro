@@ -1,0 +1,425 @@
+From b289d6c7d587de8af22ab302490ab9aef27cba31 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Wed, 30 Dec 2026 01:34:03 -0800
+Subject: [PATCH] Run Windows Git status, log, branch and ancestry queries with
+ native arguments
+
+---
+ .../sandbox-driver-host/tests/windows_git.rs  | 250 ++++++++++++++++++
+ crates/sandbox-driver/src/derived/git/mod.rs  |  80 +++---
+ 2 files changed, 296 insertions(+), 34 deletions(-)
+ create mode 100644 crates/sandbox-driver-host/tests/windows_git.rs
+
+diff --git a/crates/sandbox-driver-host/tests/windows_git.rs b/crates/sandbox-driver-host/tests/windows_git.rs
+new file mode 100644
+index 0000000..2fefbb2
+--- /dev/null
++++ b/crates/sandbox-driver-host/tests/windows_git.rs
+@@ -0,0 +1,250 @@
++//! Windows-only real local-repo coverage for the derived Git read verbs that
++//! now use native argv (`git_read_spec`) instead of a Bash script.
++
++#![cfg(windows)]
++
++use std::env;
++use std::path::{Path, PathBuf};
++use std::process;
++use std::time::{Duration, SystemTime, UNIX_EPOCH};
++
++use anyhow::{Context, Result, ensure};
++use sandbox_driver::{
++    Exec, ExecSpec, Git, GitLogOptions, GitRevisionRange, SandboxProvider, SandboxSource,
++    SandboxSpec,
++};
++use sandbox_driver_host::HostProvider;
++use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
++use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
++
++struct TempRoot(PathBuf);
++
++impl TempRoot {
++    fn new(label: &str) -> Result<Self> {
++        let nanos = SystemTime::now()
++            .duration_since(UNIX_EPOCH)
++            .context("system clock")?
++            .as_nanos();
++        let path =
++            env::temp_dir().join(format!("host-native-git-{label}-{}-{nanos}", process::id()));
++        std::fs::create_dir(&path).with_context(|| format!("creating {}", path.display()))?;
++        Ok(Self(path))
++    }
++
++    fn path(&self) -> &Path {
++        &self.0
++    }
++}
++
++/// Removes a tree without ever following a symlink or directory junction.
++fn remove_tree(path: &Path) {
++    let Ok(entries) = std::fs::read_dir(path) else {
++        return;
++    };
++    for entry in entries.flatten() {
++        let child = entry.path();
++        // symlink_metadata inspects the entry itself, never its target.
++        let Ok(metadata) = std::fs::symlink_metadata(&child) else {
++            continue;
++        };
++        use std::os::windows::fs::MetadataExt as _;
++        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
++            // remove_dir removes a junction or directory symlink itself;
++            // remove_file covers file symlinks. Neither follows the target.
++            let _ = std::fs::remove_dir(&child).or_else(|_| std::fs::remove_file(&child));
++        } else if metadata.is_dir() {
++            remove_tree(&child);
++            let _ = std::fs::remove_dir(&child);
++        } else {
++            let mut permissions = metadata.permissions();
++            permissions.set_readonly(false);
++            let _ = std::fs::set_permissions(&child, permissions);
++            let _ = std::fs::remove_file(&child);
++        }
++    }
++}
++
++impl Drop for TempRoot {
++    fn drop(&mut self) {
++        remove_tree(&self.0);
++        let _ = std::fs::remove_dir(&self.0);
++    }
++}
++
++/// Runs a native git command over `-C repo`; no shell is involved.
++async fn git_in(exec: &dyn Exec, repo: &Path, args: &[&str]) -> Result<String> {
++    let spec = ExecSpec::new("git")
++        .args([
++            "-c",
++            "core.hooksPath=/dev/null",
++            "-c",
++            "commit.gpgsign=false",
++            "-c",
++            "tag.gpgsign=false",
++        ])
++        .arg("-C")
++        .arg(repo.to_string_lossy().into_owned())
++        .args(args.iter().copied())
++        .timeout(Duration::from_secs(30));
++    let result = exec.run(&spec).await?;
++    ensure!(
++        result.success(),
++        "git {args:?} failed: {}",
++        result.stderr_lossy()
++    );
++    Ok(result.stdout_lossy().trim().to_owned())
++}
++
++#[tokio::test]
++async fn native_git_read_verbs_work_on_a_real_windows_repository() -> Result<()> {
++    let root = TempRoot::new("reads")?;
++    let repo = root.path().join("repo with 'quotes'");
++    std::fs::create_dir(&repo)?;
++
++    let provider = HostProvider::with_registry(root.path().join("registry")).await?;
++    let sandbox = provider
++        .create(&SandboxSpec::new(SandboxSource::HostDirectory), None)
++        .await?;
++    let exec = sandbox.exec();
++
++    git_in(exec, &repo, &["init", "-q", "-b", "main"]).await?;
++    git_in(exec, &repo, &["config", "user.name", "Native Test"]).await?;
++    git_in(exec, &repo, &["config", "user.email", "native@example.com"]).await?;
++
++    std::fs::write(repo.join("hello.txt"), b"hi\n")?;
++    git_in(exec, &repo, &["add", "hello.txt"]).await?;
++    git_in(exec, &repo, &["commit", "-q", "-m", "first commit"]).await?;
++    let first = git_in(exec, &repo, &["rev-parse", "HEAD"]).await?;
++    assert_eq!(first.len(), 40, "sha: {first}");
++    git_in(exec, &repo, &["tag", "tag+with'quote", &first]).await?;
++
++    // Names with spaces and apostrophes prove -z and literal argv reach git.
++    let odd_path = "a'b with spaces.txt";
++    std::fs::write(repo.join(odd_path), b"dirty\n")?;
++    std::fs::write(repo.join("plain.txt"), b"plain\n")?;
++
++    let git = sandbox.git().context("derived git facet")?;
++    let repo_arg = repo.to_string_lossy().into_owned();
++    let status = git.status(&repo_arg).await?;
++    assert_eq!(status.current_branch.as_deref(), Some("main"));
++    assert!(!status.detached);
++    assert_eq!(
++        status.dirty_paths,
++        vec![odd_path, "plain.txt"],
++        "porcelain v2 -z must keep paths literal"
++    );
++    assert_eq!(git.untracked_files(&repo_arg).await?, status.dirty_paths);
++
++    assert_eq!(git.rev_parse(&repo_arg, "HEAD").await?, first);
++    assert_eq!(git.rev_parse(&repo_arg, "main").await?, first);
++    assert_eq!(git.rev_parse(&repo_arg, "tag+with'quote").await?, first);
++    assert!(
++        git.rev_parse(&repo_arg, "--output=/etc/passwd")
++            .await
++            .is_err(),
++        "flag-shaped revisions stay refused"
++    );
++
++    git_in(exec, &repo, &["add", "--", odd_path, "plain.txt"]).await?;
++    git_in(exec, &repo, &["commit", "-q", "-m", "second commit"]).await?;
++    let second = git_in(exec, &repo, &["rev-parse", "HEAD"]).await?;
++    assert_ne!(second, first);
++    assert_eq!(git.rev_parse(&repo_arg, "HEAD").await?, second);
++    assert!(
++        git.is_ancestor(&repo_arg, &first, &second).await?,
++        "first is an ancestor of second"
++    );
++    assert!(
++        !git.is_ancestor(&repo_arg, &second, &first).await?,
++        "second is not an ancestor of first"
++    );
++    assert!(
++        git.is_ancestor(&repo_arg, &first, "not-a-ref")
++            .await
++            .is_err(),
++        "a missing revision is a classified failure, not false"
++    );
++
++    let clean = git.status(&repo_arg).await?;
++    assert_eq!(clean.current_branch.as_deref(), Some("main"));
++    assert!(clean.dirty_paths.is_empty());
++    assert!(git.untracked_files(&repo_arg).await?.is_empty());
++
++    let options = GitLogOptions::new(GitRevisionRange::new(first.clone()).to("HEAD"))
++        .first_parent()
++        .max_count(1);
++    let commits = git.log(&repo_arg, &options).await?;
++    let [commit] = commits.as_slice() else {
++        panic!("expected one commit in range, got {commits:?}");
++    };
++    assert_eq!(commit.sha, second);
++    assert_eq!(commit.parents, vec![first.clone()]);
++    assert_eq!(commit.author.name, "Native Test");
++    assert_eq!(commit.author.email, "native@example.com");
++    assert_eq!(commit.message, "second commit");
++
++    // Literal branch names, including the current branch and detached HEAD.
++    let literal_branch = "feature+with'quote";
++    git_in(exec, &repo, &["branch", literal_branch, &first]).await?;
++    git_in(exec, &repo, &["checkout", literal_branch]).await?;
++    let branches = git.branches(&repo_arg).await?;
++    assert_eq!(branches.current.as_deref(), Some(literal_branch));
++    assert!(
++        branches.branches.contains(&"main".to_owned())
++            && branches.branches.contains(&literal_branch.to_owned()),
++        "branches: {:?}",
++        branches.branches
++    );
++
++    git_in(exec, &repo, &["checkout", "--detach", &first]).await?;
++    let detached = git.branches(&repo_arg).await?;
++    assert_eq!(detached.current, None, "detached HEAD has no branch name");
++    assert!(
++        detached.branches.contains(&literal_branch.to_owned()),
++        "for-each-ref still lists real branches"
++    );
++
++    sandbox.delete().await?;
++    Ok(())
++}
++
++#[test]
++fn temp_root_cleanup_does_not_follow_junctions() -> Result<()> {
++    let outside = TempRoot::new("outside")?;
++    let sentinel = outside.path().join("sentinel.txt");
++    std::fs::write(&sentinel, b"keep-me")?;
++
++    let link_root = TempRoot::new("junctions")?;
++    let junction = link_root.path().join("link-to-outside");
++    let system_root = env::var_os("SystemRoot").context("Windows SystemRoot")?;
++    let cmd = PathBuf::from(system_root).join("System32").join("cmd.exe");
++    let script = format!(
++        "/d /c mklink /J \"{}\" \"{}\"",
++        junction.display(),
++        outside.path().display()
++    );
++    use std::os::windows::process::CommandExt as _;
++    let output = process::Command::new(cmd)
++        .raw_arg(script)
++        .creation_flags(CREATE_NO_WINDOW)
++        .output()?;
++    ensure!(
++        output.status.success(),
++        "mklink /J failed: {}",
++        String::from_utf8_lossy(&output.stderr)
++    );
++    assert!(
++        junction.join("sentinel.txt").exists(),
++        "the junction resolves before cleanup"
++    );
++
++    drop(link_root);
++
++    assert_eq!(
++        std::fs::read(&sentinel)?,
++        b"keep-me",
++        "cleanup must never follow a junction into its target"
++    );
++    assert!(outside.path().is_dir());
++    Ok(())
++}
+diff --git a/crates/sandbox-driver/src/derived/git/mod.rs b/crates/sandbox-driver/src/derived/git/mod.rs
+index ea50063..73f2c0e 100644
+--- a/crates/sandbox-driver/src/derived/git/mod.rs
++++ b/crates/sandbox-driver/src/derived/git/mod.rs
+@@ -60,6 +60,18 @@ impl<'e> DerivedGit<'e> {
+             .await
+     }
+ 
++    /// Keep read arguments literal on Windows without changing the Unix
++    /// script or its per-command configuration.
++    async fn run_read(&self, repo: &str, command: GitCommand) -> Result<ExecResult> {
++        #[cfg(windows)]
++        {
++            let command = command.read_only();
++            self.run_spec(command.label, git_read_spec(&command, repo)).await
++        }
++        #[cfg(not(windows))]
++        self.run(Some(repo), command).await
++    }
++
+     /// Runs a Bash script and reports a failed one as a classified git
+     /// failure under `label`. `secret` travels in the command's
+     /// environment, never in its text.
+@@ -129,7 +141,7 @@ impl Git for DerivedGit<'_> {
+         // in a path corrupts adjacent entries.
+         let status =
+             GitCommand::new("git status", "status").args(["--porcelain=v2", "-z", "--branch"]);
+-        let result = self.run(Some(repo_path), status).await?;
++        let result = self.run_read(repo_path, status).await?;
+         Ok(parse_status_v2(&result.stdout_lossy()))
+     }
+ 
+@@ -188,21 +200,12 @@ impl Git for DerivedGit<'_> {
+     async fn branches(&self, repo_path: &str) -> Result<GitBranches> {
+         // `for-each-ref` lists only real branches; `git branch` would
+         // emit a "(HEAD detached at …)" pseudo-entry in detached state.
+-        let list = self
+-            .run(
+-                Some(repo_path),
+-                GitCommand::new("git for-each-ref", "for-each-ref")
+-                    .args(["--format=%(refname:short)", "refs/heads"]),
+-            )
+-            .await?
+-            .stdout_lossy();
+-        let head = self
+-            .run(
+-                Some(repo_path),
+-                GitCommand::new("git rev-parse", "rev-parse").args(["--abbrev-ref", "HEAD"]),
+-            )
+-            .await?
+-            .stdout_lossy();
++        let list_command = GitCommand::new("git for-each-ref", "for-each-ref")
++            .args(["--format=%(refname:short)", "refs/heads"]);
++        let list = self.run_read(repo_path, list_command).await?.stdout_lossy();
++        let head_command =
++            GitCommand::new("git rev-parse", "rev-parse").args(["--abbrev-ref", "HEAD"]);
++        let head = self.run_read(repo_path, head_command).await?.stdout_lossy();
+         let head = head.trim();
+         Ok(GitBranches {
+             current:  (head != "HEAD").then(|| head.to_owned()),
+@@ -239,7 +242,7 @@ impl Git for DerivedGit<'_> {
+         let rev_parse = GitCommand::new("git rev-parse", "rev-parse")
+             .read_only()
+             .args(["--verify", "--end-of-options", revision]);
+-        let output = self.run(Some(repo_path), rev_parse).await?.stdout_lossy();
++        let output = self.run_read(repo_path, rev_parse).await?.stdout_lossy();
+         Ok(output.trim().to_owned())
+     }
+ 
+@@ -250,15 +253,16 @@ impl Git for DerivedGit<'_> {
+         let merge_base = GitCommand::new("git merge-base", "merge-base")
+             .read_only()
+             .args(["--is-ancestor", ancestor, descendant]);
+-        let result = self
+-            .exec
+-            .run(&git_spec(
+-                merge_base.script(),
+-                Some(repo_path),
+-                None,
+-                merge_base.timeout,
+-            ))
+-            .await?;
++        #[cfg(windows)]
++        let spec = git_read_spec(&merge_base, repo_path);
++        #[cfg(not(windows))]
++        let spec = git_spec(
++            merge_base.script(),
++            Some(repo_path),
++            None,
++            merge_base.timeout,
++        );
++        let result = self.exec.run(&spec).await?;
+         match result.exit_code {
+             Some(0) if result.termination == Termination::Exited => Ok(true),
+             Some(1) if result.termination == Termination::Exited => Ok(false),
+@@ -313,12 +317,7 @@ impl Git for DerivedGit<'_> {
+             .args(rename_flag(options))
+             .arg(options.range.spec(None))
+             .timeout(options.timeout.unwrap_or(GIT_TIMEOUT));
+-        #[cfg(windows)]
+-        let result = self
+-            .run_spec(diff.label, git_read_spec(&diff, repo_path))
+-            .await?;
+-        #[cfg(not(windows))]
+-        let result = self.run(Some(repo_path), diff).await?;
++        let result = self.run_read(repo_path, diff).await?;
+         Ok(result.stdout_lossy())
+     }
+ 
+@@ -336,7 +335,7 @@ impl Git for DerivedGit<'_> {
+             )
+             .arg(options.range.spec(Some("HEAD")))
+             .timeout(options.timeout.unwrap_or(GIT_TIMEOUT));
+-        let result = self.run(Some(repo_path), log).await?;
++        let result = self.run_read(repo_path, log).await?;
+         parse_log(&result.stdout_lossy())
+     }
+ 
+@@ -393,7 +392,7 @@ impl Git for DerivedGit<'_> {
+         let ls_files = GitCommand::new("git ls-files", "ls-files")
+             .read_only()
+             .args(["--others", "--exclude-standard", "-z"]);
+-        let result = self.run(Some(repo_path), ls_files).await?;
++        let result = self.run_read(repo_path, ls_files).await?;
+         Ok(result
+             .stdout
+             .split(|byte| *byte == 0)
+@@ -647,6 +646,12 @@ mod tests {
+         assert!(command.starts_with(GIT_READ), "{command}");
+         assert!(command.contains("core.hooksPath=/dev/null"), "{command}");
+         assert!(command.contains("protocol.file.allow=never"), "{command}");
++        #[cfg(windows)]
++        assert!(
++            command.ends_with(" rev-parse --verify --end-of-options HEAD"),
++            "{command}"
++        );
++        #[cfg(not(windows))]
+         assert!(
+             command.contains("'rev-parse' '--verify' '--end-of-options' 'HEAD'"),
+             "{command}"
+@@ -718,6 +723,13 @@ mod tests {
+         assert!(git.is_ancestor("/repo", "base", "head").await.expect("yes"));
+         assert!(!git.is_ancestor("/repo", "head", "base").await.expect("no"));
+         assert!(git.is_ancestor("/repo", "nope", "head").await.is_err());
++        #[cfg(windows)]
++        assert!(
++            exec.commands()[0].ends_with(" merge-base --is-ancestor base head"),
++            "{}",
++            exec.commands()[0]
++        );
++        #[cfg(not(windows))]
+         assert!(
+             exec.commands()[0].contains("'merge-base' '--is-ancestor' 'base' 'head'"),
+             "{}",
+-- 
+2.56.1.windows.2
+
