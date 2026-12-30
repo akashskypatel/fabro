@@ -1,0 +1,459 @@
+From 9281a7b0f48f2e1b949cc467dc8cc3c39e324683 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Tue, 29 Dec 2026 21:34:30 -0800
+Subject: [PATCH] Run Pebble tools and explicit PowerShell hooks in Windows
+ Host scopes
+
+---
+ crates/attractor/steps/src/command.rs         |   2 +-
+ crates/attractor/steps/src/command/windows.rs |   2 +-
+ crates/attractor/steps/src/hooks/executors.rs |  39 ++++++-
+ .../attractor/steps/src/pebble/environment.rs | 102 ++++++++++++++++--
+ .../steps/src/pebble/environment/windows.rs   |  96 +++++++++++++++++
+ crates/attractor/steps/tests/pebble.rs        |  25 +++++
+ crates/core/executor-sandbox/src/plugin.rs    |   5 +
+ crates/fabro/frontend/src/hooks.rs            |   7 +-
+ 8 files changed, 268 insertions(+), 10 deletions(-)
+ create mode 100644 crates/attractor/steps/src/pebble/environment/windows.rs
+
+diff --git a/crates/attractor/steps/src/command.rs b/crates/attractor/steps/src/command.rs
+index 9f535d93..2405c734 100644
+--- a/crates/attractor/steps/src/command.rs
++++ b/crates/attractor/steps/src/command.rs
+@@ -26,7 +26,7 @@ use crate::directive;
+ use crate::outcome::{ExplicitRoutes, Stage};
+ 
+ #[cfg(windows)]
+-mod windows;
++pub(crate) mod windows;
+ 
+ /// The step kind id.
+ pub const KIND: StepKindId = COMMAND_KIND;
+diff --git a/crates/attractor/steps/src/command/windows.rs b/crates/attractor/steps/src/command/windows.rs
+index 4ee5ae62..8979e06b 100644
+--- a/crates/attractor/steps/src/command/windows.rs
++++ b/crates/attractor/steps/src/command/windows.rs
+@@ -35,7 +35,7 @@ fn system_directory() -> io::Result<PathBuf> {
+     }
+ }
+ 
+-pub(super) fn powershell(script: &str) -> Result<(String, Vec<String>), &'static str> {
++pub(crate) fn powershell(script: &str) -> Result<(String, Vec<String>), &'static str> {
+     let exe = system_directory()
+         .map_err(|_| "could not resolve the Windows system directory")?
+         .join("WindowsPowerShell")
+diff --git a/crates/attractor/steps/src/hooks/executors.rs b/crates/attractor/steps/src/hooks/executors.rs
+index 1311410d..35e0552d 100644
+--- a/crates/attractor/steps/src/hooks/executors.rs
++++ b/crates/attractor/steps/src/hooks/executors.rs
+@@ -233,6 +233,22 @@ async fn sandbox_command(
+     } else {
+         None
+     };
++    #[cfg(windows)]
++    let native = if env.shares_host_filesystem() {
++        match &hook.kind {
++            HookKind::Command { argv: Some(argv), .. } if argv.join(" ") == command => {
++                match argv.as_slice() {
++                    [program, flag, script]
++                        if program.eq_ignore_ascii_case("powershell.exe")
++                            && flag.eq_ignore_ascii_case("-Command") => Some(script),
++                    _ => None,
++                }
++            }
++            _ => None,
++        }
++    } else {
++        None
++    };
+     let script = match &context_path {
+         Some(path) => format!(
+             "{command}\n__fabro_status=$?\nrm -f -- '{}'\nexit $__fabro_status",
+@@ -240,7 +256,28 @@ async fn sandbox_command(
+         ),
+         None => command.to_owned(),
+     };
+-    let spec = ProcessSpec::new("bash", &["-c", &script])
++    let spec = ProcessSpec::new("bash", &["-c", &script]);
++    #[cfg(windows)]
++    let spec = if let Some(body) = native {
++        // Keep the hook inside its execution scope. A finally block also
++        // removes the context when a blocking hook explicitly exits with 2.
++        let wrapped = if let Some(path) = &context_path {
++            let path = path.replace('\'', "''");
++            format!("try {{\n{body}\n}} finally {{ [IO.File]::Delete('{path}') }}")
++        } else {
++            body.to_owned()
++        };
++        let (program, args) = match crate::command::windows::powershell(&wrapped) {
++            Ok(launch) => launch,
++            Err(message) => return Executed::Decided(Decision::Block {
++                reason: Some(message.to_owned()),
++            }),
++        };
++        ProcessSpec::new(&program, &args.iter().map(String::as_str).collect::<Vec<_>>())
++    } else {
++        spec
++    };
++    let spec = spec
+         .with_output(OutputMode::Bytes)
+         .with_stdin(StdinMode::Piped)
+         .with_env(
+diff --git a/crates/attractor/steps/src/pebble/environment.rs b/crates/attractor/steps/src/pebble/environment.rs
+index 581c2ac2..f1088876 100644
+--- a/crates/attractor/steps/src/pebble/environment.rs
++++ b/crates/attractor/steps/src/pebble/environment.rs
+@@ -54,8 +54,8 @@ impl SpawnEnv for InheritedEnv {
+ }
+ 
+ /// Adapts the execution scope supplied by Petri to Pebble's coding tools.
+-/// Bash, find, and grep must be available inside the scope. Uses ripgrep
+-/// when present.
++/// Native Windows Host scopes use system PowerShell. Other scopes require
++/// Bash, find and grep, and use ripgrep when available.
+ pub struct PebbleEnvironment {
+     env:        Arc<dyn ExecEnv>,
+     cancel:     CancellationToken,
+@@ -80,6 +80,13 @@ impl PebbleEnvironment {
+             os_version: "unknown".into(),
+             ripgrep: false,
+         };
++        #[cfg(windows)]
++        if adapter.env.shares_host_filesystem() {
++            let version = adapter.command("[Environment]::OSVersion.VersionString").await?;
++            adapter.platform = "windows".into();
++            adapter.os_version = version.trim().to_owned();
++            return Ok(adapter);
++        }
+         let result = adapter
+             .command(
+                 "command -v bash >/dev/null && command -v find >/dev/null && command -v grep >/dev/null || { echo 'Pebble requires Bash, find, and grep in the execution scope' >&2; exit 127; }; uname -s && uname -r; if command -v rg >/dev/null; then printf rg; fi",
+@@ -116,13 +123,26 @@ impl PebbleEnvironment {
+         Path::new(self.env.workspace_path()).join(path)
+     }
+ 
++    fn shell_spec(&self, script: &str) -> EnvResult<ProcessSpec> {
++        #[cfg(windows)]
++        if self.env.shares_host_filesystem() {
++            let (program, args) = crate::command::windows::powershell(script)
++                .map_err(|message| error(classify_exec_error(ExecFailure::Start), message))?;
++            return Ok(ProcessSpec::new(
++                &program,
++                &args.iter().map(String::as_str).collect::<Vec<_>>(),
++            ));
++        }
++        Ok(ProcessSpec::new("bash", &["-c", script]))
++    }
++
+     async fn command(&self, command: &str) -> EnvResult<String> {
+         let outcome = self
+-            .exec(ExecRequest {
++            .execute(ExecRequest {
+                 timeout_ms: Some(30_000),
+                 output_bytes_cap: Some(4 * 1024 * 1024),
+                 ..ExecRequest::new(command)
+-            })
++            }, self.shell_spec(command)?)
+             .await?;
+         if !outcome.result.is_success() {
+             return Err(error(
+@@ -173,6 +193,19 @@ impl Environment for PebbleEnvironment {
+     }
+ 
+     async fn rename_file(&self, source: &str, destination: &str) -> EnvResult<()> {
++        #[cfg(windows)]
++        if self.env.shares_host_filesystem() {
++            let src = windows::literal(&self.path(source).to_string_lossy());
++            let dst = windows::literal(&self.path(destination).to_string_lossy());
++            self.command(&format!(
++                "$src = {src}; $dst = {dst}\n\
++                 if (-not [IO.File]::Exists($src) -or [IO.Directory]::Exists($dst)) {{ throw 'rename_file requires file paths' }}\n\
++                 if ([IO.Path]::GetFullPath($src) -eq [IO.Path]::GetFullPath($dst)) {{ exit 0 }}\n\
++                 [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dst)) | Out-Null\n\
++                 Move-Item -LiteralPath $src -Destination $dst -Force"
++            )).await?;
++            return Ok(());
++        }
+         let source = quote(&self.path(source).to_string_lossy());
+         let destination_path = self.path(destination);
+         let destination = quote(&destination_path.to_string_lossy());
+@@ -187,6 +220,14 @@ impl Environment for PebbleEnvironment {
+     }
+ 
+     async fn delete_file(&self, path: &str) -> EnvResult<()> {
++        #[cfg(windows)]
++        if self.env.shares_host_filesystem() {
++            let file = windows::literal(&self.path(path).to_string_lossy());
++            self.command(&format!(
++                "$file = {file}; if (-not [IO.File]::Exists($file)) {{ throw 'expected a file' }}; [IO.File]::Delete($file)"
++            )).await?;
++            return Ok(());
++        }
+         self.command(&format!(
+             "rm -- {}",
+             quote(&self.path(path).to_string_lossy())
+@@ -196,6 +237,12 @@ impl Environment for PebbleEnvironment {
+     }
+ 
+     async fn file_exists(&self, path: &str) -> EnvResult<bool> {
++        #[cfg(windows)]
++        if self.env.shares_host_filesystem() {
++            let file = windows::literal(&self.path(path).to_string_lossy());
++            let found = self.command(&format!("Test-Path -LiteralPath {file}")).await?;
++            return Ok(found.trim() == "True");
++        }
+         Ok(self
+             .command(&format!(
+                 "if [[ -e {} ]]; then printf yes; else printf no; fi",
+@@ -213,7 +260,11 @@ impl Environment for PebbleEnvironment {
+             .map_err(io_error)?
+             .into_iter()
+             .map(|entry| DirEntry {
+-                name:   entry.path,
++                name:   if cfg!(windows) && self.env.shares_host_filesystem() {
++                    entry.path.replace('\\', "/")
++                } else {
++                    entry.path
++                },
+                 is_dir: entry.is_dir,
+                 size:   entry.size,
+             })
+@@ -231,6 +282,10 @@ impl Environment for PebbleEnvironment {
+         if options.max_results == Some(0) {
+             return Ok(Vec::new());
+         }
++        #[cfg(windows)]
++        if self.env.shares_host_filesystem() {
++            return self.windows_grep(pattern, path, options).await;
++        }
+         let mut command = if self.ripgrep {
+             "rg --no-config --no-ignore-parent --line-number --with-filename --color never"
+         } else {
+@@ -264,6 +319,18 @@ impl Environment for PebbleEnvironment {
+     async fn glob(&self, pattern: &str, path: Option<&str>) -> EnvResult<Vec<String>> {
+         let matcher = compile_glob(pattern)?;
+         let base = self.path(path.unwrap_or("."));
++        #[cfg(windows)]
++        if self.env.shares_host_filesystem() {
++            let root = windows::literal(&base.to_string_lossy());
++            let listed = self.command(&format!(
++                "$root = {root}; if (Test-Path -LiteralPath $root) {{ Get-ChildItem -LiteralPath $root -Recurse -File -Force | ForEach-Object {{ $_.FullName }} }}"
++            )).await?;
++            let mut matches = listed.lines().filter(|file| {
++                Path::new(file).strip_prefix(&base).is_ok_and(|relative| matcher.is_match(relative))
++            }).map(str::to_owned).collect::<Vec<_>>();
++            matches.sort();
++            return Ok(matches);
++        }
+         let base_argument = quote(&base.to_string_lossy());
+         let paths = self.command(&format!("if [[ ! -e {base_argument} ]]; then exit 0; fi; find {base_argument} -type f -print0")).await?;
+         let mut matches = paths
+@@ -281,9 +348,32 @@ impl Environment for PebbleEnvironment {
+     }
+ 
+     async fn exec(&self, request: ExecRequest<'_>) -> EnvResult<ExecOutcome> {
++        // Pebble's shell input is Bash source. Never reinterpret it as
++        // PowerShell. On Windows accept only an explicit native invocation.
++        #[cfg(windows)]
++        let native;
++        #[cfg(windows)]
++        let script = if self.env.shares_host_filesystem() {
++            native = windows::explicit_script(request.command)?;
++            native.as_str()
++        } else {
++            request.command
++        };
++        #[cfg(not(windows))]
++        let script = request.command;
++        let spec = self.shell_spec(script)?;
++        self.execute(request, spec).await
++    }
++}
++
++#[cfg(windows)]
++mod windows;
++
++impl PebbleEnvironment {
++    async fn execute(&self, request: ExecRequest<'_>, spec: ProcessSpec) -> EnvResult<ExecOutcome> {
+         let started = Instant::now();
+         let cancel = request.cancel_token.clone().unwrap_or_default();
+-        let spec = ProcessSpec::new("bash", &["-c", request.command])
++        let spec = spec
+             .with_output(OutputMode::Bytes)
+             .with_cwd(request.working_dir.map(|path| self.path(path)))
+             .with_env(
+diff --git a/crates/attractor/steps/src/pebble/environment/windows.rs b/crates/attractor/steps/src/pebble/environment/windows.rs
+new file mode 100644
+index 00000000..8019746d
+--- /dev/null
++++ b/crates/attractor/steps/src/pebble/environment/windows.rs
+@@ -0,0 +1,96 @@
++//! Native operations on a Windows Host scope. All processes still use the
++//! executor's environment, cancellation, output limits and job containment.
++use base64::Engine as _;
++use base64::engine::general_purpose::STANDARD;
++
++use super::{EnvResult, EnvironmentErrorKind, error};
++
++pub(super) fn explicit_script(command: &str) -> EnvResult<String> {
++    let Some(encoded) = command.strip_prefix("powershell.exe -EncodedCommand ") else {
++        return Err(error(
++            EnvironmentErrorKind::Unsupported,
++            "Bash is unavailable on Windows Host. Use powershell.exe -EncodedCommand with UTF-16LE Base64.",
++        ));
++    };
++    let invalid = || {
++        error(
++            EnvironmentErrorKind::InvalidInput,
++            "invalid PowerShell encoded command",
++        )
++    };
++    let bytes = STANDARD.decode(encoded).map_err(|_| invalid())?;
++    if bytes.is_empty() || bytes.len() % 2 != 0 {
++        return Err(invalid());
++    }
++    let units = bytes
++        .chunks_exact(2)
++        .map(|b| u16::from_le_bytes([b[0], b[1]]))
++        .collect::<Vec<_>>();
++    String::from_utf16(&units).map_err(|_| invalid())
++}
++
++// Pass strings as data, including apostrophes, wildcards, and PowerShell
++// metacharacters. No user value becomes executable source.
++pub(super) fn literal(text: &str) -> String {
++    let bytes = STANDARD.encode(text.as_bytes());
++    format!("([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{bytes}')))")
++}
++
++impl super::PebbleEnvironment {
++    pub(super) async fn windows_grep(
++        &self,
++        pattern: &str,
++        path: &str,
++        options: &super::GrepOptions,
++    ) -> EnvResult<Vec<String>> {
++        let root = literal(&self.path(path).to_string_lossy());
++        let pattern = literal(pattern);
++        let case = if options.case_insensitive {
++            ""
++        } else {
++            "-CaseSensitive"
++        };
++        let filter = options
++            .glob_filter
++            .as_deref()
++            .map_or_else(String::new, |glob| {
++                format!("| Where-Object {{ $_.Name -like {} }}", literal(glob))
++            });
++        let limit = options.max_results.map_or_else(String::new, |count| {
++            format!("| Select-Object -First {count}")
++        });
++        let command = format!(
++            "$root = {root}; $pattern = {pattern}\n\
++             & {{ if ([IO.File]::Exists($root)) {{ Get-Item -LiteralPath $root }} else {{ Get-ChildItem -LiteralPath $root -Recurse -File -Force }} }} \
++             {filter} | Select-String -Pattern $pattern {case} -Encoding UTF8 \
++             {limit} | ForEach-Object {{ '{{0}}:{{1}}:{{2}}' -f $_.Path, $_.LineNumber, $_.Line }}"
++        );
++        Ok(self
++            .command(&command)
++            .await?
++            .lines()
++            .map(str::to_owned)
++            .collect())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn shell_requires_one_explicit_encoded_command() {
++        for invalid in [
++            "echo hi",
++            "bash -c true",
++            "powershell.exe -EncodedCommand QQ==",
++            "powershell.exe -EncodedCommand QQA=;echo",
++        ] {
++            assert!(explicit_script(invalid).is_err());
++        }
++        assert_eq!(
++            explicit_script("powershell.exe -EncodedCommand QQA=").unwrap(),
++            "A"
++        );
++    }
++}
+diff --git a/crates/attractor/steps/tests/pebble.rs b/crates/attractor/steps/tests/pebble.rs
+index 46d81b03..0223cac0 100644
+--- a/crates/attractor/steps/tests/pebble.rs
++++ b/crates/attractor/steps/tests/pebble.rs
+@@ -75,6 +75,31 @@ fn metrics(report: &ExecutionReport) -> &BTreeMap<SmolStr, Value> {
+         .custom
+ }
+ 
++#[cfg(windows)]
++#[tokio::test]
++async fn windows_host_files_search_and_explicit_shell() {
++    let dir = RunDir::new("windows-pebble-contract");
++    let executor = HostExecutor::new(dir.path());
++    let scope = ScopeSpec::new(ScopeId::new(1), "pebble");
++    let handle = executor.acquire(&scope, &AcquireContext::bare()).await.expect("scope");
++    let environment = PebbleEnvironment::prepare(
++        handle.exec(),
++        CancellationToken::new(),
++        CancellationToken::new(),
++    ).await.expect("prepare");
++    assert_eq!(environment.platform(), "windows");
++    let contract = EnvironmentContract::new(&environment, "contract");
++    contract.verify_files().await.expect("files");
++    contract.verify_search().await.expect("search");
++    assert!(environment.exec(ExecRequest::new("echo unexpected")).await.is_err());
++    let path = "odd 'name; $(touch injected).txt";
++    environment.write_file(path, "safe").await.expect("write");
++    environment.rename_file(path, "moved 'name").await.expect("move");
++    assert_eq!(environment.read_file_text("moved 'name").await.unwrap(), "safe");
++    assert!(!environment.file_exists("injected").await.unwrap());
++    assert!(executor.release(handle, ScopeOutcome::Succeeded).await.is_clean());
++}
++
+ #[tokio::test]
+ async fn environment_meets_the_pebble_contract() {
+     let dir = RunDir::new("pebble-contract");
+diff --git a/crates/core/executor-sandbox/src/plugin.rs b/crates/core/executor-sandbox/src/plugin.rs
+index c50f16a2..0e52cbfa 100644
+--- a/crates/core/executor-sandbox/src/plugin.rs
++++ b/crates/core/executor-sandbox/src/plugin.rs
+@@ -75,6 +75,11 @@ fn forwarded_env(kind: &str) -> Vec<&'static str> {
+     // `RUST_LOG` too: the plugin's stderr is the host's, and an operator
+     // turning logging up expects to see the plugin's side of a call.
+     let mut vars = vec!["PATH", "HOME", "RUST_LOG"];
++    #[cfg(windows)]
++    if kind == "host" {
++        // Windows PowerShell and Winsock need the system installation root.
++        vars.push("SystemRoot");
++    }
+     match kind {
+         "host" => vars.extend([
+             "USER",
+diff --git a/crates/fabro/frontend/src/hooks.rs b/crates/fabro/frontend/src/hooks.rs
+index 6b126404..c3aeff50 100644
+--- a/crates/fabro/frontend/src/hooks.rs
++++ b/crates/fabro/frontend/src/hooks.rs
+@@ -243,7 +243,12 @@ fn resolve(
+         }
+     } else if let Some(command) = &entry.command {
+         HookKind::Command {
+-            argv: (cfg!(windows) && entry.sandbox == Some(false)).then(|| command.clone()),
++            argv: (cfg!(windows)
++                && (entry.sandbox == Some(false)
++                    || matches!(command.as_slice(), [program, flag, _]
++                        if program.eq_ignore_ascii_case("powershell.exe")
++                            && flag.eq_ignore_ascii_case("-Command"))))
++                .then(|| command.clone()),
+             command: command.join(" "),
+         }
+     } else if let Some(url) = &entry.url {
+-- 
+2.56.1.windows.2
+
