@@ -107,8 +107,17 @@ pub(crate) async fn ensure_server_running_for_storage(
         config_path,
         &default_settings_path(),
     )?;
-    // Resolve the managed Windows default before looking at any running
-    // daemon, including one that may have been started with an explicit bind.
+    // A running server has already validated its own settings. Check only the
+    // requested listener before reusing it; unrelated client-side server
+    // settings need not be complete.
+    #[cfg(windows)]
+    if let Some(existing) = ServerDaemon::load_running(&RuntimeDirectory::new(storage_dir))? {
+        let requested = local_server::existing_server_bind_request(config_path)?;
+        if !bind_matches_request(&existing.bind, &requested) {
+            bail!("Server already running (pid {}) on {}", existing.pid, existing.bind);
+        }
+        return Ok(existing.bind);
+    }
     #[cfg(windows)]
     let bind_request = Some(
         local_server::LocalServerConfig::load(Some(config_path), Some(storage_dir))?
