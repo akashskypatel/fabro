@@ -16,13 +16,32 @@ use rmcp::model::{
     ProtocolVersion,
 };
 use rmcp::service::{RoleClient, RunningService, serve_client};
-use rmcp::transport::child_process::TokioChildProcess;
+#[cfg(not(windows))]
+use rmcp::transport::child_process::TokioChildProcess as PendingTransport;
+#[cfg(windows)]
+type PendingTransport = (tokio::process::ChildStdout, tokio::process::ChildStdin);
+
+// rmcp selects receive against other service events. Windows can split a
+// tools/list reply across several pipe reads. Keep the incomplete frame in
+// the stream across cancelled next() futures, instead of clearing it when
+// receive is polled again.
+#[cfg(windows)]
+fn responses<R: tokio::io::AsyncRead + Unpin>(
+    reader: R,
+) -> impl futures::Stream<Item = rmcp::service::RxJsonRpcMessage<RoleClient>> {
+    use futures::StreamExt as _;
+    use rmcp::transport::async_rw::JsonRpcMessageCodec;
+    use tokio_util::codec::FramedRead;
+
+    FramedRead::new(reader, JsonRpcMessageCodec::new())
+        .map(|frame| frame.expect("invalid response from test MCP server"))
+}
 use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio::time;
 
 enum State {
-    Connecting(Option<TokioChildProcess>),
+    Connecting(Option<PendingTransport>),
     Ready(Arc<RunningService<RoleClient, ClientInfo>>),
     Closed,
 }
@@ -31,6 +50,8 @@ enum State {
 pub(crate) struct McpStdioTestClient {
     server_name: String,
     state:       Mutex<State>,
+    #[cfg(windows)]
+    child: tokio::process::Child,
 }
 
 impl McpStdioTestClient {
@@ -63,9 +84,20 @@ impl McpStdioTestClient {
         }
         #[cfg(unix)]
         cmd.process_group(0);
-        let transport = TokioChildProcess::new(cmd)
+        #[cfg(windows)]
+        let mut child = cmd.stderr(Stdio::inherit()).spawn()
+            .with_context(|| format!("failed to spawn MCP server '{}'", config.name))?;
+        #[cfg(windows)]
+        let transport = (
+            child.stdout.take().context("missing MCP stdout")?,
+            child.stdin.take().context("missing MCP stdin")?,
+        );
+        #[cfg(not(windows))]
+        let transport = PendingTransport::new(cmd)
             .with_context(|| format!("failed to spawn MCP server '{}'", config.name))?;
         Ok(Self {
+            #[cfg(windows)]
+            child,
             server_name: config.name.clone(),
             state:       Mutex::new(State::Connecting(Some(transport))),
         })
@@ -82,6 +114,14 @@ impl McpStdioTestClient {
                 State::Ready(_) => return Err(anyhow!("client already initialized")),
                 State::Closed => return Err(anyhow!("MCP client is shut down")),
             }
+        };
+        #[cfg(windows)]
+        let transport = {
+            use rmcp::transport::async_rw::JsonRpcMessageCodec;
+            use tokio_util::codec::FramedWrite;
+
+            let (reader, writer) = transport;
+            (FramedWrite::new(writer, JsonRpcMessageCodec::new()), responses(reader))
         };
         let info = ClientInfo::new(
             ClientCapabilities::default(),
@@ -189,6 +229,14 @@ impl McpStdioTestClient {
                 Err(service) => service.cancellation_token().cancel(),
             }
         }
+        #[cfg(windows)]
+        {
+            let mut child = self.child;
+            match time::timeout(Duration::from_secs(2), child.wait()).await {
+                Ok(status) => { status.context("waiting for MCP test server")?; }
+                Err(_) => child.kill().await.context("stopping MCP test server")?,
+            }
+        }
         Ok(())
     }
 
@@ -199,4 +247,21 @@ impl McpStdioTestClient {
             State::Closed => Err(anyhow!("MCP client is shut down")),
         }
     }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn fragmented_response_survives_cancelled_receive() {
+    use futures::{FutureExt as _, StreamExt as _};
+    use tokio::io::{AsyncWriteExt as _, duplex};
+
+    let (mut writer, reader) = duplex(128);
+    let mut messages = responses(reader);
+    writer.write_all(br#"{"jsonrpc":"2.0","id":1,"result":{"tools":"#).await.unwrap();
+    assert!(messages.next().now_or_never().is_none());
+    writer.write_all(b"[]}}\n").await.unwrap();
+    drop(writer);
+    let response = messages.next().await.expect("complete reply");
+    assert_eq!(serde_json::to_value(response).unwrap()["id"], 1);
+    assert!(messages.next().await.is_none());
 }
