@@ -33,11 +33,12 @@ async fn created_deletion_run(script: &str) -> DeletionRun {
         .build();
     let app = build_test_router(Arc::clone(&state));
     spawn_scheduler(Arc::clone(&state));
+    let language = if cfg!(windows) { "powershell" } else { "shell" };
     let workflow = format!(
         r#"digraph Cleanup {{
     graph [goal="Finish the required command", default_max_retries=0]
     start [shape=Mdiamond]
-    work [shape=parallelogram, script="{script}", goal_gate=true, max_retries=0]
+    work [shape=parallelogram, script="{script}", language="{language}", goal_gate=true, max_retries=0]
     exit [shape=Msquare]
     start -> work -> exit
 }}"#,
@@ -232,7 +233,7 @@ async fn failed_cleanup_preserves_completed_results_across_retries_and_restart()
         ("exit 1", false, RunStatus::Failed {
             reason: FailureReason::WorkflowError,
         }),
-        ("sleep 30", true, RunStatus::Failed {
+        (if cfg!(windows) { "Start-Sleep -Seconds 30" } else { "sleep 30" }, true, RunStatus::Failed {
             reason: FailureReason::Cancelled,
         }),
     ] {
