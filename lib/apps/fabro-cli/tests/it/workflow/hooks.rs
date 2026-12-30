@@ -56,10 +56,7 @@ fn stage_provider() -> &'static str {
 }
 
 fn toml_path(path: &std::path::Path) -> String {
-    path.display()
-        .to_string()
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
+    toml::Value::String(path.display().to_string()).to_string()
 }
 
 fn twin_server_storage_dir(context: &fabro_test::TestContext) -> std::path::PathBuf {
@@ -89,7 +86,7 @@ fn configure_twin_server(
         ".fabro/settings.toml",
         format!(
             r#"[server.storage]
-root = "{}"
+root = {}
 
 [server.auth]
 methods = ["dev-token"]

@@ -16,10 +16,7 @@ async fn run_success_output(mut cmd: assert_cmd::Command) -> Output {
 }
 
 fn toml_path(path: &std::path::Path) -> String {
-    path.display()
-        .to_string()
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
+    toml::Value::String(path.display().to_string()).to_string()
 }
 
 fn seed_vault_secret(storage_dir: &std::path::Path, name: &str, value: &str) {
@@ -140,7 +137,7 @@ fn live_doctor() {
         ".fabro/settings.toml",
         format!(
             r#"[server.storage]
-root = "{}"
+root = {}
 
 [server.auth]
 methods = ["dev-token"]
@@ -169,7 +166,7 @@ async fn twin_doctor() {
         ".fabro/settings.toml",
         format!(
             r#"[server.storage]
-root = "{}"
+root = {}
 
 [server.auth]
 methods = ["dev-token"]

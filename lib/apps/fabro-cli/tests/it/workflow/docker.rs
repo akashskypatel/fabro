@@ -36,7 +36,7 @@ pub(crate) fn configure(context: &mut TestContext) -> Option<&'static str> {
     let storage_dir = context.temp_dir.join("docker-server-storage");
     let settings = format!(
         r#"[server.storage]
-root = "{storage}"
+root = {storage}
 
 [server.auth]
 methods = ["dev-token"]
@@ -50,7 +50,7 @@ methods = ["dev-token"]
 }
 
 fn toml_path(path: &Path) -> String {
-    path.display().to_string().replace('\\', "/")
+    toml::Value::String(path.display().to_string().replace('\\', "/")).to_string()
 }
 
 fn create_environment(storage_dir: &Path) {

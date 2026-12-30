@@ -244,12 +244,12 @@ _version = 1
 
 [server.listen]
 type = "unix"
-path = "{}"
+path = {}
 
 [server.auth]
 methods = ["dev-token"]
 "#,
-        socket_path.display()
+        toml::Value::String(socket_path.display().to_string())
     ))
     .await;
     let path = match bind {

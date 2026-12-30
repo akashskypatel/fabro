@@ -61,7 +61,10 @@ fn goal_layer_from_args(
             let absolute = if path.is_absolute() {
                 path.to_path_buf()
             } else {
-                cwd.join(path)
+                path.components()
+                    .fold(cwd.to_path_buf(), |base, component| {
+                        base.join(component.as_os_str())
+                    })
             };
             Ok(Some(RunGoalLayer::File {
                 file: InterpString::parse(&absolute.to_string_lossy()),
@@ -89,7 +92,10 @@ async fn intent_goal_from_args(
             let absolute = if path.is_absolute() {
                 path.to_path_buf()
             } else {
-                cwd.join(path)
+                path.components()
+                    .fold(cwd.to_path_buf(), |base, component| {
+                        base.join(component.as_os_str())
+                    })
             };
             Ok(Some(fs::read_to_string(&absolute).await.with_context(
                 || format!("failed to read goal file {}", absolute.display()),
@@ -272,13 +278,15 @@ mod tests {
 
     #[tokio::test]
     async fn intent_goal_file_read_errors_preserve_the_resolved_path_and_source() {
+        let caller = tempfile::tempdir().unwrap();
+        let missing = caller.path().join("missing.md").display().to_string();
         let mut args = run_args();
         args.goal_file = Some(PathBuf::from("missing.md"));
 
-        let error = prepare_intent_overrides(&args, Path::new("/caller"))
+        let error = prepare_intent_overrides(&args, caller.path())
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("/caller/missing.md"));
+        assert!(error.to_string().contains(&missing));
         assert!(error.source().is_some());
     }
 
@@ -324,25 +332,31 @@ mod tests {
 
     #[test]
     fn goal_file_is_anchored_at_cwd_when_relative() {
+        let cwd = tempfile::tempdir().unwrap();
+        let expected = cwd.path().join("prompts").join("goal.md").display().to_string();
         let layer =
-            goal_layer_from_args(None, Some(Path::new("prompts/goal.md")), Path::new("/cwd"))
+            goal_layer_from_args(None, Some(Path::new("prompts/goal.md")), cwd.path())
                 .unwrap()
                 .expect("should build a goal layer");
         let RunGoalLayer::File { file } = layer else {
             panic!("expected file variant");
         };
-        assert_eq!(file.as_source(), "/cwd/prompts/goal.md");
+        assert_eq!(file.as_source(), expected);
     }
 
     #[test]
     fn absolute_goal_file_is_preserved() {
-        let layer = goal_layer_from_args(None, Some(Path::new("/abs/goal.md")), Path::new("/cwd"))
+        let absolute = std::env::current_dir()
+            .unwrap()
+            .join("abs")
+            .join("goal.md");
+        let layer = goal_layer_from_args(None, Some(&absolute), Path::new("/cwd"))
             .unwrap()
             .expect("should build a goal layer");
         let RunGoalLayer::File { file } = layer else {
             panic!("expected file variant");
         };
-        assert_eq!(file.as_source(), "/abs/goal.md");
+        assert_eq!(file.as_source(), absolute.to_string_lossy());
     }
 
     #[test]
