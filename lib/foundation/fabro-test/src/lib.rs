@@ -565,24 +565,44 @@ fn short_session_base_dir() -> PathBuf {
     {
         PathBuf::from("/tmp/fx")
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        // Keep test scratch on the same volume as the checkout's fixtures:
-        // on Windows `TEMP` is often on C: while the repository is on D:,
-        // and `ManifestPath` cannot express a cross-volume relative path.
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-        if let Some(Component::Prefix(prefix)) = manifest.components().next()
-            && let Some(drive) = prefix
-                .as_os_str()
-                .to_str()
-                .and_then(|text| text.strip_suffix(':'))
-        {
-            let candidate = PathBuf::from(format!("{drive}:/tmp/fx"));
-            if std::fs::create_dir_all(&candidate).is_ok() {
-                return candidate;
-            }
+        let temp = std::env::temp_dir();
+        let preferred = windows_scratch_base(manifest, &temp);
+        if std::fs::create_dir_all(&preferred).is_ok() {
+            return preferred;
         }
+        // The drive root may be read-only. Keep the fallback in ignored
+        // build output on the checkout volume, never on a foreign drive.
+        let fallback = manifest.join("target").join("fabro-test");
+        std::fs::create_dir_all(&fallback).expect("create checkout-local test scratch");
+        fallback
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
         std::env::temp_dir().join("fabro-test")
+    }
+}
+
+#[cfg(windows)]
+fn windows_scratch_base(manifest: &Path, temp: &Path) -> PathBuf {
+    use std::path::Prefix;
+
+    fn drive(path: &Path) -> Option<u8> {
+        match path.components().next()? {
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => Some(letter.to_ascii_uppercase()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    match drive(manifest) {
+        Some(letter) if temp.is_absolute() && drive(temp) == Some(letter) => temp.join("fabro-test"),
+        Some(letter) => PathBuf::from(format!("{}:/tmp/fx", char::from(letter))),
+        None => manifest.join("target").join("fabro-test"),
     }
 }
 
@@ -3163,6 +3183,35 @@ mod tests {
         let settings = managed_storage_settings(Path::new(root), "");
         let parsed = settings.parse::<TomlValue>().unwrap();
         assert_eq!(parsed["server"]["storage"]["root"].as_str(), Some(root));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_scratch_prefers_os_temp_on_the_checkout_drive() {
+        let temp = Path::new(r"D:\user temp");
+        for checkout in [r"d:\repo", r"\\?\D:\repo"] {
+            assert_eq!(windows_scratch_base(Path::new(checkout), temp), temp.join("fabro-test"));
+        }
+        let unc = Path::new(r"\\server\share\repo");
+        assert_eq!(windows_scratch_base(unc, temp), unc.join("target").join("fabro-test"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_scratch_keeps_foreign_temp_off_the_fixture_path() {
+        let manifest = Path::new(r"D:\repo");
+        assert_eq!(
+            windows_scratch_base(manifest, Path::new(r"C:\Temp")),
+            Path::new(r"D:\tmp\fx")
+        );
+        let scratch = test_scratch_dir();
+        let probe = tempfile::tempdir_in(&scratch).expect("scratch directory should be writable");
+        assert!(probe.path().starts_with(&scratch));
+        let checkout = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert_eq!(
+            probe.path().canonicalize().unwrap().components().next(),
+            checkout.canonicalize().unwrap().components().next()
+        );
     }
 
     #[cfg(windows)]
