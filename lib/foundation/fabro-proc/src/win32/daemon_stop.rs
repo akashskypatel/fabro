@@ -34,8 +34,8 @@ impl ServerShutdown {
         Ok(())
     }
 
-    /// Signal the original process and retain its handle through exit.
-    pub async fn request(pid: u32, identity: u64, port: u16, timeout: Duration) -> io::Result<()> {
+    /// Signal the original process without waiting for its exit.
+    pub fn signal(pid: u32, identity: u64, port: u16) -> io::Result<OwnedHandle> {
         let process = open_identity_process(pid, 0)?;
         if creation_identity_from_handle(&process)? != identity {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "server process changed"));
@@ -52,6 +52,12 @@ impl ServerShutdown {
         if unsafe { SetEvent(event.as_raw_handle()) } == 0 {
             return Err(io::Error::last_os_error());
         }
+        Ok(process)
+    }
+
+    /// Signal the original process and retain its handle through exit.
+    pub async fn request(pid: u32, identity: u64, port: u16, timeout: Duration) -> io::Result<()> {
+        let process = Self::signal(pid, identity, port)?;
         tokio::time::timeout(timeout, async {
             while is_unsignaled(&process)? {
                 tokio::time::sleep(Duration::from_millis(25)).await;

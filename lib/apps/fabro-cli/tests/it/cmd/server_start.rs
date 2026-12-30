@@ -27,6 +27,25 @@ const TEST_DEV_TOKEN: &str =
 const TEST_SESSION_SECRET: &str =
     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
+/// The native loopback bind counterpart to a Unix socket path fixture.
+/// On Windows the server refuses Unix socket binds, so tests that need a
+/// stable per-test listener address reserve an ephemeral loopback port.
+fn test_bind(socket_path: &std::path::Path) -> String {
+    #[cfg(windows)]
+    {
+        let _ = socket_path;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("reserve an ephemeral loopback port for the test server");
+        let addr = listener.local_addr().expect("reserved listener address");
+        drop(listener);
+        addr.to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        socket_path.display().to_string()
+    }
+}
+
 fn write_dev_token_server_settings(config_path: &std::path::Path, rest: &str) {
     std::fs::write(
         config_path,
@@ -102,7 +121,7 @@ fn run_startup_failure(context: &TestContext, mode: ServerStartMode, case: &Star
     cmd.arg("--storage-dir")
         .arg(&storage_dir)
         .arg("--bind")
-        .arg(&socket_path)
+        .arg(test_bind(&socket_path))
         .arg("--config")
         .arg(&config_path);
     let output = cmd
@@ -356,7 +375,7 @@ fn start_already_running_exits_with_error() {
 
     let sock_dir = tempfile::tempdir_in("/tmp").unwrap();
     let bind_addr = sock_dir.path().join("test.sock");
-    let bind_str = bind_addr.to_string_lossy().to_string();
+    let bind_str = test_bind(&bind_addr);
 
     context
         .command()
@@ -367,7 +386,10 @@ fn start_already_running_exits_with_error() {
 
     let mut filters = context.filters();
     filters.push((r"pid \d+".to_string(), "pid [PID]".to_string()));
-    filters.push((regex::escape(&bind_str), "[SOCKET_PATH]".to_string()));
+    filters.push((
+        regex::escape(&bind_str.replace('\\', "/")),
+        "[SOCKET_PATH]".to_string(),
+    ));
     let mut cmd = context.command();
     cmd.env("FABRO_STORAGE_DIR", &storage_dir);
     cmd.args(["server", "start", "--bind", &bind_str]);
@@ -447,7 +469,7 @@ fn foreground_start_writes_tracing_to_stdout_by_default() {
         .arg("--storage-dir")
         .arg(&storage_dir)
         .arg("--bind")
-        .arg(&socket_path)
+        .arg(test_bind(&socket_path))
         .arg("--config")
         .arg(&config_path)
         .stdin(Stdio::null())
@@ -558,7 +580,7 @@ destination = "file"
         .arg("--storage-dir")
         .arg(&storage_dir)
         .arg("--bind")
-        .arg(&socket_path)
+        .arg(test_bind(&socket_path))
         .arg("--config")
         .arg(&config_path)
         .stdin(Stdio::null())
@@ -666,7 +688,7 @@ fn daemon_start_writes_tracing_to_storage_server_log() {
         .arg("--storage-dir")
         .arg(&storage_dir)
         .arg("--bind")
-        .arg(&socket_path)
+        .arg(test_bind(&socket_path))
         .arg("--config")
         .arg(&config_path)
         .assert()
@@ -781,10 +803,8 @@ fn start_with_missing_explicit_flag_config_errors_without_entering_install_mode(
         .join("missing-settings.toml");
 
     let mut filters = context.filters();
-    filters.push((
-        regex::escape(missing_config.to_str().unwrap()),
-        "[MISSING_CONFIG]".to_string(),
-    ));
+    let path = regex::escape(&missing_config.to_string_lossy()).replace(r"\\", r"[\\/]");
+    filters.push((path, "[MISSING_CONFIG]".to_string()));
 
     let mut explicit_cmd = context.command();
     explicit_cmd.args([
@@ -793,6 +813,16 @@ fn start_with_missing_explicit_flag_config_errors_without_entering_install_mode(
         "--config",
         missing_config.to_str().unwrap(),
     ]);
+    #[cfg(windows)]
+    fabro_snapshot!(filters.clone(), explicit_cmd, @"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    ----- stderr -----
+      × reading config file [MISSING_CONFIG]: The system cannot find the path specified. (os error 3)
+      ╰─▶ The system cannot find the path specified. (os error 3)
+    ");
+    #[cfg(not(windows))]
     fabro_snapshot!(filters.clone(), explicit_cmd, @"
     success: false
     exit_code: 1
@@ -812,15 +842,23 @@ fn start_with_missing_env_config_errors_without_entering_install_mode() {
         .join("missing-settings.toml");
 
     let mut filters = context.filters();
-    filters.push((
-        regex::escape(missing_config.to_str().unwrap()),
-        "[MISSING_CONFIG]".to_string(),
-    ));
+    let path = regex::escape(&missing_config.to_string_lossy()).replace(r"\\", r"[\\/]");
+    filters.push((path, "[MISSING_CONFIG]".to_string()));
 
     let mut env_cmd = context.command();
     env_cmd
         .env("FABRO_CONFIG", &missing_config)
         .args(["server", "start"]);
+    #[cfg(windows)]
+    fabro_snapshot!(filters, env_cmd, @"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    ----- stderr -----
+      × reading config file [MISSING_CONFIG]: The system cannot find the path specified. (os error 3)
+      ╰─▶ The system cannot find the path specified. (os error 3)
+    ");
+    #[cfg(not(windows))]
     fabro_snapshot!(filters, env_cmd, @"
     success: false
     exit_code: 1
@@ -1257,32 +1295,67 @@ fn concurrent_autostart_converges_on_one_shared_daemon_and_cleans_up() {
             .expect("ps command should execute")
     }
 
-    fn daemon_match_count(socket_path: &str) -> usize {
+    fn daemon_match_count(bind: &str) -> usize {
+        #[cfg(windows)]
+        let output = {
+            // Native counterpart to `ps -ww -axo command=`: enumerate the
+            // command lines of live fabro.exe processes via CIM.
+            let mut cmd = std::process::Command::new("powershell.exe");
+            cmd.args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Get-CimInstance Win32_Process -Filter \"Name = 'fabro.exe'\" | ForEach-Object { $_.CommandLine }",
+            ])
+            .stdout(Stdio::piped())
+            .output()
+            .expect("CIM process query should execute")
+        };
+        #[cfg(not(windows))]
         let output = std::process::Command::new("ps")
             .args(["-ww", "-axo", "command="])
             .stdout(Stdio::piped())
             .output()
             .expect("ps should execute");
-        assert!(output.status.success(), "ps should succeed");
+        assert!(output.status.success(), "process query should succeed");
         String::from_utf8(output.stdout)
-            .expect("ps output should be UTF-8")
+            .expect("process output should be UTF-8")
             .lines()
-            .filter(|line| line.contains("fabro server") && line.contains(socket_path))
+            .filter(|line| {
+                #[cfg(windows)]
+                {
+                    line.contains("__serve") && line.contains(bind)
+                }
+                #[cfg(not(windows))]
+                {
+                    line.contains("fabro server") && line.contains(bind)
+                }
+            })
             .count()
     }
 
     let storage_root = isolated_storage_dir();
     let storage_dir = storage_root.path().join("storage");
     let socket_path = storage_root.path().join("shared.sock");
-    let socket_path_str = socket_path.display().to_string();
+    let bind = test_bind(&socket_path);
     let config_dir = tempfile::tempdir_in("/tmp").unwrap();
     let config_path = config_dir.path().join("settings.toml");
+    // On Windows, the managed loopback target is derived from [server.listen],
+    // which is the native counterpart to an explicit Unix socket path.
+    let config_extra = if cfg!(windows) {
+        format!("[server.listen]\ntype = \"tcp\"\naddress = \"{bind}\"\n")
+    } else {
+        format!(
+            "[cli.target]\ntype = \"unix\"\npath = {}\n",
+            serde_json::to_string(&socket_path.display().to_string()).unwrap()
+        )
+    };
     std::fs::write(
         &config_path,
         format!(
-            "_version = 1\n\n[server.auth]\nmethods = [\"dev-token\"]\n\n[server.storage]\nroot = \"{}\"\n\n[cli.target]\ntype = \"unix\"\npath = \"{}\"\n",
-            storage_dir.display(),
-            socket_path.display()
+            "_version = 1\n\n[server.auth]\nmethods = [\"dev-token\"]\n\n[server.storage]\nroot = {}\n\n{config_extra}",
+            serde_json::to_string(&storage_dir.display().to_string()).unwrap()
         ),
     )
     .unwrap();
@@ -1326,7 +1399,7 @@ fn concurrent_autostart_converges_on_one_shared_daemon_and_cleans_up() {
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        if storage_dir.join("server.json").exists() && daemon_match_count(&socket_path_str) == 1 {
+        if storage_dir.join("server.json").exists() && daemon_match_count(&bind) == 1 {
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -1336,7 +1409,7 @@ fn concurrent_autostart_converges_on_one_shared_daemon_and_cleans_up() {
         "shared storage should have an active server record"
     );
     assert_eq!(
-        daemon_match_count(&socket_path_str),
+        daemon_match_count(&bind),
         1,
         "concurrent auto-start should converge on one daemon"
     );
@@ -1359,7 +1432,7 @@ fn concurrent_autostart_converges_on_one_shared_daemon_and_cleans_up() {
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        if !storage_dir.join("server.json").exists() && daemon_match_count(&socket_path_str) == 0 {
+        if !storage_dir.join("server.json").exists() && daemon_match_count(&bind) == 0 {
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -1369,7 +1442,7 @@ fn concurrent_autostart_converges_on_one_shared_daemon_and_cleans_up() {
         "last TestContext drop should remove the server record"
     );
     assert_eq!(
-        daemon_match_count(&socket_path_str),
+        daemon_match_count(&bind),
         0,
         "last TestContext drop should clean up the shared daemon"
     );

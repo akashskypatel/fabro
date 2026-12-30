@@ -173,6 +173,21 @@ async fn connect_local_api_client_bundle_with_dev_token(
             let target = crate::local_server::discover_loopback_target(storage_dir, Some(&bind))?;
             build_client(target, Some(Credential::DevToken(token)), None, None).await
         }
+        #[cfg(windows)]
+        Bind::Tcp(addr) if addr.ip().is_loopback() => {
+            // An explicit loopback [server.listen] address is still a managed
+            // local server, so authenticate with its private runtime dev token
+            // instead of requiring an explicit `fabro auth login` for the port.
+            let runtime_token_path = Storage::new(storage_dir)
+                .runtime_directory()
+                .dev_token_path();
+            let token = match bootstrap_dev_token {
+                Some(token) => token.to_string(),
+                None => wait_for_runtime_dev_token(&runtime_token_path).await?,
+            };
+            let target = ServerTarget::http_url(format!("http://{addr}"))?;
+            build_client(target, Some(Credential::DevToken(token)), None, None).await
+        }
         Bind::Tcp(addr) => {
             let target = ServerTarget::http_url(format!("http://{addr}"))?;
             let credential = match bootstrap_dev_token {

@@ -26,9 +26,14 @@ pub(crate) async fn stop_server(storage_dir: &Path, timeout: Duration) -> Result
         && let Some(identity) = daemon.creation_identity()
     {
         // Leave the publication lock free while the foreground server
-        // drains workers and removes its own record.
-        fabro_proc::win32::ServerShutdown::request(daemon.pid, identity, addr.port(), timeout)
-            .await?;
+        // drains workers and removes its own record. A zero timeout requests
+        // shutdown without waiting for exit, matching the Unix stop path.
+        if timeout.is_zero() {
+            fabro_proc::win32::ServerShutdown::signal(daemon.pid, identity, addr.port())?;
+        } else {
+            fabro_proc::win32::ServerShutdown::request(daemon.pid, identity, addr.port(), timeout)
+                .await?;
+        }
         daemon.remove_if_owned(&runtime_directory)?;
         return Ok(true);
     }
