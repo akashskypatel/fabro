@@ -195,6 +195,14 @@ base_url = "{}"
     cmd.env("FABRO_NO_UPGRADE_CHECK", "true")
         .env("FABRO_HTTP_PROXY_POLICY", "disabled");
     cmd.env("FABRO_STORAGE_DIR", &context.storage_dir);
+    #[cfg(windows)]
+    {
+        let root = std::env::var_os("SystemRoot").expect("Winsock needs SystemRoot");
+        cmd.env("PATH", std::path::Path::new(&root).join("System32"))
+            .env("SystemRoot", root)
+            .env("USERPROFILE", &context.home_dir);
+    }
+    #[cfg(not(windows))]
     cmd.env(
         "PATH",
         "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",

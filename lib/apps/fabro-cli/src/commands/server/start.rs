@@ -646,7 +646,6 @@ mod tests {
     use fabro_types::settings::LogDestination;
     use fabro_util::Home;
     use fabro_util::printer::Printer;
-    use temp_env::with_var;
     use tokio::net::TcpListener;
     use tokio::runtime::Runtime;
     use tokio::time;
@@ -756,6 +755,7 @@ destination = "{destination}"
 
     #[test]
     fn execute_daemon_rejects_configured_stdout_before_creating_server_log() {
+        let _guard = crate::tests::log_destination_env_lock();
         let storage_dir = tempfile::tempdir().unwrap();
         let config_dir = tempfile::tempdir().unwrap();
         let config_path = config_dir.path().join("settings.toml");
@@ -795,7 +795,7 @@ destination = "{destination}"
         let bind = BindRequest::Tcp("127.0.0.1:0".parse().unwrap());
         let serve_args = serve_args_with_config(&config_path);
 
-        with_var(EnvVars::FABRO_LOG_DESTINATION, Some("stdot"), || {
+        crate::tests::with_log_destination_var(Some("stdot"), || {
             let err = runtime()
                 .block_on(execute_daemon(
                     &bind,

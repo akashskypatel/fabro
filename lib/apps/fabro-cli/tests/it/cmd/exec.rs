@@ -899,6 +899,21 @@ async fn twin_exec_creates_file() {
     assert_eq!(content, "Hello");
 }
 
+fn twin_echo_command(marker: &str) -> String {
+    #[cfg(windows)]
+    {
+        use base64::Engine as _;
+        let script = format!("Write-Output '{}'", marker.replace('\'', "''"));
+        let bytes = script.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        format!("powershell.exe -EncodedCommand {encoded}")
+    }
+    #[cfg(not(windows))]
+    {
+        format!("echo {marker}")
+    }
+}
+
 #[fabro_macros::e2e_test(twin)]
 async fn twin_exec_shell_command() {
     let context = test_context!();
@@ -910,7 +925,7 @@ async fn twin_exec_shell_command() {
                 .input_contains(
                     "Run the shell command `echo hello_from_shell` and tell me what it printed",
                 )
-                .tool_call(fabro_test::TwinToolCall::shell("echo hello_from_shell")),
+                .tool_call(fabro_test::TwinToolCall::shell(twin_echo_command("hello_from_shell"))),
         )
         .scenario(
             fabro_test::TwinScenario::responses("gpt-5.4-mini")
@@ -949,6 +964,7 @@ async fn twin_exec_shell_command() {
 
 #[fabro_macros::e2e_test(twin)]
 async fn twin_exec_verbose_prints_tool_calls_and_results() {
+    let command = twin_echo_command("verbose_marker");
     let context = test_context!();
     let twin = fabro_test::twin_openai().await;
     let namespace = format!("{}::{}", module_path!(), line!());
@@ -958,7 +974,7 @@ async fn twin_exec_verbose_prints_tool_calls_and_results() {
                 .input_contains(
                     "Run the shell command `echo verbose_marker` and tell me what it printed",
                 )
-                .tool_call(fabro_test::TwinToolCall::shell("echo verbose_marker")),
+                .tool_call(fabro_test::TwinToolCall::shell(command.clone())),
         )
         .scenario(
             fabro_test::TwinScenario::responses("gpt-5.4-mini").text("It printed verbose_marker."),
@@ -992,7 +1008,7 @@ async fn twin_exec_verbose_prints_tool_calls_and_results() {
     // still dumps each model request. (A streamed response is not dumped.)
     for expected in [
         "[tool] shell\n",
-        "\"command\": \"echo verbose_marker\"",
+        &format!("\"command\": \"{command}\""),
         "[result] shell\n",
         "[verbose] request:",
     ] {

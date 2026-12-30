@@ -570,7 +570,7 @@ mod tests {
 
     /// `FABRO_LOG_DESTINATION` is process-wide; serialize tests that read or
     /// override it so a concurrent `with_var` cannot leak into another test.
-    fn log_destination_env_lock() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn log_destination_env_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -584,7 +584,7 @@ mod tests {
         bootstrap(command)
     }
 
-    fn with_log_destination_var<R>(value: Option<&str>, f: impl FnOnce() -> R) -> R {
+    pub(crate) fn with_log_destination_var<R>(value: Option<&str>, f: impl FnOnce() -> R) -> R {
         let _guard = log_destination_env_lock();
         with_var(EnvVars::FABRO_LOG_DESTINATION, value, f)
     }
