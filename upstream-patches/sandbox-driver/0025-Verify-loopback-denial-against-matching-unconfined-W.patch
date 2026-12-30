@@ -1,0 +1,119 @@
+From 211ba7948444e05e7e75723bed0a39ed5e6575b2 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Wed, 30 Dec 2026 00:39:36 -0800
+Subject: [PATCH] Verify loopback denial against matching unconfined Windows
+ controls
+
+---
+ .../src/win32/launch/tests.rs                 |  3 +
+ .../src/win32/launch/tests/appcontainer.rs    | 81 +++++++++++++++++++
+ 2 files changed, 84 insertions(+)
+
+diff --git a/crates/sandbox-driver-host/src/win32/launch/tests.rs b/crates/sandbox-driver-host/src/win32/launch/tests.rs
+index 817d365..10f269c 100644
+--- a/crates/sandbox-driver-host/src/win32/launch/tests.rs
++++ b/crates/sandbox-driver-host/src/win32/launch/tests.rs
+@@ -69,6 +69,9 @@ async fn delayed_helper_exit_yields_and_cancel_kills_the_suspended_launch() {
+ #[ignore = "subprocess for designated-parent probes"]
+ fn fixture() {
+     let role = env::var(ROLES).unwrap();
++    if role == "loopback" {
++        return appcontainer::loopback_child();
++    }
+     if role == "workload" {
+         let mut input = Vec::new();
+         io::stdin().read_to_end(&mut input).unwrap();
+diff --git a/crates/sandbox-driver-host/src/win32/launch/tests/appcontainer.rs b/crates/sandbox-driver-host/src/win32/launch/tests/appcontainer.rs
+index fde7d43..f41bfde 100644
+--- a/crates/sandbox-driver-host/src/win32/launch/tests/appcontainer.rs
++++ b/crates/sandbox-driver-host/src/win32/launch/tests/appcontainer.rs
+@@ -164,5 +164,86 @@ async fn appcontainer_workspace_grant_is_scoped_and_revocable() {
+             fs::remove_file(proof).unwrap();
+         }
+     }
++    // The control must reach the same live endpoint before checking denial.
++    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
++    let addr = listener.local_addr().unwrap();
++    let exe = work.join("probe.exe");
++    fs::copy(env::current_exe().unwrap(), &exe).unwrap();
++    listener.set_nonblocking(true).unwrap();
++    // Run identical code with and without an AppContainer token. A dropped
++    // SYN can time out rather than returning WSAEACCES on Windows.
++    for confined in [false, true, false] {
++        let block = environment(&[
++            ("FABRO_PROBE_PORT", &addr.port().to_string()),
++            ("LOCALAPPDATA", &env::var("LOCALAPPDATA").unwrap()),
++            ("SystemRoot", system.parent().unwrap().to_str().unwrap()),
++            ("TEMP", work.to_str().unwrap()),
++            ("TMP", work.to_str().unwrap()),
++            ("USERPROFILE", &env::var("USERPROFILE").unwrap()),
++            (ROLES, "loopback"),
++        ]);
++        let job = Job::create(&random_name().unwrap()).unwrap();
++        let (input, child_in) = pipe(true).unwrap();
++        let (output, child_out) = pipe(false).unwrap();
++        let (error, child_err) = pipe(false).unwrap();
++        let launch = Launch::new(&job, &[&child_in, &child_out, &child_err]).unwrap();
++        drop((child_in, child_out, child_err));
++        let mut line = super::super::wide_nul(OsStr::new(
++            "probe.exe --exact win32::launch::tests::fixture --ignored --nocapture",
++        ))
++        .unwrap();
++        let child = launch
++            .create_with_security(
++                &exe,
++                &work,
++                &mut line,
++                &block,
++                confined.then_some(&security),
++            )
++            .unwrap();
++        assert_eq!(is_confined(&child.process), confined);
++        let process = launch.start_workload(child).await.unwrap();
++        drop(input);
++        let mut reader = tokio::process::ChildStdout::from_std(output.into()).unwrap();
++        let mut bytes = Vec::new();
++        time::timeout(TIMEOUT, reader.read_to_end(&mut bytes))
++            .await
++            .unwrap()
++            .unwrap();
++        let status = exited(&process).await;
++        drop(error);
++        let stdout = String::from_utf8_lossy(&bytes);
++        assert!(status.success(), "{status}: {stdout}");
++        if confined {
++            assert!(stdout.contains("loopback denied"), "{stdout}");
++            assert_eq!(
++                listener.accept().unwrap_err().kind(),
++                io::ErrorKind::WouldBlock
++            );
++        } else {
++            assert!(stdout.contains("loopback reached"), "{stdout}");
++            drop(listener.accept().expect("control connected"));
++        }
++    }
+     acl(&["/remove:g", &principal, "/T"]);
+ }
++
++pub(super) fn loopback_child() {
++    let port = env::var("FABRO_PROBE_PORT")
++        .unwrap()
++        .parse::<u16>()
++        .unwrap();
++    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
++    match std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
++        Ok(_) => println!("loopback reached"),
++        Err(error)
++            if matches!(
++                error.kind(),
++                io::ErrorKind::PermissionDenied | io::ErrorKind::TimedOut
++            ) =>
++        {
++            println!("loopback denied: {error:?}");
++        }
++        Err(error) => panic!("unexpected loopback failure: {error}"),
++    }
++}
+-- 
+2.56.1.windows.2
+
