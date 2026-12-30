@@ -1,0 +1,93 @@
+From 88623e9f0b1279d3f1addf4c9a0e23d66e840484 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Tue, 29 Dec 2026 19:54:38 -0800
+Subject: [PATCH] Use Win32 workspace paths for native Windows host commands
+
+---
+ crates/sandbox-driver-host/src/lib.rs   | 10 ++++--
+ crates/sandbox-driver-host/src/win32.rs | 41 +++++++++++++++++++++++++
+ 2 files changed, 49 insertions(+), 2 deletions(-)
+
+diff --git a/crates/sandbox-driver-host/src/lib.rs b/crates/sandbox-driver-host/src/lib.rs
+index 5e14bca..5c205f2 100644
+--- a/crates/sandbox-driver-host/src/lib.rs
++++ b/crates/sandbox-driver-host/src/lib.rs
+@@ -343,12 +343,18 @@ async fn canonical_directory(path: &Path) -> Result<PathBuf> {
+             "designated path is not a directory",
+         ));
+     }
+-    tokio_fs::canonicalize(path).await.map_err(|error| {
++    let canonical = tokio_fs::canonicalize(path).await.map_err(|error| {
+         Error::io(
+             format!("resolving designated directory {}", path.display()),
+             error,
+         )
+-    })
++    })?;
++    // A `\\?\` verbatim working directory breaks relative paths in
++    // PowerShell's FileSystem provider, so hand child processes the Win32
++    // spelling of the same canonical directory.
++    #[cfg(windows)]
++    let canonical = crate::win32::strip_verbatim_prefix(&canonical);
++    Ok(canonical)
+ }
+ 
+ /// Where a new sandbox's workspace comes from, decided once from the spec.
+diff --git a/crates/sandbox-driver-host/src/win32.rs b/crates/sandbox-driver-host/src/win32.rs
+index 25e3507..6166ced 100644
+--- a/crates/sandbox-driver-host/src/win32.rs
++++ b/crates/sandbox-driver-host/src/win32.rs
+@@ -47,9 +47,50 @@ pub(crate) use launch::spawn;
+ #[cfg(test)]
+ pub(crate) use launch::Spawned;
+ 
++#[cfg(test)]
++mod tests {
++    use std::path::Path;
++
++    use super::strip_verbatim_prefix;
++
++    #[test]
++    fn strips_verbatim_prefix_for_win32_workspaces() {
++        assert_eq!(
++            strip_verbatim_prefix(Path::new(r"\\?\C:\work\scope")),
++            Path::new(r"C:\work\scope")
++        );
++        assert_eq!(
++            strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\work")),
++            Path::new(r"\\server\share\work")
++        );
++        assert_eq!(
++            strip_verbatim_prefix(Path::new(r"C:\work\scope")),
++            Path::new(r"C:\work\scope")
++        );
++    }
++}
++
+ const GENERIC_READ: u32 = 0x8000_0000;
+ const FILE_ATTRIBUTE_NORMAL: u32 = 0x0080_0000;
+ 
++/// Convert a canonical Windows path into an ordinary Win32 path.
++///
++/// `canonicalize` returns a `\\?\` verbatim path. Passing that form as a
++/// child process's working directory makes PowerShell's FileSystem provider
++/// unable to resolve relative paths, so host workspaces use the Win32 form.
++/// Callers canonicalize before calling this, so identity checks stay
++/// canonical while spawned processes receive a normal directory.
++pub(crate) fn strip_verbatim_prefix(path: &Path) -> PathBuf {
++    let text = path.as_os_str().to_string_lossy();
++    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
++        PathBuf::from(format!(r"\\{rest}"))
++    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
++        PathBuf::from(rest)
++    } else {
++        path.to_path_buf()
++    }
++}
++
+ /// The final resolved path of `path`, following reparse points and symlinks.
+ ///
+ /// WSL's launcher is itself a stub, and a reparse point / symlink into
+-- 
+2.56.1.windows.2
+

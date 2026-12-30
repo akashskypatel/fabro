@@ -22,14 +22,19 @@ async fn artifact_worker_captures_large_files_in_the_configured_local_store() {
     // local artifact root. Inspect that resolved backend, outside the sandbox.
     let objects = server.storage_dir.join("objects/artifacts");
     let workspace = artifact_workspace(&context);
-    tokio::fs::write(workspace.join("workflow.fabro"), r#"digraph Capture {
+    tokio::fs::write(
+        workspace.join("workflow.fabro"),
+        super::native_shell::native_dot(r#"digraph Capture {
         graph [goal="Capture binary files", default_max_retries=0]
         start [shape=Mdiamond]
         write [shape=parallelogram, script="mkdir -p assets && dd if=/dev/zero of=assets/medium.bin bs=1048576 count=3 && cp assets/medium.bin assets/same.bin && dd if=/dev/zero of=assets/limit.bin bs=1048576 count=10 && cp assets/limit.bin assets/skipped.bin && printf x >> assets/skipped.bin"]
         keep [shape=parallelogram, script="test -f assets/skipped.bin"]
         exit [shape=Msquare]
         start -> write -> keep -> exit
-    }"#).await.unwrap();
+    }"#),
+    )
+    .await
+    .unwrap();
     let run_id = run_detached(&context, &server, &workspace);
     wait_for_success(&server, &run_id).await;
     let projection = run_json(&server, &format!("runs/{run_id}/state")).await;

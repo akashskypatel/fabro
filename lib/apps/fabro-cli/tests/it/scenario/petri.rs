@@ -469,7 +469,8 @@ fn write_petri_workspace(context: &fabro_test::TestContext, script: &str) -> Pat
         &format!(
             "digraph Command {{\n  graph [goal=\"Run one command\", default_max_retries=0]\n  start \
              [shape=Mdiamond]\n  exit [shape=Msquare]\n  say [shape=parallelogram, \
-             script=\"{script}\", max_retries=0]\n  start -> say -> exit\n}}\n"
+             script=\"{}\", max_retries=0]\n  start -> say -> exit\n}}\n",
+            super::native_shell::escape_dot(script)
         ),
     )
 }
@@ -479,6 +480,7 @@ fn write_petri_workspace(context: &fabro_test::TestContext, script: &str) -> Pat
 pub(super) fn write_petri_workflow(context: &fabro_test::TestContext, dot: &str) -> PathBuf {
     let workspace = context.temp_dir.join("petri-workspace");
     std::fs::create_dir_all(&workspace).expect("the workspace creates");
+    let dot = super::native_shell::native_dot(dot);
     std::fs::write(workspace.join("workflow.fabro"), dot).expect("the workflow writes");
     std::fs::write(
         workspace.join("workflow.toml"),
@@ -677,6 +679,7 @@ fn worker_pid(run_id: &str) -> Option<u32> {
 }
 
 /// [`worker_pid`], skipping the worker `previous` when given.
+#[cfg(not(windows))]
 fn worker_pid_other_than(run_id: &str, previous: Option<u32>) -> Option<u32> {
     let short_id: String = run_id.chars().take(12).collect();
     let output = Command::new("pgrep")
@@ -687,6 +690,54 @@ fn worker_pid_other_than(run_id: &str, previous: Option<u32>) -> Option<u32> {
         .lines()
         .filter_map(|line| line.trim().parse().ok())
         .find(|pid| Some(*pid) != previous)
+}
+
+/// Native Windows counterpart to `pgrep -f "^fabro <short run id> "`: the
+/// worker's argv is not retitled on Windows, so identify it by the hidden
+/// `__run-worker` subcommand and its explicit `--run-id` argument.
+#[cfg(windows)]
+fn worker_pid_other_than(run_id: &str, previous: Option<u32>) -> Option<u32> {
+    cim_processes()
+        .into_iter()
+        .find(|(pid, _, command_line)| {
+            Some(*pid) != previous
+                && command_line.contains("__run-worker")
+                && command_line.contains("--run-id")
+                && command_line.contains(run_id)
+        })
+        .map(|(pid, _, _)| pid)
+}
+
+#[cfg(windows)]
+fn cim_processes() -> Vec<(u32, u32, String)> {
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); \
+             Get-CimInstance Win32_Process | ForEach-Object { \
+             \"$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.CommandLine)\" }",
+        ])
+        .output()
+        .expect("CIM process query runs");
+    assert!(
+        output.status.success(),
+        "CIM process query failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .expect("CIM process output should be UTF-8")
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(3, '\t');
+            let pid = fields.next()?.trim().parse().ok()?;
+            let parent = fields.next()?.trim().parse().ok()?;
+            let command_line = fields.next()?.to_owned();
+            Some((pid, parent, command_line))
+        })
+        .collect()
 }
 
 pub(super) fn wait_for_worker(run_id: &str) -> u32 {
@@ -709,12 +760,43 @@ fn wait_for_worker_except(run_id: &str, previous: Option<u32>) -> u32 {
 }
 
 /// Whether a process is waiting on the gate file: the stage is mid-flight.
+#[cfg(not(windows))]
 pub(super) fn gate_is_polled(gate: &Path) -> bool {
     let output = Command::new("pgrep")
         .args(["-f", &gate.display().to_string()])
         .output()
         .expect("pgrep runs");
     output.status.success()
+}
+
+/// Native Windows counterpart to `pgrep -f <gate>`: PowerShell command stages
+/// launch with `-EncodedCommand` (UTF-16LE Base64), so decode the live command
+/// lines before looking for the gate path in the stage's script.
+#[cfg(windows)]
+pub(super) fn gate_is_polled(gate: &Path) -> bool {
+    let needle = gate.to_string_lossy();
+    let normalized = needle.replace('\\', "/");
+    cim_processes().iter().any(|(_, _, command_line)| {
+        command_line.contains(needle.as_ref())
+            || command_line.contains(&normalized)
+            || encoded_command_script(command_line)
+                .is_some_and(|script| script.contains(needle.as_ref()) || script.contains(&normalized))
+    })
+}
+
+#[cfg(windows)]
+fn encoded_command_script(command_line: &str) -> Option<String> {
+    use base64::Engine as _;
+    let (_, tail) = command_line.split_once("-EncodedCommand")?;
+    let encoded = tail.split_whitespace().next()?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()?;
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    Some(String::from_utf16_lossy(&units))
 }
 
 pub(super) fn wait_until_gate_is_polled(gate: &Path) {
@@ -996,7 +1078,7 @@ fn gate_dot(markers: &Path, gate_attrs: &str) -> String {
          {dir}/yes\"]\n  no [shape=parallelogram, script=\"touch {dir}/no\"]\n  start -> gate\n  \
          gate -> yes [label=\"[Y] Yes\"]\n  gate -> no [label=\"[N] No\"]\n  yes -> exit\n  no \
          -> exit\n}}\n",
-        dir = markers.display()
+        dir = super::native_shell::escape_dot(&markers.display().to_string())
     )
 }
 
@@ -1012,7 +1094,7 @@ fn two_gates_dot(markers: &Path) -> String {
          stdin_source=\"context.parallel.results\"]\n  start -> fan\n  fan -> a\n  fan -> b\n  \
          a -> join [label=\"[Y] Yes\"]\n  a -> join [label=\"[N] No\"]\n  b -> join [label=\"[Y] \
          Yes\"]\n  b -> join [label=\"[N] No\"]\n  join -> report -> exit\n}}\n",
-        dir = markers.display()
+        dir = super::native_shell::escape_dot(&markers.display().to_string())
     )
 }
 
@@ -1457,7 +1539,7 @@ fn three_stage_bundle(context: &fabro_test::TestContext, gate: &Path) -> PathBuf
              echo two > two.txt\"]\n  three [shape=parallelogram, goal_gate=true, script=\"test \\\"$(cat \
              one.txt)\\\" = one && test \\\"$(cat two.txt)\\\" = two && cp two.log \
              three.log\"]\n  start -> one -> two -> three -> exit\n}}\n",
-            wait_for(gate)
+            super::native_shell::escape_dot(&wait_for(gate))
         ),
     )
 }
@@ -1479,15 +1561,37 @@ pub(super) fn crash(server: &mut RunningServer, worker: u32, gate: Option<&Path>
     let Some(gate) = gate else {
         return;
     };
-    let output = Command::new("pgrep")
-        .args(["-f", &gate.display().to_string()])
-        .output()
-        .expect("pgrep runs");
-    for pid in String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| line.trim().parse::<u32>().ok())
+    #[cfg(not(windows))]
     {
-        fabro_proc::sigkill_process_group(pid);
+        let output = Command::new("pgrep")
+            .args(["-f", &gate.display().to_string()])
+            .output()
+            .expect("pgrep runs");
+        for pid in String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.trim().parse::<u32>().ok())
+        {
+            fabro_proc::sigkill_process_group(pid);
+        }
+    }
+    #[cfg(windows)]
+    {
+        let gate_text = gate.to_string_lossy().to_string();
+        let gate_norm = gate_text.replace('\\', "/");
+        let survivors: Vec<u32> = cim_processes()
+            .into_iter()
+            .filter(|(_, _, command_line)| {
+                command_line.contains(&gate_text)
+                    || command_line.contains(&gate_norm)
+                    || encoded_command_script(command_line).is_some_and(|script| {
+                        script.contains(&gate_text) || script.contains(&gate_norm)
+                    })
+            })
+            .map(|(pid, _, _)| pid)
+            .collect();
+        for pid in survivors {
+            fabro_proc::sigkill_process_group(pid);
+        }
     }
     let deadline = Instant::now() + Duration::from_secs(10);
     while gate_is_polled(gate) {
@@ -1688,7 +1792,7 @@ async fn a_failure_route_sees_the_same_committed_files_after_a_crash() {
              \\\"$(cat out.txt)\\\" = partial && echo run >> fix.log && {} && echo fixed >> \
              out.txt\"]\n  start -> work -> exit\n  work -> fix [condition=\"outcome=failed\"]\n  \
              fix -> exit\n}}\n",
-            wait_for(&gate)
+            super::native_shell::escape_dot(&wait_for(&gate))
         ),
     );
     let run_id = run_detached(&context, &server, &workspace);
@@ -1854,13 +1958,37 @@ async fn a_delete_right_after_the_run_reads_ended_is_accepted() {
 #[tokio::test(flavor = "multi_thread")]
 async fn built_in_host_runs_and_prunes_without_plugins() {
     let context = test_context!();
+    // Native counterpart to the POSIX system bin dirs: on Windows keep only
+    // the directory holding git.exe (needed for checkpoints) while excluding
+    // the test binary directory that holds sandbox-driver-* plugins.
+    #[cfg(windows)]
+    let path = {
+        let output = Command::new("where")
+            .args(["git.exe"])
+            .output()
+            .expect("where git.exe runs");
+        assert!(output.status.success(), "git.exe should be on PATH");
+        let first = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .next()
+            .expect("where git.exe reports a path")
+            .trim()
+            .to_owned();
+        Path::new(&first)
+            .parent()
+            .expect("git.exe path has a parent")
+            .to_str()
+            .expect("git.exe directory is UTF-8")
+            .to_owned()
+    };
+    #[cfg(not(windows))]
     let path = "/usr/bin:/bin:/usr/sbin:/sbin";
     let binary_dir = Path::new(env!("CARGO_BIN_EXE_fabro"))
         .parent()
         .expect("binary directory");
     for kind in ["host", "docker", "daytona"] {
         let executable = format!("sandbox-driver-{kind}");
-        for directory in env::split_paths(path).chain([binary_dir.to_path_buf()]) {
+        for directory in env::split_paths(&path).chain([binary_dir.to_path_buf()]) {
             assert!(
                 !directory.join(&executable).exists(),
                 "test requires no {executable} in {}",
@@ -1869,7 +1997,7 @@ async fn built_in_host_runs_and_prunes_without_plugins() {
         }
     }
     let server = RunningServer::start_with_env("", &[], &[
-        (EnvVars::PATH, path),
+        (EnvVars::PATH, &path),
         (
             "PETRI_SANDBOX_HOST_PLUGIN",
             "/nonexistent/sandbox-driver-host",

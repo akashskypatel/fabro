@@ -91,7 +91,13 @@ static INSTA_FILTERS: &[(&str, &str)] = &[
     // A local sandbox's registry-minted id (a creation time, a process id
     // and a counter), for a directory too long for a path-derived id.
     (r"host-g[0-9a-f]+-\d+-\d+", "host-g[ID]"),
+    (r"\\\\\?\\", ""),
     (r"\[HOME_DIR\]\\", "[HOME_DIR]/"),
+    // On Windows JSON strings escape each `\`, so both `\\x` and `\x`
+    // normalize to `/x`.
+    #[cfg(windows)]
+    (r"\\{1,2}([\w\d])", "/$1"),
+    #[cfg(not(windows))]
     (r"\\([\w\d])", "/$1"),
 ];
 
@@ -1685,7 +1691,7 @@ impl TestContext {
             .to_str()
             .expect("storage_dir should be valid UTF-8 for snapshot filtering");
 
-        let filters = vec![
+        let mut filters = vec![
             (
                 regex::escape(&format!("/private{temp_dir_str}")),
                 "[TEMP_DIR]".to_string(),
@@ -1704,6 +1710,14 @@ impl TestContext {
             (regex::escape(&test_case_id), "[TEST_CASE]".to_string()),
             (regex::escape(&test_run_id), "[TEST_RUN]".to_string()),
         ];
+        #[cfg(windows)]
+        for (dir, replacement) in [
+            (temp_dir_str, "[TEMP_DIR]"),
+            (home_dir_str, "[HOME_DIR]"),
+            (storage_dir_str, "[STORAGE_DIR]"),
+        ] {
+            filters.push((windows_dir_filter_pattern(dir), replacement.to_string()));
+        }
 
         Self {
             temp_dir,
@@ -2226,6 +2240,23 @@ pub fn run_and_format(cmd: &mut Command, filters: &[(String, String)]) -> (Strin
     );
 
     (formatted, output)
+}
+
+/// Match a Windows directory in plain text or JSON-escaped snapshots.
+///
+/// Paths arrive with mixed `/` and `\` separators, sometimes with a `\\?\`
+/// verbatim prefix from canonicalization, and JSON strings double each
+/// backslash. One pattern covers all three spellings.
+#[cfg(windows)]
+fn windows_dir_filter_pattern(dir: &str) -> String {
+    let sep = r"(?:\\\\|\\|/)";
+    let body = dir
+        .split(['\\', '/'])
+        .map(regex::escape)
+        .collect::<Vec<_>>()
+        .join(sep);
+    // Optional verbatim prefix: `\\?\` in plain text, `\\\\?\\` in JSON.
+    format!(r"(?:\\\\\\\\\?\\\\|\\\\\?\\)?{body}")
 }
 
 /// Apply regex-based filters to a snapshot string.
