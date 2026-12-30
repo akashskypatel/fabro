@@ -1,0 +1,324 @@
+From 69183ccc2a0c619de91fb90d28bb699790bc8323 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Wed, 30 Dec 2026 01:12:00 -0800
+Subject: [PATCH] Test Windows Host managed and designated workspace ownership
+
+---
+ .../tests/windows_ownership.rs                | 305 ++++++++++++++++++
+ 1 file changed, 305 insertions(+)
+ create mode 100644 crates/sandbox-driver-host/tests/windows_ownership.rs
+
+diff --git a/crates/sandbox-driver-host/tests/windows_ownership.rs b/crates/sandbox-driver-host/tests/windows_ownership.rs
+new file mode 100644
+index 0000000..e83990f
+--- /dev/null
++++ b/crates/sandbox-driver-host/tests/windows_ownership.rs
+@@ -0,0 +1,305 @@
++//! Windows-only regression for Host workspace ownership boundaries.
++//!
++//! Managed workspaces belong to the provider: it creates, recreates, and
++//! removes them. Designated workspaces belong to the caller: their contents
++//! and DACL must survive create, attach, and delete. No AppContainer identity
++//! is provisioned and no ACL is ever modified here; directory DACLs are only
++//! read back as SDDL to prove the caller-owned paths are untouched.
++
++#![cfg(windows)]
++
++use std::env;
++use std::path::{Path, PathBuf};
++use std::process;
++use std::time::{Duration, SystemTime, UNIX_EPOCH};
++
++use self::win32::directory_sddl;
++use anyhow::{Context, Result};
++use sandbox_driver::{ExecSpec, SandboxProvider, SandboxSource, SandboxSpec, WorkspaceOwnership};
++use sandbox_driver_host::HostProvider;
++
++mod win32 {
++    use std::os::windows::ffi::OsStrExt as _;
++    use std::path::Path;
++    use std::ptr;
++
++    use anyhow::{Result, bail};
++    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree};
++    use windows_sys::Win32::Security::Authorization::{
++        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW,
++        SDDL_REVISION_1, SE_FILE_OBJECT,
++    };
++    use windows_sys::Win32::Security::{
++        DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, OBJECT_SECURITY_INFORMATION,
++        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
++    };
++
++    const SDDL_INFO: OBJECT_SECURITY_INFORMATION =
++        OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
++
++    /// Reads a directory's security descriptor as SDDL without changing it.
++    #[expect(
++        unsafe_code,
++        reason = "read-only Win32 security descriptor query; no ACL is modified"
++    )]
++    pub(super) fn directory_sddl(path: &Path) -> Result<String> {
++        let wide: Vec<u16> = path
++            .as_os_str()
++            .encode_wide()
++            .chain(std::iter::once(0))
++            .collect();
++        let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
++        // SAFETY: `wide` is a NUL-terminated UTF-16 path, the out pointers for
++        // owner/group/dacl/sacl are null because only the descriptor is needed,
++        // and a successful call returns a LocalFree-allocatable descriptor.
++        let status = unsafe {
++            GetNamedSecurityInfoW(
++                wide.as_ptr(),
++                SE_FILE_OBJECT,
++                SDDL_INFO,
++                ptr::null_mut(),
++                ptr::null_mut(),
++                ptr::null_mut(),
++                ptr::null_mut(),
++                &mut descriptor,
++            )
++        };
++        if status != ERROR_SUCCESS {
++            bail!(
++                "GetNamedSecurityInfoW failed for {}: {status}",
++                path.display()
++            );
++        }
++        let sddl = (|| {
++            let mut wide_sddl: *mut u16 = ptr::null_mut();
++            // SAFETY: `descriptor` came from GetNamedSecurityInfoW and the string
++            // out parameter receives a LocalFree-allocated NUL-terminated buffer.
++            let ok = unsafe {
++                ConvertSecurityDescriptorToStringSecurityDescriptorW(
++                    descriptor,
++                    SDDL_REVISION_1,
++                    SDDL_INFO,
++                    &mut wide_sddl,
++                    ptr::null_mut(),
++                )
++            };
++            if ok == 0 || wide_sddl.is_null() {
++                bail!(
++                    "ConvertSecurityDescriptorToStringSecurityDescriptorW failed for {}",
++                    path.display()
++                );
++            }
++            let mut len = 0;
++            // SAFETY: the buffer is NUL-terminated by Win32; stop before reading past it.
++            while unsafe { *wide_sddl.add(len) } != 0 {
++                len += 1;
++            }
++            // SAFETY: `len` wide units up to the terminator are initialized.
++            let text =
++                String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(wide_sddl, len) });
++            // SAFETY: `wide_sddl` was allocated by Convert... for LocalFree.
++            unsafe { LocalFree(wide_sddl as HLOCAL) };
++            Ok(text)
++        })();
++        // SAFETY: `descriptor` was allocated by GetNamedSecurityInfoW for LocalFree.
++        unsafe { LocalFree(descriptor as HLOCAL) };
++        sddl
++    }
++}
++
++struct TempRoot(PathBuf);
++
++impl TempRoot {
++    fn new(label: &str) -> Result<Self> {
++        let nanos = SystemTime::now()
++            .duration_since(UNIX_EPOCH)
++            .context("system clock")?
++            .as_nanos();
++        let path =
++            env::temp_dir().join(format!("host-ownership-{label}-{}-{nanos}", process::id()));
++        std::fs::create_dir(&path).with_context(|| format!("creating {}", path.display()))?;
++        Ok(Self(path))
++    }
++
++    fn path(&self) -> &Path {
++        &self.0
++    }
++}
++
++impl Drop for TempRoot {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_dir_all(&self.0);
++    }
++}
++
++/// A native Windows command so the host exec path never delegates to WSL.
++fn probe_exec() -> Result<ExecSpec> {
++    let system_root = env::var_os("SystemRoot").context("Windows SystemRoot")?;
++    let cmd = PathBuf::from(system_root).join("System32").join("cmd.exe");
++    Ok(ExecSpec::new(cmd.to_string_lossy().into_owned())
++        .args(["/d", "/c", "echo ok"])
++        .timeout(Duration::from_secs(15)))
++}
++
++#[tokio::test]
++async fn managed_workspaces_support_create_reattach_recreation_and_delete() -> Result<()> {
++    let root = TempRoot::new("managed")?;
++    let registry_root = root.path().join("registry");
++    let named_workspace = root.path().join("managed-named");
++    let caller_sddl = directory_sddl(root.path())?;
++
++    let (fresh_id, fresh_workspace, named_id) = {
++        let provider = HostProvider::with_registry(&registry_root).await?;
++
++        let fresh = provider
++            .create(&SandboxSpec::new(SandboxSource::HostDirectory), None)
++            .await?;
++        let fresh_status = fresh.describe().await?;
++        assert_eq!(
++            fresh_status.workspace_ownership,
++            Some(WorkspaceOwnership::Managed)
++        );
++        let fresh_workspace = PathBuf::from(fresh.working_directory());
++        assert!(fresh_workspace.is_dir());
++        // A fresh managed workspace lives under the provider's canonical
++        // registry root, which on Windows may carry a `\\?\` prefix.
++        assert!(
++            fresh_workspace
++                .canonicalize()?
++                .starts_with(registry_root.canonicalize()?)
++        );
++        fresh.fs().write("marker.txt", b"fresh").await?;
++
++        let mut named_spec = SandboxSpec::new(SandboxSource::HostDirectory)
++            .working_directory(named_workspace.display().to_string());
++        named_spec.workspace_ownership = Some(WorkspaceOwnership::Managed);
++        let named = provider.create(&named_spec, None).await?;
++        let named_status = named.describe().await?;
++        assert_eq!(
++            named_status.workspace_ownership,
++            Some(WorkspaceOwnership::Managed)
++        );
++        assert_eq!(Path::new(named.working_directory()), named_workspace);
++        assert!(named_workspace.is_dir());
++        named.fs().write("marker.txt", b"named").await?;
++
++        (fresh_status.id, fresh_workspace, named_status.id)
++    };
++
++    // The provider instance is gone; reacquire both sandboxes by id and by
++    // directory from a fresh provider over the same registry.
++    let provider = HostProvider::with_registry(&registry_root).await?;
++    let fresh = provider.attach(&fresh_id, None).await?;
++    let named = provider.attach(&named_id, None).await?;
++    let by_directory = provider.attach_directory(&named_workspace, None).await?;
++    assert_eq!(
++        fresh.describe().await?.workspace_ownership,
++        Some(WorkspaceOwnership::Managed)
++    );
++    assert_eq!(
++        named.describe().await?.workspace_ownership,
++        Some(WorkspaceOwnership::Managed)
++    );
++    assert_eq!(
++        by_directory.describe().await?.workspace_ownership,
++        Some(WorkspaceOwnership::Managed)
++    );
++    assert_eq!(Path::new(fresh.working_directory()), fresh_workspace);
++    assert_eq!(Path::new(named.working_directory()), named_workspace);
++    assert_eq!(by_directory.id(), named.id());
++    assert_eq!(fresh.fs().read("marker.txt").await?, b"fresh");
++    assert_eq!(named.fs().read("marker.txt").await?, b"named");
++
++    // A vanished managed workspace is recreated on exec; no ACL is applied to
++    // anything outside the provider-created workspace.
++    std::fs::remove_dir_all(&fresh_workspace)?;
++    std::fs::remove_dir_all(&named_workspace)?;
++    let probe = probe_exec()?;
++    let result = fresh.exec().run(&probe).await?;
++    assert!(result.success(), "stderr: {}", result.stderr_lossy());
++    let result = named.exec().run(&probe).await?;
++    assert!(result.success(), "stderr: {}", result.stderr_lossy());
++    assert!(fresh_workspace.is_dir());
++    assert!(named_workspace.is_dir());
++
++    fresh.delete().await?;
++    named.delete().await?;
++    assert!(!fresh_workspace.exists());
++    assert!(!named_workspace.exists());
++    assert_eq!(
++        directory_sddl(root.path())?,
++        caller_sddl,
++        "provider lifecycle must not change the caller's parent DACL"
++    );
++    Ok(())
++}
++
++#[tokio::test]
++async fn designated_workspace_preserves_caller_contents_and_acl() -> Result<()> {
++    let root = TempRoot::new("designated")?;
++    let registry_root = root.path().join("registry");
++    let caller = root.path().join("caller-owned");
++    std::fs::create_dir(&caller)?;
++    let notes = caller.join("notes.txt");
++    std::fs::write(&notes, b"caller-owned-content")?;
++    let parent_sddl = directory_sddl(root.path())?;
++    let caller_sddl = directory_sddl(&caller)?;
++
++    let provider = HostProvider::with_registry(&registry_root).await?;
++    let mut spec = SandboxSpec::new(SandboxSource::HostDirectory)
++        .working_directory(caller.display().to_string());
++    spec.workspace_ownership = Some(WorkspaceOwnership::Designated);
++    let sandbox = provider.create(&spec, None).await?;
++    let status = sandbox.describe().await?;
++    assert_eq!(
++        status.workspace_ownership,
++        Some(WorkspaceOwnership::Designated)
++    );
++    assert_eq!(sandbox.working_directory(), caller.to_string_lossy());
++    assert_eq!(directory_sddl(&caller)?, caller_sddl);
++
++    let id = HostProvider::directory_id(&caller)
++        .await
++        .context("designated directory id")?;
++    assert_eq!(id, status.id);
++    let attached = provider.attach(&id, None).await?;
++    assert_eq!(
++        attached.describe().await?.workspace_ownership,
++        Some(WorkspaceOwnership::Designated)
++    );
++    assert_eq!(attached.working_directory(), caller.to_string_lossy());
++
++    sandbox.delete().await?;
++    assert!(caller.is_dir());
++    assert_eq!(std::fs::read(&notes)?, b"caller-owned-content");
++    assert_eq!(directory_sddl(&caller)?, caller_sddl);
++    assert_eq!(directory_sddl(root.path())?, parent_sddl);
++    Ok(())
++}
++
++#[tokio::test]
++async fn designated_missing_workspace_is_not_recreated_by_exec() -> Result<()> {
++    let root = TempRoot::new("designated-recreation")?;
++    let registry_root = root.path().join("registry");
++    let caller = root.path().join("caller-owned");
++    std::fs::create_dir(&caller)?;
++    let caller_sddl = directory_sddl(root.path())?;
++
++    let provider = HostProvider::with_registry(&registry_root).await?;
++    let spec = SandboxSpec::new(SandboxSource::HostDirectory)
++        .working_directory(caller.display().to_string());
++    let sandbox = provider.create(&spec, None).await?;
++    std::fs::remove_dir(&caller)?;
++
++    let outcome = sandbox.exec().run(&probe_exec()?).await;
++    assert!(
++        outcome.is_err(),
++        "exec without its designated working directory should fail"
++    );
++    assert!(
++        !caller.exists(),
++        "a designated directory must never be recreated by the provider"
++    );
++    assert_eq!(directory_sddl(root.path())?, caller_sddl);
++    Ok(())
++}
+-- 
+2.56.1.windows.2
+
