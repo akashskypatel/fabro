@@ -1,0 +1,994 @@
+From 6b492e32f91775d5f203ea9718f3baff001ad904 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Wed, 30 Dec 2026 10:29:28 -0800
+Subject: [PATCH] Verify Windows managed directory identity across launch,
+ recovery and deletion
+
+---
+ crates/sandbox-driver-host/src/exec.rs        | 104 +++++-
+ crates/sandbox-driver-host/src/fs.rs          | 107 +++++-
+ crates/sandbox-driver-host/src/lib.rs         | 159 ++++++++-
+ crates/sandbox-driver-host/src/registry.rs    |   3 +
+ crates/sandbox-driver-host/src/win32.rs       |  62 ++++
+ .../tests/windows_ownership.rs                | 310 +++++++++++++++++-
+ docs/design.md                                |   9 +
+ 7 files changed, 731 insertions(+), 23 deletions(-)
+
+diff --git a/crates/sandbox-driver-host/src/exec.rs b/crates/sandbox-driver-host/src/exec.rs
+index 588942e..356c518 100644
+--- a/crates/sandbox-driver-host/src/exec.rs
++++ b/crates/sandbox-driver-host/src/exec.rs
+@@ -130,10 +130,101 @@ pub struct HostExec {
+     /// forever. Designated directories stay caller-owned and are never
+     /// created here.
+     recreate_missing_workspace: bool,
++    #[cfg(windows)]
++    managed: Option<Arc<ManagedWorkspace>>,
+     /// Silence on the output pipes after exit that ends the drain.
+     drain_grace:                Duration,
+ }
+ 
++#[cfg(windows)]
++struct ManagedWorkspace {
++    root: PathBuf,
++    record: tokio::sync::Mutex<registry::Record>,
++    state: Arc<tokio::sync::Mutex<sandbox_driver::SandboxState>>,
++}
++
++#[cfg(windows)]
++impl HostExec {
++    pub(crate) fn with_workspace_record(
++        mut self,
++        root: PathBuf,
++        record: registry::Record,
++        state: Arc<tokio::sync::Mutex<sandbox_driver::SandboxState>>,
++    ) -> Self {
++        if record.ownership == sandbox_driver::WorkspaceOwnership::Managed {
++            self.managed = Some(Arc::new(ManagedWorkspace {
++                root,
++                record: tokio::sync::Mutex::new(record),
++                state,
++            }));
++        }
++        self
++    }
++
++    pub(crate) async fn directory_id(&self) -> Option<crate::win32::DirectoryId> {
++        match &self.managed {
++            Some(managed) => managed.record.lock().await.directory_id,
++            None => None,
++        }
++    }
++
++    async fn prepare_managed(&self, managed: &Arc<ManagedWorkspace>) -> Result<Vec<std::fs::File>> {
++        let owner = self.recreate_missing_workspace;
++        let path = self.working_dir.clone();
++        let managed = Arc::clone(managed);
++        // Once recreation starts it must finish publishing the new identity,
++        // even if the caller drops its exec future. No command runs here.
++        tokio::spawn(async move {
++            let state = managed.state.lock().await;
++            let mut record = managed.record.lock().await;
++            if !owner {
++                let current = registry::read(&managed.root, &record.id).await?;
++                if current.state == sandbox_driver::SandboxState::Deleted
++                    || current.workspace != path
++                    || current.ownership != record.ownership
++                {
++                    return Err(registry::missing(&record.id));
++                }
++                record.directory_id = current.directory_id;
++            }
++            let expected = record.directory_id.ok_or_else(|| {
++                Error::invalid_spec("working_directory", "missing managed workspace identity")
++            })?;
++            crate::fs::check_managed_root(&path).await?;
++            match crate::fs::pin_workspace(&path).await {
++                Ok((id, pins)) if id == expected => Ok(pins),
++                Ok(_) => Err(Error::invalid_spec(
++                    "working_directory",
++                    "managed workspace was replaced",
++                )),
++                Err(error)
++                    if error.kind() == io::ErrorKind::NotFound
++                        && owner
++                        && *state == sandbox_driver::SandboxState::Running =>
++                {
++                    let (id, pins) = crate::fs::create_workspace(&path).await?;
++                    let replacement = registry::Record {
++                        state: *state,
++                        directory_id: Some(id),
++                        ..record.clone()
++                    };
++                    if let Err(error) = registry::write(&managed.root, &replacement).await {
++                        drop(pins);
++                        // Roll back only the empty directory we just created.
++                        let _ = crate::fs::delete_windows(&path, false, true, Some(id)).await;
++                        return Err(error);
++                    }
++                    *record = replacement;
++                    Ok(pins)
++                }
++                Err(error) => Err(Error::io("identifying managed workspace", error)),
++            }
++        })
++        .await
++        .map_err(|e| Error::io("joining workspace preparation", io::Error::other(e)))?
++    }
++}
++
+ impl HostExec {
+     pub fn new(
+         working_dir: PathBuf,
+@@ -165,6 +256,8 @@ impl HostExec {
+             working_dir,
+             base_env,
+             recreate_missing_workspace,
++            #[cfg(windows)]
++            managed: None,
+             drain_grace: DRAIN_GRACE,
+         }
+     }
+@@ -215,7 +308,16 @@ impl HostExec {
+         if decision != crate::shell_guard::ShellDecision::Allow {
+             return Err(crate::shell_guard::refusal(&decision));
+         }
+-        if self.recreate_missing_workspace {
++        #[cfg(windows)]
++        let _workspace = match &self.managed {
++            Some(managed) => Some(self.prepare_managed(managed).await?),
++            None => None,
++        };
++        #[cfg(windows)]
++        let standalone = self.managed.is_none();
++        #[cfg(not(windows))]
++        let standalone = true;
++        if standalone && self.recreate_missing_workspace {
+             #[cfg(windows)]
+             crate::fs::check_managed_root(&self.working_dir).await?;
+             fs::create_dir_all(&self.working_dir)
+diff --git a/crates/sandbox-driver-host/src/fs.rs b/crates/sandbox-driver-host/src/fs.rs
+index 7b40fb7..b943d4a 100644
+--- a/crates/sandbox-driver-host/src/fs.rs
++++ b/crates/sandbox-driver-host/src/fs.rs
+@@ -132,7 +132,59 @@ pub(crate) async fn reject_redirects(path: &Path) -> io::Result<()> {
+ }
+ 
+ #[cfg(windows)]
+-pub(crate) async fn delete_windows(path: &Path, recursive: bool, managed: bool) -> io::Result<()> {
++pub(crate) type WorkspacePin = (crate::win32::DirectoryId, Vec<std::fs::File>);
++
++#[cfg(windows)]
++pub(crate) async fn create_workspace(path: &Path) -> Result<WorkspacePin> {
++    check_managed_root(path).await?;
++    let path = std::path::absolute(path).map_err(io_error("resolving managed workspace"))?;
++    let parent = path
++        .parent()
++        .ok_or_else(|| Error::invalid_spec("working_directory", "missing parent"))?;
++    fs::create_dir_all(parent)
++        .await
++        .map_err(io_error("creating workspace parent"))?;
++    let parent = parent.to_owned();
++    let _parents = tokio::task::spawn_blocking(move || pin_directories(&parent))
++        .await
++        .map_err(|e| Error::io("joining workspace pin", io::Error::other(e)))?
++        .map_err(io_error("pinning workspace parent"))?;
++    match fs::create_dir(&path).await {
++        Ok(()) => {}
++        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
++            return Err(Error::invalid_spec(
++                "working_directory",
++                "refusing to adopt an existing directory as managed",
++            ));
++        }
++        Err(error) => return Err(Error::io("creating managed workspace", error)),
++    }
++    pin_workspace(&path)
++        .await
++        .map_err(io_error("pinning new managed workspace"))
++}
++
++#[cfg(windows)]
++pub(crate) async fn pin_workspace(path: &Path) -> io::Result<WorkspacePin> {
++    let path = path.to_owned();
++    tokio::task::spawn_blocking(move || {
++        let pins = pin_directories(&path)?;
++        let leaf = pins
++            .last()
++            .ok_or_else(|| io::Error::other("missing workspace component"))?;
++        Ok((crate::win32::directory_id(leaf)?, pins))
++    })
++    .await
++    .map_err(io::Error::other)?
++}
++
++#[cfg(windows)]
++pub(crate) async fn delete_windows(
++    path: &Path,
++    recursive: bool,
++    managed: bool,
++    expected: Option<crate::win32::DirectoryId>,
++) -> io::Result<()> {
+     use std::os::windows::fs::MetadataExt as _;
+     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+ 
+@@ -153,14 +205,14 @@ pub(crate) async fn delete_windows(path: &Path, recursive: bool, managed: bool)
+             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+             Err(error) => return Err(error),
+         };
+-        let link = is_reparse_point(&metadata);
+-        if managed && link {
+-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "redirected managed workspace"));
++        if managed {
++            let expected = expected.ok_or_else(|| io::Error::other(
++                "managed workspace record has no directory identity; refusing recursive cleanup"
++            ))?;
++            return remove_managed_tree(&path, expected, recursive);
+         }
++        let link = is_reparse_point(&metadata);
+         if metadata.file_attributes() & FILE_ATTRIBUTE_DIRECTORY == 0 {
+-            if managed {
+-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected a workspace directory"));
+-            }
+             std::fs::remove_file(path)
+         } else if recursive && !link {
+             std::fs::remove_dir_all(path)
+@@ -170,6 +222,45 @@ pub(crate) async fn delete_windows(path: &Path, recursive: bool, managed: bool)
+     }).await.map_err(io::Error::other)?
+ }
+ 
++/// Keep the root handle open, without delete sharing, from verification
++/// through removal. The caller holds the matching ancestor handles.
++#[cfg(windows)]
++fn remove_managed_tree(
++    path: &Path,
++    expected: crate::win32::DirectoryId,
++    recursive: bool,
++) -> io::Result<()> {
++    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
++    use windows_sys::Win32::Storage::FileSystem::{
++        DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
++        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
++    };
++
++    let root = std::fs::OpenOptions::new()
++        .access_mode(FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | DELETE)
++        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
++        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
++        .open(path)?;
++    if is_reparse_point(&root.metadata()?) || crate::win32::directory_id(&root)? != expected {
++        return Err(io::Error::other("managed workspace was replaced"));
++    }
++    if !recursive {
++        return crate::win32::delete_directory_handle(&root);
++    }
++    for item in std::fs::read_dir(path)? {
++        let child = item?.path();
++        let info = std::fs::symlink_metadata(&child)?;
++        if info.file_attributes() & FILE_ATTRIBUTE_DIRECTORY == 0 {
++            std::fs::remove_file(child)?;
++        } else if is_reparse_point(&info) {
++            std::fs::remove_dir(child)?;
++        } else {
++            std::fs::remove_dir_all(child)?;
++        }
++    }
++    crate::win32::delete_directory_handle(&root)
++}
++
+ pub(crate) fn listed_kind(metadata: &std::fs::Metadata) -> FileKind {
+     #[cfg(windows)]
+     if is_reparse_point(metadata) {
+@@ -337,7 +428,7 @@ impl Filesystem for HostFs {
+     async fn delete(&self, path: &str, recursive: bool) -> Result<()> {
+         let full = self.resolve(path);
+         #[cfg(windows)]
+-        let outcome = delete_windows(&full, recursive, false).await;
++        let outcome = delete_windows(&full, recursive, false, None).await;
+         #[cfg(not(windows))]
+         let outcome = {
+             let metadata = match fs::symlink_metadata(&full).await {
+diff --git a/crates/sandbox-driver-host/src/lib.rs b/crates/sandbox-driver-host/src/lib.rs
+index 060e630..d337fcb 100644
+--- a/crates/sandbox-driver-host/src/lib.rs
++++ b/crates/sandbox-driver-host/src/lib.rs
+@@ -13,7 +13,8 @@
+ //! A workspace is either **designated** (a caller-owned directory named in
+ //! `SandboxSpec::working_directory`; `delete` never touches its contents) or
+ //! **managed** (created and removed by this provider). An explicit
+-//! `workspace_ownership: Managed` transfers ownership of a named directory;
++//! `workspace_ownership: Managed` transfers ownership of a named directory.
++//! On Windows the provider creates the leaf or reuses its matching live record;
+ //! without it, a named directory remains designated.
+ //!
+ //! Host provides Search and Git. Windows uses native search and does not
+@@ -313,6 +314,8 @@ impl HostProvider {
+             name: None,
+             workspace,
+             ownership: WorkspaceOwnership::Designated,
++            #[cfg(windows)]
++            directory_id: None,
+             env: BTreeMap::new(),
+             labels: BTreeMap::new(),
+             state: SandboxState::Running,
+@@ -370,8 +373,7 @@ enum WorkspacePlan {
+     /// A caller-owned directory that must already exist; `delete` never
+     /// touches it.
+     Designated(PathBuf),
+-    /// A caller-named directory this provider creates if needed and owns
+-    /// from then on.
++    /// A caller-named directory managed by this provider.
+     ManagedNamed(PathBuf),
+     /// A directory under the sandbox's registry entry, created here and
+     /// owned by this provider.
+@@ -400,6 +402,36 @@ impl WorkspacePlan {
+         }
+     }
+ 
++    #[cfg(windows)]
++    async fn realize_windows(
++        self,
++        root: &Path,
++        id: &SandboxId,
++    ) -> Result<(PathBuf, WorkspaceOwnership, Option<fs::WorkspacePin>)> {
++        let (path, named) = match self {
++            Self::Designated(path) => {
++                return Ok((
++                    canonical_directory(&path).await?,
++                    WorkspaceOwnership::Designated,
++                    None,
++                ));
++            }
++            Self::ManagedNamed(path) => (path, true),
++            Self::ManagedFresh => (registry::resource_dir(root, id)?.join("workspace"), false),
++        };
++        let pin = fs::create_workspace(&path).await?;
++        let canonical = tokio_fs::canonicalize(&path)
++            .await
++            .map_err(|e| Error::io("resolving managed workspace", e))?;
++        let canonical = if named {
++            win32::strip_verbatim_prefix(&canonical)
++        } else {
++            canonical
++        };
++        Ok((canonical, WorkspaceOwnership::Managed, Some(pin)))
++    }
++
++    #[cfg(not(windows))]
+     /// Makes the workspace exist and returns its canonical path with the
+     /// ownership the record stores. `root` is the canonical registry root
+     /// a fresh managed workspace lives under.
+@@ -410,8 +442,6 @@ impl WorkspacePlan {
+                 WorkspaceOwnership::Designated,
+             )),
+             Self::ManagedNamed(path) => {
+-                #[cfg(windows)]
+-                fs::check_managed_root(&path).await?;
+                 tokio_fs::create_dir_all(&path)
+                     .await
+                     .map_err(|e| Error::io("creating managed host workspace", e))?;
+@@ -422,8 +452,6 @@ impl WorkspacePlan {
+             }
+             Self::ManagedFresh => {
+                 let path = registry::resource_dir(root, id)?.join("workspace");
+-                #[cfg(windows)]
+-                fs::check_managed_root(&path).await?;
+                 tokio_fs::create_dir_all(&path).await.map_err(|error| {
+                     Error::io(
+                         format!("creating managed workspace {}", path.display()),
+@@ -611,6 +639,51 @@ impl SandboxProvider for HostProvider {
+ 
+         let emitter = EventEmitter::new(self.kind.clone(), events);
+         let plan = WorkspacePlan::from_spec(spec);
++        #[cfg(windows)]
++        if let WorkspacePlan::ManagedNamed(path) = &plan {
++            fs::check_managed_root(path).await?;
++            let absolute = std::path::absolute(path)
++                .map_err(|e| Error::io("resolving managed workspace", e))?;
++            let canonical = match tokio_fs::canonicalize(&absolute).await {
++                Ok(path) => win32::strip_verbatim_prefix(&path),
++                Err(e) if e.kind() == io::ErrorKind::NotFound => {
++                    win32::strip_verbatim_prefix(&absolute)
++                }
++                Err(e) => return Err(Error::io("checking managed workspace", e)),
++            };
++            // Resume only a matching lease in this provider's own registry.
++            // A fresh create must never claim an unrelated existing directory.
++            if let Some(id) = self.recorded_at(&canonical).await? {
++                let existing = self.load(&id).await?;
++                let old = &existing.record;
++                if existing.observed.is_some()
++                    || old.ownership != WorkspaceOwnership::Managed
++                    || old.labels != spec.labels
++                    || old.env != spec.env
++                    || old.name != spec.name
++                {
++                    return Err(Error::invalid_spec(
++                        "working_directory",
++                        "workspace already registered to another sandbox",
++                    ));
++                }
++                let expected = existing.exec.directory_id().await.ok_or_else(|| {
++                    Error::invalid_spec("working_directory", "missing managed workspace identity")
++                })?;
++                match fs::pin_workspace(&canonical).await {
++                    Ok((id, _)) if id == expected => {}
++                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
++                    Ok(_) => {
++                        return Err(Error::invalid_spec(
++                            "working_directory",
++                            "managed workspace was replaced",
++                        ));
++                    }
++                    Err(e) => return Err(Error::io("checking managed workspace", e)),
++                }
++                return Ok(Arc::new(existing.with_emitter(emitter)) as Arc<dyn Sandbox>);
++            }
++        }
+         // A designated directory is its own identity: the id is derived from
+         // the path, so a later process attaches to it without a record. A
+         // path that does not resolve keeps a fresh id here and fails inside
+@@ -642,9 +715,14 @@ impl SandboxProvider for HostProvider {
+                 let root = tokio_fs::canonicalize(&self.root)
+                     .await
+                     .map_err(|e| Error::io("resolving host registry", e))?;
++                #[cfg(windows)]
++                let (workspace, ownership, identity) = plan.realize_windows(&root, &id).await?;
++                #[cfg(not(windows))]
+                 let (workspace, ownership) = plan.realize(&root, &id).await?;
+                 let record = Record {
+                     version: 1,
++                    #[cfg(windows)]
++                    directory_id: identity.as_ref().map(|(id, _)| *id),
+                     id: id.clone(),
+                     name: spec.name.clone(),
+                     workspace,
+@@ -794,13 +872,21 @@ impl HostSandbox {
+             read_only || record.state == SandboxState::Running,
+             provider.cleanup_on_drop,
+         ));
+-        let exec = Arc::new(HostExec::with_groups(
++        let state = Arc::new(Mutex::new(record.state));
++        let exec = HostExec::with_groups(
+             record.workspace.clone(),
+             record.env.clone(),
+             // Recreating a vanished managed workspace is the owner's call.
+             !read_only && record.ownership == WorkspaceOwnership::Managed,
+             groups.clone(),
+-        ));
++        );
++        #[cfg(windows)]
++        let exec = exec.with_workspace_record(
++            observed.clone().unwrap_or_else(|| root.clone()),
++            record.clone(),
++            state.clone(),
++        );
++        let exec = Arc::new(exec);
+         Ok(Self {
+             registry: Arc::downgrade(&provider.registry),
+             root,
+@@ -809,7 +895,7 @@ impl HostSandbox {
+             capabilities: provider.capabilities.clone(),
+             working_directory: record.workspace.to_string_lossy().into_owned(),
+             fs: HostFs::new(record.workspace.clone()),
+-            state: Arc::new(Mutex::new(record.state)),
++            state,
+             record,
+             #[cfg(windows)]
+             git: Arc::new(sandbox_driver::DerivedGit::windows_host(
+@@ -824,6 +910,8 @@ impl HostSandbox {
+     async fn persist(&self, state: SandboxState) -> Result<()> {
+         registry::write(&self.root, &Record {
+             state,
++            #[cfg(windows)]
++            directory_id: self.exec.directory_id().await,
+             ..self.record.clone()
+         })
+         .await
+@@ -952,7 +1040,13 @@ impl HostSandbox {
+             return Ok(());
+         }
+         #[cfg(windows)]
+-        let removed = fs::delete_windows(&self.record.workspace, true, true).await;
++        let removed = fs::delete_windows(
++            &self.record.workspace,
++            true,
++            true,
++            self.exec.directory_id().await,
++        )
++        .await;
+         #[cfg(not(windows))]
+         let removed = tokio_fs::remove_dir_all(&self.record.workspace).await;
+         match removed {
+@@ -1076,6 +1170,49 @@ impl Sandbox for HostSandbox {
+ mod tests {
+     use super::*;
+ 
++    #[cfg(windows)]
++    #[tokio::test]
++    async fn legacy_managed_record_never_authorizes_recursive_cleanup() {
++        let owner = HostProvider::new();
++        let sandbox = owner
++            .create(&SandboxSpec::new(SandboxSource::HostDirectory), None)
++            .await
++            .expect("create");
++        let mut legacy = registry::read(&owner.root, sandbox.id())
++            .await
++            .expect("record");
++        let original = legacy.clone();
++        legacy.directory_id = None;
++        registry::write(&owner.root, &legacy)
++            .await
++            .expect("write legacy record");
++        let marker = legacy.workspace.join("keep");
++        tokio_fs::write(&marker, b"retained")
++            .await
++            .expect("write marker");
++        {
++            let reopened = HostProvider::with_registry(&owner.root)
++                .await
++                .expect("reopen");
++            let handle = reopened
++                .attach(&legacy.id, None)
++                .await
++                .expect("read old record");
++            assert!(handle.delete().await.is_err());
++            assert_eq!(
++                tokio_fs::read(&marker).await.expect("kept marker"),
++                b"retained"
++            );
++        }
++        registry::write(&owner.root, &original)
++            .await
++            .expect("restore record");
++        sandbox.delete().await.expect("cleanup");
++        tokio_fs::remove_dir_all(&owner.root)
++            .await
++            .expect("test registry cleanup");
++    }
++
+     #[tokio::test]
+     async fn deleted_handles_leave_the_cache_without_removing_tombstones() {
+         let provider = HostProvider::new();
+diff --git a/crates/sandbox-driver-host/src/registry.rs b/crates/sandbox-driver-host/src/registry.rs
+index 5ea192f..2a3c55e 100644
+--- a/crates/sandbox-driver-host/src/registry.rs
++++ b/crates/sandbox-driver-host/src/registry.rs
+@@ -21,6 +21,9 @@ pub(crate) struct Record {
+     pub(crate) id:         SandboxId,
+     pub(crate) name:       Option<String>,
+     pub(crate) workspace:  PathBuf,
++    #[cfg(windows)]
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub(crate) directory_id: Option<crate::win32::DirectoryId>,
+     pub(crate) ownership:  WorkspaceOwnership,
+     pub(crate) env:        BTreeMap<String, String>,
+     pub(crate) labels:     BTreeMap<String, String>,
+diff --git a/crates/sandbox-driver-host/src/win32.rs b/crates/sandbox-driver-host/src/win32.rs
+index 56d3cc1..ce3a08f 100644
+--- a/crates/sandbox-driver-host/src/win32.rs
++++ b/crates/sandbox-driver-host/src/win32.rs
+@@ -44,6 +44,68 @@ use windows_sys::Win32::System::Threading::{GetExitCodeProcess, TerminateProcess
+ 
+ mod launch;
+ mod record;
++
++/// Mark the same verified, now empty directory for removal on close.
++pub(crate) fn delete_directory_handle(directory: &std::fs::File) -> io::Result<()> {
++    use windows_sys::Win32::Storage::FileSystem::{
++        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
++    };
++    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
++    // SAFETY: the borrowed directory has DELETE access. The data and size
++    // match FileDispositionInfo and stay live until the call returns.
++    if unsafe {
++        SetFileInformationByHandle(
++            directory.as_raw_handle(),
++            FileDispositionInfo,
++            (&raw const disposition).cast(),
++            struct_size::<FILE_DISPOSITION_INFO>(),
++        )
++    } == 0
++    {
++        return Err(io::Error::last_os_error());
++    }
++    Ok(())
++}
++
++/// Volume and file ID remain stable across renames. Creation time also
++/// distinguishes later reuse of the same file ID on a volume.
++#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub(crate) struct DirectoryId {
++    volume: u64,
++    file: [u8; 16],
++    created: u64,
++}
++
++pub(crate) fn directory_id(file: &std::fs::File) -> io::Result<DirectoryId> {
++    use std::os::windows::fs::MetadataExt as _;
++    use windows_sys::Win32::Storage::FileSystem::{
++        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
++    };
++    let metadata = file.metadata()?;
++    if !metadata.is_dir() {
++        return Err(io::Error::other("expected a workspace directory"));
++    }
++    let mut info = FILE_ID_INFO::default();
++    // SAFETY: the borrowed file is open for the entire query. The output
++    // matches FileIdInfo and has room for the full 128-bit file identity.
++    let ok = unsafe {
++        GetFileInformationByHandleEx(
++            file.as_raw_handle(),
++            FileIdInfo,
++            (&raw mut info).cast(),
++            struct_size::<FILE_ID_INFO>(),
++        )
++    };
++    if ok == 0 {
++        return Err(io::Error::last_os_error());
++    }
++    Ok(DirectoryId {
++        volume: info.VolumeSerialNumber,
++        file: info.FileId.Identifier,
++        created: metadata.creation_time(),
++    })
++}
++
+ pub(crate) use record::{create_record, update_credential_store};
+ pub(crate) use launch::spawn;
+ #[cfg(test)]
+diff --git a/crates/sandbox-driver-host/tests/windows_ownership.rs b/crates/sandbox-driver-host/tests/windows_ownership.rs
+index 1d7a502..f194922 100644
+--- a/crates/sandbox-driver-host/tests/windows_ownership.rs
++++ b/crates/sandbox-driver-host/tests/windows_ownership.rs
+@@ -15,7 +15,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
+ 
+ use self::win32::directory_sddl;
+ use anyhow::{Context, Result};
+-use sandbox_driver::{ExecSpec, SandboxProvider, SandboxSource, SandboxSpec, WorkspaceOwnership};
++use sandbox_driver::{
++    Error, ExecSpec, SandboxProvider, SandboxSource, SandboxSpec, WorkspaceOwnership,
++};
+ use sandbox_driver_host::HostProvider;
+ 
+ mod win32 {
+@@ -190,8 +192,11 @@ async fn managed_workspaces_support_create_reattach_recreation_and_delete() -> R
+     // inherited grant from the caller's directory would expose them.
+     for id in [&fresh_id, &named_id] {
+         let sddl = directory_sddl(&registry_root.join(id.as_str()).join("record.json"))?;
+-        let owner = sddl.strip_prefix("O:").and_then(|s| s.split_once("G:"))
+-            .context("record owner")?.0;
++        let owner = sddl
++            .strip_prefix("O:")
++            .and_then(|s| s.split_once("G:"))
++            .context("record owner")?
++            .0;
+         let (_, acl) = sddl.split_once("D:").context("record DACL")?;
+         assert_eq!(acl, format!("P(A;;FA;;;{owner})"));
+     }
+@@ -313,3 +318,302 @@ async fn designated_missing_workspace_is_not_recreated_by_exec() -> Result<()> {
+     assert_eq!(directory_sddl(root.path())?, caller_sddl);
+     Ok(())
+ }
++
++/// A named directory the provider is explicitly asked to own.
++fn managed_named_spec(path: &Path) -> SandboxSpec {
++    let mut spec = SandboxSpec::new(SandboxSource::HostDirectory)
++        .working_directory(path.display().to_string());
++    spec.workspace_ownership = Some(WorkspaceOwnership::Managed);
++    spec
++}
++
++/// A refusal to work in or delete a workspace whose directory identity no
++/// longer matches the provider's record. An `Ok` result or a `NotFound`
++/// means the guard did not fire, not that the replacement was protected.
++fn assert_refused<T>(outcome: sandbox_driver::Result<T>, label: &str) {
++    match outcome {
++        Err(Error::InvalidSpec { .. } | Error::InvalidState { .. } | Error::Io { .. }) => {}
++        Err(error) => panic!("{label} must refuse a replaced workspace, got {error:?}"),
++        Ok(_) => panic!("{label} must refuse a replaced workspace, but succeeded"),
++    }
++}
++
++/// Swapping a managed named workspace for another ordinary directory must
++/// not let exec recreate into it or delete recursively remove it, and must
++/// leave the caller's sentinel and DACL untouched. Restoring the original
++/// directory makes the same handle usable and deletable again.
++#[tokio::test]
++async fn managed_named_workspace_swap_is_refused_until_the_original_is_restored() -> Result<()> {
++    let root = TempRoot::new("managed-swap")?;
++    let registry_root = root.path().join("registry");
++    let workspace = root.path().join("managed-named");
++    let stashed = root.path().join("original-stashed");
++    let parent_sddl = directory_sddl(root.path())?;
++
++    let provider = HostProvider::with_registry(&registry_root).await?;
++    let sandbox = provider
++        .create(&managed_named_spec(&workspace), None)
++        .await?;
++    sandbox.fs().write("marker.txt", b"original").await?;
++    let original_sddl = directory_sddl(&workspace)?;
++
++    std::fs::rename(&workspace, &stashed)?;
++    std::fs::create_dir(&workspace)?;
++    std::fs::write(workspace.join("sentinel.txt"), b"caller-owned")?;
++    let sentinel_sddl = directory_sddl(&workspace)?;
++
++    assert_refused(
++        sandbox.exec().run(&probe_exec()?).await,
++        "exec on a replaced managed workspace",
++    );
++    assert_refused(
++        sandbox.delete().await,
++        "delete of a replaced managed workspace",
++    );
++    assert_eq!(
++        std::fs::read(workspace.join("sentinel.txt"))?,
++        b"caller-owned"
++    );
++    assert_eq!(
++        directory_sddl(&workspace)?,
++        sentinel_sddl,
++        "the replacement directory's DACL must not be modified"
++    );
++    assert_eq!(
++        std::fs::read_dir(&workspace)?.count(),
++        1,
++        "the replacement directory must not gain files"
++    );
++    assert_eq!(directory_sddl(&stashed)?, original_sddl);
++
++    // Restore safely: only the empty replacement is removed, then the
++    // original directory is put back with its original contents and DACL.
++    std::fs::remove_file(workspace.join("sentinel.txt"))?;
++    std::fs::remove_dir(&workspace)?;
++    std::fs::rename(&stashed, &workspace)?;
++    assert_eq!(sandbox.fs().read("marker.txt").await?, b"original");
++    sandbox.delete().await?;
++    assert!(!workspace.exists());
++    assert_eq!(directory_sddl(root.path())?, parent_sddl);
++    Ok(())
++}
++
++/// A provider restart must not forget the workspace's identity: attach may
++/// reject a replaced directory outright, or hand back a handle whose exec
++/// and delete still refuse it.
++#[tokio::test]
++async fn managed_named_workspace_swap_is_detected_after_provider_restart() -> Result<()> {
++    let root = TempRoot::new("managed-swap-restart")?;
++    let registry_root = root.path().join("registry");
++    let workspace = root.path().join("managed-named");
++    let stashed = root.path().join("original-stashed");
++    let parent_sddl = directory_sddl(root.path())?;
++
++    let provider = HostProvider::with_registry(&registry_root).await?;
++    let sandbox = provider
++        .create(&managed_named_spec(&workspace), None)
++        .await?;
++    sandbox.fs().write("marker.txt", b"original").await?;
++    let original_sddl = directory_sddl(&workspace)?;
++    let id = sandbox.describe().await?.id;
++    drop(sandbox);
++    drop(provider);
++
++    std::fs::rename(&workspace, &stashed)?;
++    std::fs::create_dir(&workspace)?;
++    std::fs::write(workspace.join("sentinel.txt"), b"caller-owned")?;
++    let sentinel_sddl = directory_sddl(&workspace)?;
++
++    let provider = HostProvider::with_registry(&registry_root).await?;
++    match provider.attach(&id, None).await {
++        Ok(attached) => {
++            assert_refused(
++                attached.exec().run(&probe_exec()?).await,
++                "exec after restart on a replaced workspace",
++            );
++            assert_refused(
++                attached.delete().await,
++                "delete after restart on a replaced workspace",
++            );
++        }
++        Err(error) => assert_refused(
++            Err::<(), _>(error),
++            "attach after restart on a replaced workspace",
++        ),
++    }
++    assert_eq!(
++        std::fs::read(workspace.join("sentinel.txt"))?,
++        b"caller-owned"
++    );
++    assert_eq!(directory_sddl(&workspace)?, sentinel_sddl);
++    assert_eq!(directory_sddl(&stashed)?, original_sddl);
++
++    std::fs::remove_file(workspace.join("sentinel.txt"))?;
++    std::fs::remove_dir(&workspace)?;
++    std::fs::rename(&stashed, &workspace)?;
++    let provider = HostProvider::with_registry(&registry_root).await?;
++    let attached = provider.attach(&id, None).await?;
++    assert_eq!(attached.fs().read("marker.txt").await?, b"original");
++    attached.delete().await?;
++    assert!(!workspace.exists());
++    assert_eq!(directory_sddl(root.path())?, parent_sddl);
++    Ok(())
++}
++
++/// A managed workspace the OS cleaned up is legitimately recreated by exec
++/// after a provider restart, and the recreated directory keeps the identity
++/// evidence needed for a later restart and delete.
++#[tokio::test]
++async fn managed_named_workspace_recreated_after_restart_stays_deletable() -> Result<()> {
++    let root = TempRoot::new("managed-recreate-restart")?;
++    let registry_root = root.path().join("registry");
++    let workspace = root.path().join("managed-named");
++    let parent_sddl = directory_sddl(root.path())?;
++
++    let provider = HostProvider::with_registry(&registry_root).await?;
++    let sandbox = provider
++        .create(&managed_named_spec(&workspace), None)
++        .await?;
++    sandbox.fs().write("marker.txt", b"original").await?;
++    let id = sandbox.describe().await?.id;
++    drop(sandbox);
++    drop(provider);
++
++    std::fs::remove_dir_all(&workspace)?;
++    let provider = HostProvider::with_registry(&registry_root).await?;
++    let attached = provider.attach(&id, None).await?;
++    let result = attached.exec().run(&probe_exec()?).await?;
++    assert!(result.success(), "stderr: {}", result.stderr_lossy());
++    assert!(workspace.is_dir());
++    attached
++        .fs()
++        .write("recreated.txt", b"after-restart")
++        .await?;
++    drop(attached);
++    drop(provider);
++
++    let provider = HostProvider::with_registry(&registry_root).await?;
++    let attached = provider.attach(&id, None).await?;
++    assert_eq!(attached.fs().read("recreated.txt").await?, b"after-restart");
++    attached.delete().await?;
++    assert!(!workspace.exists());
++    assert_eq!(directory_sddl(root.path())?, parent_sddl);
++    Ok(())
++}
++
++/// An existing directory with no managed record in the registry is the
++/// caller's: a `Managed` create must refuse it and leave its contents and
++/// DACL untouched.
++#[tokio::test]
++async fn unrecorded_managed_named_leaf_is_refused_and_caller_data_survives() -> Result<()> {
++    let root = TempRoot::new("unrecorded-managed-leaf")?;
++    let registry_root = root.path().join("registry");
++    let workspace = root.path().join("caller-directory");
++    std::fs::create_dir(&workspace)?;
++    std::fs::write(workspace.join("sentinel.txt"), b"caller-owned")?;
++    let caller_sddl = directory_sddl(&workspace)?;
++    let parent_sddl = directory_sddl(root.path())?;
++
++    let provider = HostProvider::with_registry(&registry_root).await?;
++    let error = provider
++        .create(&managed_named_spec(&workspace), None)
++        .await
++        .err()
++        .expect("an unrecorded existing leaf cannot be adopted as managed");
++    assert!(
++        matches!(
++            error,
++            Error::InvalidSpec { .. } | Error::InvalidState { .. } | Error::Io { .. }
++        ),
++        "{error:?}"
++    );
++    assert_eq!(
++        std::fs::read(workspace.join("sentinel.txt"))?,
++        b"caller-owned"
++    );
++    assert_eq!(directory_sddl(&workspace)?, caller_sddl);
++    assert_eq!(std::fs::read_dir(&workspace)?.count(), 1);
++    assert_eq!(directory_sddl(root.path())?, parent_sddl);
++    Ok(())
++}
++
++/// Repeating a `Managed` create for the same canonical directory is
++/// idempotent: the recorded sandbox id survives both the same provider and
++/// a provider restart.
++#[tokio::test]
++async fn repeated_create_with_identical_managed_spec_returns_the_same_id() -> Result<()> {
++    let root = TempRoot::new("managed-create-twice")?;
++    let registry_root = root.path().join("registry");
++    let workspace = root.path().join("managed-named");
++    let parent_sddl = directory_sddl(root.path())?;
++
++    let provider = HostProvider::with_registry(&registry_root).await?;
++    let spec = managed_named_spec(&workspace);
++    let first = provider.create(&spec, None).await?;
++    first.fs().write("marker.txt", b"kept").await?;
++    let id = first.describe().await?.id;
++
++    let second = provider.create(&spec, None).await?;
++    assert_eq!(second.id(), &id, "same provider returns the recorded id");
++    assert_eq!(
++        second.describe().await?.workspace_ownership,
++        Some(WorkspaceOwnership::Managed)
++    );
++    assert_eq!(second.fs().read("marker.txt").await?, b"kept");
++    drop(second);
++    drop(first);
++    drop(provider);
++
++    let provider = HostProvider::with_registry(&registry_root).await?;
++    let again = provider.create(&spec, None).await?;
++    assert_eq!(again.id(), &id, "restarted provider returns the same id");
++    assert_eq!(again.fs().read("marker.txt").await?, b"kept");
++    again.delete().await?;
++    assert!(!workspace.exists());
++    assert_eq!(directory_sddl(root.path())?, parent_sddl);
++    Ok(())
++}
++
++/// An observed handle retained across the owner's legitimate recreation of
++/// an OS-cleaned managed workspace must refresh the owner's new directory
++/// identity rather than treating the new directory as a replacement.
++#[tokio::test]
++async fn retained_observer_refreshes_after_valid_owner_recreation() -> Result<()> {
++    let root = TempRoot::new("observer-refresh")?;
++    let registry_root = root.path().join("registry");
++    let workspace = root.path().join("managed-named");
++    let parent_sddl = directory_sddl(root.path())?;
++
++    let owner = HostProvider::with_registry(&registry_root).await?;
++    let sandbox = owner.create(&managed_named_spec(&workspace), None).await?;
++    let id = sandbox.describe().await?.id;
++
++    let observer = HostProvider::observe_registry(&registry_root);
++    let observed = observer.attach(&id, None).await?;
++    assert_eq!(
++        observed.describe().await?.workspace_ownership,
++        Some(WorkspaceOwnership::Managed)
++    );
++
++    // Only the running owner may recreate a workspace the OS cleaned up.
++    std::fs::remove_dir_all(&workspace)?;
++    let result = sandbox.exec().run(&probe_exec()?).await?;
++    assert!(result.success(), "stderr: {}", result.stderr_lossy());
++    assert!(workspace.is_dir());
++    sandbox
++        .fs()
++        .write("recreated.txt", b"after-recreation")
++        .await?;
++
++    let result = observed.exec().run(&probe_exec()?).await?;
++    assert!(result.success(), "stderr: {}", result.stderr_lossy());
++    assert_eq!(
++        observed.fs().read("recreated.txt").await?,
++        b"after-recreation"
++    );
++
++    sandbox.delete().await?;
++    assert!(!workspace.exists());
++    assert_eq!(directory_sddl(root.path())?, parent_sddl);
++    Ok(())
++}
+diff --git a/docs/design.md b/docs/design.md
+index 2ddbb5c..1ff9f5c 100644
+--- a/docs/design.md
++++ b/docs/design.md
+@@ -480,6 +480,15 @@ Local tests cover Docker command construction, lifecycle behavior, and binary fi
+ 
+ `working_directory` is the final workspace directory chosen before creation. A provider creates it when needed, uses it as the default for relative file and process operations, and returns the same value from handles created by `attach`. The Host provider treats an explicit path as designated and does not delete it by default. Setting `workspace_ownership: Managed` explicitly transfers creation and deletion of that named directory to Host. Other sources reject explicit workspace ownership.
+ 
++On Windows a managed record stores the volume serial, directory file ID and creation time.
++Windows requires a new managed leaf or an existing record matching the same spec and directory identity.
++The owner checks the recorded identity before launching a command or recursively deleting
++the workspace. A replacement at the same path causes an error. If the managed directory
++is missing, only the running owner may recreate it, and the owner records the new identity
++before launching a command. Records written before this field existed remain readable but
++cannot authorize command execution, recreation or recursive deletion. An identity
++match alone does not grant permission to change a directory ACL.
++
+ When `runtime_directory()` returns a path, the provider creates that directory outside the workspace with owner-only permissions (`0700`) before returning from `create`. The path remains stable across `attach`. Host returns `None`; Docker and Daytona return `/tmp/sandbox-driver/runtime` inside the sandbox.
+ 
+ **The spec is an unvalidated serializable request.** Its fields are public and it can express combinations no provider accepts. The protocol adapter maps it to the stable version-1 wire DTO; in particular, the public typed snapshot `id` still crosses as `source.snapshot.name`. Validation happens at the provider boundary: every provider calls `SandboxSpec::validate()` (the cross-provider invariants — known sandbox kind, mutually exclusive idle timers, absolute mount paths, non-empty ids) and layers its own provider-specific checks, returning the typed `Error::InvalidSpec` naming the field. A provider must reject every explicit value it cannot honor; it must never silently ignore a requested resource, identity, lifecycle, network, access, region, or provider-specific setting. The builder setters are construction convenience, not an invariant guarantee.
+-- 
+2.56.1.windows.2
+
