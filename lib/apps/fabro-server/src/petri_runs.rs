@@ -2,7 +2,7 @@
 //!
 //! A worker reaches its run's Petri records over the API
 //! (`/api/v1/runs/{id}/petri/*`, `server::handler::petri`), and the server
-//! answers from one `SqliteRunStore` over its pool. The store's lease is
+//! answers from one `SqlRunStore` over its database. The store's lease is
 //! held by a handle, so the server keeps the handle a worker opened, keyed
 //! by the run and the worker's owner id, for as long as the worker's lease
 //! should last: until the worker releases it, or until the server observes
@@ -19,23 +19,23 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use fabro_db::DbPool;
-use fabro_petri::SqliteRunStore;
+use fabro_petri::SqlRunStore;
 use fabro_petri::petri::{Access, OwnerId, RunKey, RunLogs, RunStore as _, StoreError};
 use fabro_types::RunId;
 use fabro_util::sync;
+use sqly::Database;
 use tracing::debug;
 
 pub(crate) struct PetriRuns {
-    store:   Arc<SqliteRunStore>,
+    store:   Arc<SqlRunStore>,
     /// The writer handle each worker holds open, by run and owner.
     handles: Mutex<HashMap<(RunId, OwnerId), Arc<dyn RunLogs>>>,
 }
 
 impl PetriRuns {
-    pub(crate) fn new(pool: DbPool) -> Self {
+    pub(crate) fn new(db: Database) -> Self {
         Self {
-            store:   Arc::new(SqliteRunStore::new(pool)),
+            store:   Arc::new(SqlRunStore::new(db)),
             handles: Mutex::default(),
         }
     }
@@ -45,7 +45,7 @@ impl PetriRuns {
     /// instance matters: a handle dropped here has its lease release
     /// awaited by this store's next open, so a prune right after
     /// [`worker_exited`](Self::worker_exited) finds the lease free.
-    pub(crate) fn shared_store(&self) -> Arc<SqliteRunStore> {
+    pub(crate) fn shared_store(&self) -> Arc<SqlRunStore> {
         Arc::clone(&self.store)
     }
 
@@ -56,7 +56,7 @@ impl PetriRuns {
 
     /// The store itself, for an operator's release and for inspection.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn store(&self) -> &SqliteRunStore {
+    pub(crate) fn store(&self) -> &SqlRunStore {
         &self.store
     }
 
@@ -188,7 +188,7 @@ mod tests {
     use super::*;
     use crate::server::petri_runs::MAX_STORE_INTERRUPTIONS;
     use crate::server::{
-        AppState, reconcile_incomplete_runs_on_startup, run_records, spawn_scheduler,
+        self, AppState, reconcile_incomplete_runs_on_startup, run_records, spawn_scheduler,
     };
     use crate::test_support::{
         TestAppStateBuilder, build_test_router, test_register_workflow_version,
@@ -212,12 +212,13 @@ mod tests {
     /// mode the server launched the worker with.
     #[derive(Default)]
     struct HeldWorkerRuntime {
-        started: Notify,
-        running: AtomicBool,
-        exit:    Arc<Notify>,
+        started:        Notify,
+        running:        AtomicBool,
+        stop_requested: AtomicBool,
+        exit:           Arc<Notify>,
         /// The exit code the worker ends with; `None` for a signal.
-        code:    Arc<Mutex<Option<i32>>>,
-        mode:    Mutex<Option<&'static str>>,
+        code:           Arc<Mutex<Option<i32>>>,
+        mode:           Mutex<Option<&'static str>>,
     }
 
     impl HeldWorkerRuntime {
@@ -269,11 +270,13 @@ mod tests {
         }
 
         async fn request_stop(&self, _worker_ref: &WorkerRef) {
+            self.stop_requested.store(true, Ordering::SeqCst);
             self.end_worker();
         }
 
         async fn force_stop(&self, _worker_ref: &WorkerRef) {
-            self.end_worker();
+            let code = *sync::lock(&self.code);
+            self.end_worker_with(code);
         }
 
         async fn is_alive(&self, _worker_ref: &WorkerRef) -> bool {
@@ -904,6 +907,78 @@ mod tests {
         runtime.end_worker();
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_leaves_a_paused_worker_for_restart_even_on_store_interruption() {
+        for exit in [None, Some(ExitClass::Interrupted.code())] {
+            let runtime = Arc::new(HeldWorkerRuntime::default());
+            let (state, app, run_id, token) = held_worker_run(&runtime).await;
+            run_to_running_as_worker(&app, run_id, &token).await;
+            let paused = RunStatus::Paused { prior_block: None };
+            record_lifecycle_as_worker(&app, run_id, &token, RunLifecycleKind::Paused, paused)
+                .await;
+            *sync::lock(&runtime.code) = exit;
+
+            state.begin_shutdown().await;
+            assert!(!runtime.stop_requested.load(Ordering::SeqCst));
+            assert!(!runtime.running.load(Ordering::SeqCst));
+            server::shutdown_active_workers(&state).await.unwrap();
+            time::timeout(Duration::from_secs(5), async {
+                while state
+                    .petri_runs
+                    .store()
+                    .owner(&PetriRuns::key(&run_id))
+                    .await
+                    .unwrap()
+                    .is_some()
+                {
+                    time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the supervisor released the worker's lease");
+            let run = run_records::projection(&state, run_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(run.status, paused);
+            assert!(run.conclusion.is_none());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_honors_pending_cancel_and_removal() {
+        for (record, reason) in [
+            (
+                RunLifecycleRecord::new(RunLifecycleKind::CancelRequested),
+                FailureReason::Cancelled,
+            ),
+            (
+                run_records::transition(RunLifecycleKind::Removing, RunStatus::Removing),
+                FailureReason::Terminated,
+            ),
+        ] {
+            let runtime = Arc::new(HeldWorkerRuntime::default());
+            let (state, app, run_id, token) = held_worker_run(&runtime).await;
+            run_to_running_as_worker(&app, run_id, &token).await;
+            run_records::lifecycle(&state, run_id, record)
+                .await
+                .unwrap();
+
+            state.begin_shutdown().await;
+            server::shutdown_active_workers(&state).await.unwrap();
+            let run = run_records::projection(&state, run_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(run.status, RunStatus::Failed { reason });
+            assert_eq!(run.pending_control, None);
+            assert_eq!(
+                reconcile_incomplete_runs_on_startup(&state).await.unwrap(),
+                0
+            );
+        }
+    }
+
     /// A store that keeps failing is not a glitch a resume gets past: the
     /// run resumes after each of its first interruptions, and the next one
     /// fails it.
@@ -1129,7 +1204,11 @@ mod tests {
     async fn required_publication_result_agrees_across_worker_api_projection_and_cleanup() {
         use fabro_petri::petri::LogId;
         use fabro_petri::test_support::finalization;
-        for rejection in [None, Some("the push was rejected")] {
+        for (rejection, shutdown) in [
+            (None, false),
+            (Some("the push was rejected"), false),
+            (None, true),
+        ] {
             let runtime = Arc::new(HeldWorkerRuntime::default());
             let (state, app, run_id, token) = held_worker_run(&runtime).await;
             run_to_running_as_worker(&app, run_id, &token).await;
@@ -1207,7 +1286,12 @@ mod tests {
             assert_public_result(&state, &app, run_id, expected, rejection).await;
             // Worker exit after the finish, without a platform terminal
             // acknowledgement, must preserve Petri's committed result.
-            runtime.end_worker();
+            if shutdown {
+                state.begin_shutdown().await;
+                server::shutdown_active_workers(&state).await.unwrap();
+            } else {
+                runtime.end_worker();
+            }
             for _ in 0..500 {
                 if concluded_runs(&app).await == 1 {
                     break;
@@ -1241,13 +1325,10 @@ mod tests {
             .unwrap()
             .len();
             assert_eq!(after_count, platform_count);
-            let (rebuilt, _, _) = fabro_petri::test_support::rebuild(
-                &state.db_pool,
-                state.stores.run_summaries.database(),
-                run_id,
-            )
-            .await
-            .unwrap();
+            let (rebuilt, _, _) =
+                fabro_petri::test_support::rebuild(state.stores.run_summaries.database(), run_id)
+                    .await
+                    .unwrap();
             let rebuilt = rebuilt.unwrap();
             assert_eq!(rebuilt.status, expected);
             assert_eq!(

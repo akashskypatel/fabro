@@ -16,7 +16,6 @@ use axum::{Router, middleware};
 use chrono::Duration as ChronoDuration;
 use fabro_config::user::default_storage_dir;
 use fabro_config::{LlmLayer, RunLayer, ServerSettingsBuilder, Storage, envfile};
-use fabro_db::DbPool;
 use fabro_llm::lithos_catalog::Catalog;
 use fabro_static::EnvVars;
 use fabro_store::{ArtifactStore, Database, test_support as store_test_support};
@@ -279,10 +278,10 @@ impl TestAppStateBuilder {
             self.default_environment_provider,
         )?;
         import_test_legacy_automations(
-            database.clone_pool(),
+            database.clone(),
             server::automation_dir_for_active_config(&active_config_path),
         )?;
-        let preloaded_vault = test_secret_snapshot(database.clone_pool())?;
+        let preloaded_vault = test_secret_snapshot(&database)?;
         let automation_materializer_override = self.automation_materializer.map(|materializer| {
             materializer.into_materializer(fabro_workflow_version::WorkflowVersionStore::new(
                 store.blobs(),
@@ -322,13 +321,14 @@ impl TestAppStateBuilder {
     clippy::disallowed_methods,
     reason = "sync test builders may run inside Tokio; a dedicated thread avoids a nested runtime"
 )]
-pub(crate) fn test_secret_snapshot(pool: DbPool) -> anyhow::Result<Vault> {
+pub(crate) fn test_secret_snapshot(database: &fabro_db::Database) -> anyhow::Result<Vault> {
+    let db = database.sqly().clone();
     std::thread::spawn(move || {
         let runtime = TokioRuntimeBuilder::new_current_thread()
             .enable_all()
             .build()?;
         runtime
-            .block_on(fabro_vault::SecretStore::new(pool).snapshot())
+            .block_on(fabro_vault::SecretStore::new(db).snapshot())
             .map(fabro_vault::SecretSnapshot::into_vault)
             .map_err(anyhow::Error::new)
     })
@@ -651,7 +651,7 @@ pub async fn test_environment_from_storage_dir(
     id: &str,
 ) -> anyhow::Result<Option<fabro_environment::Environment>> {
     let database = fabro_db::Database::connect(Storage::new(storage_dir).sqlite_path()).await?;
-    let store = fabro_environment::EnvironmentStore::load(database.clone_pool(), false).await?;
+    let store = fabro_environment::EnvironmentStore::load(database.sqly().clone(), false).await?;
     let id = fabro_environment::EnvironmentId::new(id)?;
     Ok(store.get(&id))
 }
@@ -672,9 +672,9 @@ fn test_database(
         runtime.block_on(async move {
             let database = fabro_db::Database::connect(&path).await?;
             database.migrate().await?;
-            fabro_vault::import_legacy_json_once(database.pool(), vault_path).await?;
+            fabro_vault::import_legacy_json_once(database.sqly(), vault_path).await?;
             if let Some(provider) = default_environment_provider {
-                fabro_environment::seed_default_environment(database.pool(), provider).await?;
+                fabro_environment::seed_default_environment(database.sqly(), provider).await?;
             }
             Ok(database)
         })
@@ -687,14 +687,18 @@ fn test_database(
     clippy::disallowed_methods,
     reason = "sync test builders may run inside async tests; a short-lived OS thread avoids nested Tokio runtimes"
 )]
-fn import_test_legacy_automations(pool: DbPool, source_dir: PathBuf) -> anyhow::Result<()> {
+fn import_test_legacy_automations(
+    database: fabro_db::Database,
+    source_dir: PathBuf,
+) -> anyhow::Result<()> {
     std::thread::spawn(move || {
         let runtime = TokioRuntimeBuilder::new_current_thread()
             .enable_all()
             .build()?;
         runtime
             .block_on(fabro_automation::import_legacy_directory_once(
-                &pool, source_dir,
+                database.sqly(),
+                source_dir,
             ))
             .map(|_| ())
             .map_err(anyhow::Error::new)
@@ -736,13 +740,6 @@ pub(crate) fn load_test_server_secrets(
         );
     }
     ServerSecrets::load(path, env).expect("test server secrets should load")
-}
-
-/// The database pool the app state's stores share, for a test that reads
-/// what a run wrote through another store over the same database.
-#[must_use]
-pub fn test_app_db_pool(state: &AppState) -> DbPool {
-    state.db_pool.clone()
 }
 
 pub fn test_secret_store_path() -> PathBuf {

@@ -86,7 +86,7 @@ fn test_environment_store(
 ) -> (tempfile::TempDir, EnvironmentStore) {
     let temp = tempfile::tempdir().expect("environment store tempdir should be created");
     let db_path = temp.path().join("fabro.sqlite3");
-    let pool = std::thread::spawn(move || {
+    let db = std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -100,17 +100,17 @@ fn test_environment_store(
                 .await
                 .expect("test environment database should migrate");
             if let Some(provider) = default_provider {
-                fabro_environment::seed_default_environment(database.pool(), provider)
+                fabro_environment::seed_default_environment(database.sqly(), provider)
                     .await
                     .expect("test default environment should seed");
             }
-            database.clone_pool()
+            database.sqly().clone()
         })
     })
     .join()
     .expect("environment store setup thread should not panic");
     let store = load_store_blocking("environment store", move || async move {
-        EnvironmentStore::load(pool, local_enabled)
+        EnvironmentStore::load(db, local_enabled)
             .await
             .map_err(anyhow::Error::new)
     })
@@ -121,7 +121,7 @@ fn test_environment_store(
 fn test_mcp_server_store() -> (tempfile::TempDir, McpServerStore) {
     let temp = tempfile::tempdir().expect("MCP server store tempdir should be created");
     let db_path = temp.path().join("fabro.sqlite3");
-    let pool = std::thread::spawn(move || {
+    let db = std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -134,14 +134,14 @@ fn test_mcp_server_store() -> (tempfile::TempDir, McpServerStore) {
                 .migrate()
                 .await
                 .expect("test MCP server database should migrate");
-            database.clone_pool()
+            database.sqly().clone()
         })
     })
     .join()
     .expect("MCP server store setup thread should not panic");
     let mcps_dir = temp.path().join("mcps");
     let store = load_store_blocking("MCP server store", move || async move {
-        McpServerStore::open(pool, mcps_dir)
+        McpServerStore::open(db, mcps_dir)
             .await
             .map_err(anyhow::Error::new)
     })
@@ -2177,6 +2177,43 @@ async fn create_secret_rejects_invalid_oauth_name() {
 
     let response = app.oneshot(req).await.unwrap();
     assert_status!(response, StatusCode::BAD_REQUEST).await;
+}
+
+#[tokio::test]
+async fn create_secret_rejects_nul_without_echoing_the_value() {
+    let state = test_app_state();
+    let app = crate::test_support::build_test_router(Arc::clone(&state));
+
+    let req = Request::builder()
+        .method("POST")
+        .uri(api("/secrets"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::to_string(&serde_json::json!({
+                "name": "/tmp/key.pem",
+                "value": "hunter2\u{0}",
+                "type": "file",
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+
+    let response = app.oneshot(req).await.unwrap();
+    let body = response_json!(response, StatusCode::BAD_REQUEST).await;
+    assert_eq!(
+        body["errors"][0]["detail"],
+        "value contains a NUL character"
+    );
+    assert!(!body.to_string().contains("hunter2"));
+    assert!(
+        state
+            .stores
+            .vault
+            .get("/tmp/key.pem")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -5248,7 +5285,7 @@ fn create_github_token_app_state_with_env_lookup_and_llm_catalog_settings(
         )
         .expect("test OpenAI credential should be writable");
     let database = test_database_for_vault_path(&vault_path).expect("test database should build");
-    let preloaded_vault = crate::test_support::test_secret_snapshot(database.clone_pool())
+    let preloaded_vault = crate::test_support::test_secret_snapshot(&database)
         .expect("test secret snapshot should build");
     let config = AppStateConfig {
         resolved_settings: resolved_runtime_settings_for_tests(
@@ -11112,7 +11149,7 @@ methods = ["dev-token"]
     let vault_path = test_secret_store_path();
     let server_env_path = vault_path.with_file_name("server.env");
     let database = test_database_for_vault_path(&vault_path).expect("test database should build");
-    let preloaded_vault = crate::test_support::test_secret_snapshot(database.clone_pool())
+    let preloaded_vault = crate::test_support::test_secret_snapshot(&database)
         .expect("test secret snapshot should build");
     let Err(err) = build_app_state(AppStateConfig {
         resolved_settings: resolved_runtime_settings_for_tests(

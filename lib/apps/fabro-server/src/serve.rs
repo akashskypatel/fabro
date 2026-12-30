@@ -97,12 +97,14 @@ fn spawn_shutdown_orchestrator(
     state: Arc<AppState>,
     #[cfg(windows)] stop: Option<fabro_proc::win32::ServerShutdown>,
 ) -> JoinHandle<()> {
+    let stopping = Arc::clone(&state);
     let signal = async move {
         shutdown_signal(
             #[cfg(windows)]
             stop,
         ).await;
         set_server_title(ServerTitlePhase::Stopping, None);
+        stopping.begin_shutdown().await;
     };
     let cleanup = async move {
         if let Err(err) = shutdown_active_workers(&state).await {
@@ -661,10 +663,10 @@ where
     std::fs::create_dir_all(&data_dir)
         .with_context(|| format!("creating data directory {}", data_dir.display()))?;
     let database = fabro_db::Database::open(&storage).await?;
-    fabro_vault::import_legacy_json_once(database.pool(), &vault_path)
+    fabro_vault::import_legacy_json_once(database.sqly(), &vault_path)
         .await
         .with_context(|| format!("importing legacy secrets file {}", vault_path.display()))?;
-    let secret_store = fabro_vault::SecretStore::new(database.clone_pool());
+    let secret_store = fabro_vault::SecretStore::new(database.sqly().clone());
     let startup_vault = secret_store
         .snapshot()
         .await
@@ -688,7 +690,7 @@ where
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join("environments");
-    fabro_environment::import_legacy_directory_once(database.pool(), &legacy_environment_dir)
+    fabro_environment::import_legacy_directory_once(database.sqly(), &legacy_environment_dir)
         .await
         .with_context(|| {
             format!(
@@ -697,7 +699,7 @@ where
             )
         })?;
     let legacy_automation_dir = server::automation_dir_for_active_config(&active_config_path);
-    fabro_automation::import_legacy_directory_once(database.pool(), &legacy_automation_dir)
+    fabro_automation::import_legacy_directory_once(database.sqly(), &legacy_automation_dir)
         .await
         .with_context(|| {
             format!(
@@ -727,7 +729,7 @@ where
         false
     };
     let store = Arc::new(fabro_store::Database::new(
-        Arc::new(fabro_store::BlobStore::new(database.clone_pool())),
+        Arc::new(fabro_store::BlobStore::new(database.sqly().clone())),
         Arc::new(fabro_store::RunSummaryStore::new(database.sqly().clone())),
     ));
     let (artifact_object_store, artifact_prefix) = build_artifact_object_store_with_server_secrets(

@@ -1258,13 +1258,36 @@ async fn a_control_the_worker_never_answers_is_pending() {
     server.shutdown();
 }
 
-/// A run paused with its next stage held at admission, whose server and
-/// worker then die, resumes paused: the resumed worker reports the pause
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_paused_before_a_crash_resumes_paused() {
+    restart_paused_run(PausedStop::Crash).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_paused_before_graceful_shutdown_resumes_paused() {
+    restart_paused_run(PausedStop::Graceful).await;
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_run_recovers_a_surviving_worker_after_server_crash() {
+    restart_paused_run(PausedStop::ServerOnly).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PausedStop {
+    Crash,
+    Graceful,
+    #[cfg(windows)]
+    ServerOnly,
+}
+
+/// A run paused with its next stage held at admission resumes paused
+/// after restart. The resumed worker reports the pause
 /// again, admits nothing until the unpause, then finishes the run. (A
 /// stage that was mid-flight at the crash is re-dispatched on resume
 /// without a new admission: a pause holds admission, never running work.)
-#[tokio::test(flavor = "multi_thread")]
-async fn a_run_paused_before_a_crash_resumes_paused() {
+async fn restart_paused_run(stop: PausedStop) {
     let context = test_context!();
     let mut server = RunningServer::start().await;
     #[cfg(unix)]
@@ -1299,21 +1322,23 @@ async fn a_run_paused_before_a_crash_resumes_paused() {
     assert!(!marker.exists(), "b started while the run was paused");
     #[cfg(windows)]
     assert_native_stage_count(&server, &run_id, API_PAUSE_STEP_COUNT).await;
-    eprintln!("run {run_id} is paused with b held at admission; crashing");
+    eprintln!("run {run_id} is paused with b held at admission; stopping server");
 
-    server.kill();
-    #[cfg(unix)]
-    {
-        fabro_proc::sigkill_process_group(worker);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while fabro_proc::process_running(worker) {
-            assert!(Instant::now() < deadline, "the worker did not die");
-            std::thread::sleep(POLL);
-        }
+    match stop {
+        PausedStop::Crash => super::petri::crash(&mut server, worker, None),
+        PausedStop::Graceful => server.stop(),
+        #[cfg(windows)]
+        PausedStop::ServerOnly => server.kill(),
     }
     #[cfg(windows)]
-    assert!(fabro_proc::process_exists(worker), "recovery has a live former worker to stop");
-
+    let should_survive = stop == PausedStop::ServerOnly;
+    #[cfg(not(windows))]
+    let should_survive = false;
+    assert_eq!(
+        fabro_proc::process_running_strict(worker),
+        should_survive,
+        "only a server-only crash should leave a worker for recovery"
+    );
     server.launch().await;
     eprintln!("server restarted");
     #[cfg(unix)]
