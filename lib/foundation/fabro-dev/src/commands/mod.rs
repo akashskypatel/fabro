@@ -159,14 +159,19 @@ pub(crate) fn capture_command(cwd: &Path, planned: &PlannedCommand) -> Result<Ou
 
 #[cfg(windows)]
 fn guarded_program(cwd: &Path, planned: &PlannedCommand) -> Result<String> {
-    let child_has_wsl_markers = effective_child_env_value(planned, "WSL_DISTRO_NAME").is_some()
-        || effective_child_env_value(planned, "WSL_INTEROP").is_some();
     let windows_dir = std::env::var_os("WINDIR")
         .or_else(|| std::env::var_os("SystemRoot"))
         .map(PathBuf::from)
         .unwrap_or_default();
+    guarded_program_in(cwd, planned, &windows_dir)
+}
+
+#[cfg(windows)]
+fn guarded_program_in(cwd: &Path, planned: &PlannedCommand, windows_dir: &Path) -> Result<String> {
+    let child_has_wsl_markers = effective_child_env_value(planned, "WSL_DISTRO_NAME").is_some()
+        || effective_child_env_value(planned, "WSL_INTEROP").is_some();
     if child_has_wsl_markers {
-        let decision = shell_guard::decide(None, true, &windows_dir, None);
+        let decision = shell_guard::decide(None, true, windows_dir, None);
         anyhow::bail!(
             "{}",
             decision
@@ -214,7 +219,7 @@ fn guarded_program(cwd: &Path, planned: &PlannedCommand) -> Result<String> {
         );
     }
 
-    let decision = shell_guard::decide(Some(&resolved_final), false, &windows_dir, None);
+    let decision = shell_guard::decide(Some(&resolved_final), false, windows_dir, None);
     if let Some(message) = decision.refusal_message() {
         anyhow::bail!("{message}");
     }
@@ -354,6 +359,32 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("bash.exe"), "{message}");
         assert!(message.contains("not enabled"), "{message}");
+        assert!(message.contains("sandbox.host.posix_shell"), "{message}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn command_builder_names_the_resolved_system32_launcher_without_spawning_it() {
+        let root = tempfile::tempdir().expect("create synthetic Windows directory");
+        let system = root.path().join("System32");
+        std::fs::create_dir(&system).expect("create System32");
+        let launcher = system.join("bash.exe");
+        std::fs::File::create(&launcher).expect("create inert launcher");
+        let resolved = launcher.canonicalize().expect("resolve inert launcher");
+        let planned = PlannedCommand::new(system.join("bash").to_string_lossy())
+            .env("PATHEXT", ".EXE")
+            .env_remove("PATH")
+            .env_remove("WSL_DISTRO_NAME")
+            .env_remove("WSL_INTEROP");
+        let error = super::guarded_program_in(root.path(), &planned, root.path())
+            .expect_err("the command builder must reject the resolved launcher");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "refusing to run `{}` because the command would silently enter WSL; use a native Windows executable instead",
+                resolved.display()
+            )
+        );
     }
 
     #[cfg(windows)]
