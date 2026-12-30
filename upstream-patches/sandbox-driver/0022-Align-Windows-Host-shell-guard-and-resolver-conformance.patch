@@ -1,0 +1,201 @@
+From a52dbe58ed5fe8b99aeffb648ae16963a3143836 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Tue, 29 Dec 2026 21:39:38 -0800
+Subject: [PATCH] Refuse WSL child markers before dispatch and verify Windows
+ shell resolution
+
+---
+ crates/sandbox-driver-host/src/shell_guard.rs | 121 +++++++++++++-----
+ 1 file changed, 92 insertions(+), 29 deletions(-)
+
+diff --git a/crates/sandbox-driver-host/src/shell_guard.rs b/crates/sandbox-driver-host/src/shell_guard.rs
+index f76489e..3ad6de2 100644
+--- a/crates/sandbox-driver-host/src/shell_guard.rs
++++ b/crates/sandbox-driver-host/src/shell_guard.rs
+@@ -48,6 +48,8 @@ pub(crate) enum ShellDecision {
+     Allow,
+     /// Resolves to the WSL launcher. Refuse.
+     Wsl { resolved: PathBuf },
++    /// An explicit child environment marker rules out native execution.
++    WslEnvironment,
+     /// A user-installed POSIX shell. Refuse unless the caller opted in.
+     UserInstalled { resolved: PathBuf },
+     /// The caller opted in, but the resolved path does not match the
+@@ -72,6 +74,9 @@ pub(crate) fn decide(
+     opt_in: Option<&Path>,
+     child_env: &BTreeMap<String, String>,
+ ) -> Result<ShellDecision> {
++    if has_wsl_marker(child_env) {
++        return Ok(ShellDecision::WslEnvironment);
++    }
+     let name = program_name(program);
+     if !is_shell_name(&name) && !is_wsl_name(&name) {
+         return Ok(ShellDecision::Allow);
+@@ -97,13 +102,13 @@ pub(crate) fn decide(
+     };
+     let resolved = final_path(&on_path);
+ 
+-    // Case 1 signals, checked BEFORE the opt-in branch so silent WSL
+-    // delegation is never opt-in-able: child-env WSL markers, or a final path
+-    // under the OS's Windows-directory views.
+-    if has_wsl_marker(child_env) {
+-        return Ok(ShellDecision::Wsl { resolved });
+-    }
+-    if is_wsl_launcher(&resolved) {
++    let windows = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
++    classify_shell(resolved, opt_in, &windows.to_string_lossy())
++}
++
++#[cfg(windows)]
++fn classify_shell(resolved: PathBuf, opt_in: Option<&Path>, windows: &str) -> Result<ShellDecision> {
++    if is_wsl_launcher_path(&resolved.to_string_lossy(), windows) {
+         return Ok(ShellDecision::Wsl { resolved });
+     }
+ 
+@@ -139,18 +144,21 @@ pub(crate) fn decide(
+ /// alternative. Both branches report the resolved executable path.
+ pub(crate) fn refusal(decision: &ShellDecision) -> Error {
+     match decision {
++        ShellDecision::WslEnvironment => Error::invalid_spec(
++            "program",
++            "refusing to run the command because its child environment contains WSL markers; use a native Windows environment instead",
++        ),
+         ShellDecision::Wsl { resolved } => Error::invalid_spec(
+             "program",
+             format!(
+-                "{} would silently enter WSL; the command was not run. Install a native toolchain or set {} to a user-installed POSIX shell.",
+-                resolved.display(),
+-                POSIX_SHELL_CONFIG_KEY
++                "refusing to run `{}` because the command would silently enter WSL; use a native Windows executable instead",
++                resolved.display()
+             ),
+         ),
+         ShellDecision::UserInstalled { resolved } => Error::invalid_spec(
+             "program",
+             format!(
+-                "found the POSIX shell {} but it is not enabled; set {} to its path to use it. The command was not run.",
++                "refusing to run POSIX shell `{}` because user-installed host shells are not enabled ({}); use a native Windows command",
+                 resolved.display(),
+                 POSIX_SHELL_CONFIG_KEY
+             ),
+@@ -284,7 +292,7 @@ fn paths_equal(a: &Path, b: &Path) -> bool {
+ /// against ordinary Windows paths.
+ #[cfg(windows)]
+ fn strip_verbatim_prefix(path: &str) -> String {
+-    let lower = path.to_lowercase();
++    let lower = path.replace('/', "\\").to_lowercase();
+     if let Some(rest) = lower.strip_prefix("\\\\?\\unc\\") {
+         return format!("\\\\{}", rest);
+     }
+@@ -300,14 +308,6 @@ fn final_path(path: &Path) -> PathBuf {
+     crate::win32::final_path(path)
+ }
+ 
+-/// True when the final path is the WSL launcher: under one of the OS's
+-/// Windows-directory views or `wsl.exe`.
+-#[cfg(windows)]
+-fn is_wsl_launcher(final_path: &Path) -> bool {
+-    let windir = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
+-    is_wsl_launcher_path(&final_path.to_string_lossy(), &windir.to_string_lossy())
+-}
+-
+ /// Classify a final resolved path as the WSL launcher. Pure so tests run over
+ /// fixture strings without depending on the machine's `WINDIR`.
+ ///
+@@ -320,15 +320,17 @@ fn is_wsl_launcher_path(final_path: &str, windir: &str) -> bool {
+     if file_name_lower(final_path) == "wsl.exe" {
+         return true;
+     }
+-    let stripped = strip_verbatim_prefix(final_path);
+-    let windir_lower = windir.to_lowercase().trim_end_matches('\\').to_string();
+-    for view in ["system32", "syswow64", "sysnative"] {
+-        let prefix = format!("{}\\{}", windir_lower, view);
+-        if stripped.starts_with(&prefix) {
+-            return true;
+-        }
++    if !is_shell_name(&file_name_lower(final_path)) {
++        return false;
+     }
+-    false
++    let Some(parent) = Path::new(final_path).parent() else {
++        return false;
++    };
++    let parent = strip_verbatim_prefix(&parent.to_string_lossy());
++    ["System32", "Sysnative", "SysWOW64"].iter().any(|view| {
++        parent == strip_verbatim_prefix(&Path::new(windir).join(view).to_string_lossy())
++    })
++
+ }
+ 
+ #[cfg(windows)]
+@@ -466,4 +468,65 @@ mod tests {
+             );
+         }
+     }
+-}
+\ No newline at end of file
++
++    #[test]
++    fn host_resolver_conformance_table() {
++        let root = std::env::temp_dir().join(format!("guard-{}-{}", std::process::id(),
++            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
++        std::fs::create_dir(&root).unwrap();
++        let windows = root.join("WINDOWS");
++        let system = windows.join("System32");
++        let git = root.join("Program Files/Git/bin/bash.exe");
++        let tool = root.join("temp-tool.exe");
++        let directory = root.join("directory.exe");
++        std::fs::create_dir_all(&system).unwrap();
++        std::fs::create_dir_all(git.parent().unwrap()).unwrap();
++        std::fs::create_dir(&directory).unwrap();
++        for file in [system.join("bash.exe"), system.join("cmd.exe"), git.clone(), tool.clone()] {
++            std::fs::write(file, []).unwrap();
++        }
++        let cmd = system.join("cmd.exe").canonicalize().unwrap();
++        assert!(cmd.to_string_lossy().starts_with(r"\\?\"));
++        let forward = system.join("bash").to_string_lossy().replace('\\', "/");
++        let rows = [
++            (PathBuf::from("bash"), "wsl"),
++            (PathBuf::from(forward), "wsl"),
++            (system.join("bash"), "wsl"),
++            (cmd.clone(), "native"),
++            (tool.with_extension(""), "native"),
++            (directory, "missing"),
++            (git.clone(), "user"),
++            (cmd, "markers"),
++        ];
++        assert_eq!(rows.len(), 8);
++        for (program, expected) in rows {
++            let text = program.to_str().unwrap();
++            let result = if text == "bash" {
++                resolve_in_dirs(text, std::slice::from_ref(&system), &[".exe".into()])
++            } else {
++                resolve_on_path(text)
++            };
++            if expected == "missing" {
++                assert!(result.is_none());
++                continue;
++            }
++            let path = final_path(&result.expect("fixture resolves"));
++            let classify = |pin| classify_shell(path.clone(), pin, windows.to_str().unwrap()).unwrap();
++            match expected {
++                "wsl" => assert!(matches!(classify(Some(&path)), ShellDecision::Wsl { .. })),
++                "native" => assert_eq!(decide(text, None, &BTreeMap::new()).unwrap(), ShellDecision::Allow),
++                "user" => {
++                    assert!(matches!(classify(None), ShellDecision::UserInstalled { .. }));
++                    assert_eq!(classify(Some(&git)), ShellDecision::Allow);
++                    assert!(matches!(classify(Some(&tool)), ShellDecision::OptInMismatch { .. }));
++                }
++                "markers" => for key in ["WSL_DISTRO_NAME", "WSL_INTEROP"] {
++                    let env = BTreeMap::from([(key.to_owned(), String::new())]);
++                    assert_eq!(decide(text, None, &env).unwrap(), ShellDecision::WslEnvironment);
++                },
++                _ => unreachable!(),
++            }
++        }
++        std::fs::remove_dir_all(root).unwrap();
++    }
++}
+-- 
+2.56.1.windows.2
+
