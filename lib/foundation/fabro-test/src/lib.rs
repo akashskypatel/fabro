@@ -908,7 +908,7 @@ fn seed_storage_environments(storage_dir: &Path) {
             .block_on(
                 async move { fabro_install::seed_environments_in_storage(&storage_dir).await },
             )
-            .unwrap_or_else(|err| panic!("failed to seed {}: {err}", display_path.display()));
+            .unwrap_or_else(|err| panic!("failed to seed {}: {err:#}", display_path.display()));
     })
     .join()
     .expect("environment seed thread should not panic");

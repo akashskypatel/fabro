@@ -535,6 +535,25 @@ fn secure_storage_database(path: &Path) -> std::io::Result<()> {
     if !private_file::is_private_tree(directory)? {
         private_file::protect_private_tree(directory)?;
     }
+    // SQLite can delete a sidecar between the metadata and ACL calls.
+    // Windows can report access denied or sharing violation while a handle
+    // is pending deletion. Always recheck and propagate persistent errors.
+    for delay_ms in [5, 10, 20, 40, 80] {
+        match secure_sidecars(path) {
+            Err(error) if matches!(error.raw_os_error(), Some(5 | 32 | 303)) => {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            result => return result,
+        }
+    }
+    secure_sidecars(path)
+}
+
+#[cfg(windows)]
+fn secure_sidecars(path: &Path) -> std::io::Result<()> {
+    use fabro_util::private_file;
+    use std::io::ErrorKind;
+
     // Explicit ACLs on old sidecars can survive a change to parent inheritance.
     for suffix in ["-wal", "-shm", "-journal", ".pre-migration.bak"] {
         let file = append_to_path(path, suffix);

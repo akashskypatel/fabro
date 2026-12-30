@@ -1946,10 +1946,11 @@ diff --git a/src/live.rs b/src/live.rs
         assert_eq!(commits[1].body.as_deref(), Some("Longer body."));
         assert!(commits[1].trailers.is_empty());
         let command = &sandbox.driver().scripted_exec().commands()[0];
-        assert!(
-            command.contains("'--first-parent'") && command.contains("'--max-count=50'"),
-            "{command}"
-        );
+        let args: Vec<_> = command.split_ascii_whitespace().collect();
+        for flag in ["--first-parent", "--max-count=50"] {
+            let expected = if cfg!(windows) { flag.to_owned() } else { format!("'{flag}'") };
+            assert!(args.contains(&expected.as_str()), "{command}");
+        }
     }
 
     #[tokio::test]

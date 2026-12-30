@@ -325,3 +325,37 @@ async fn managed_storage_protects_existing_directory_and_recreated_sidecars() ->
     }
     Ok(())
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn concurrent_managed_reopens_preserve_private_sidecars() -> anyhow::Result<()> {
+    use fabro_util::private_file;
+
+    let root = tempfile::tempdir()?;
+    let storage = fabro_config::Storage::new(root.path());
+    let path = storage.sqlite_path();
+    let db = fabro_db::Database::open(&storage).await?;
+    db.pool().close().await;
+    drop(db);
+
+    // Overlap last-connection cleanup with another opener checking the DACL.
+    let reopen = || async {
+        for _ in 0..8 {
+            let db = fabro_db::Database::open(&storage).await?;
+            db.health_check().await?;
+            db.pool().close().await;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::try_join!(reopen(), reopen(), reopen())?;
+
+    let db = fabro_db::Database::open(&storage).await?;
+    db.health_check().await?;
+    assert!(private_file::is_private(&path)?);
+    for suffix in ["-wal", "-shm"] {
+        let file = fabro_db::append_to_path(&path, suffix);
+        assert!(private_file::is_private_child(&file)? || private_file::is_private(&file)?);
+    }
+    db.pool().close().await;
+    Ok(())
+}

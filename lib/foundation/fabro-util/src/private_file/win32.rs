@@ -37,7 +37,7 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateDirectoryW, CreateFileW, DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_RENAME_INFO, FileDispositionInfo, FileRenameInfo,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_RENAME_INFO, FILE_SHARE_READ, FileDispositionInfo, FileRenameInfo,
     READ_CONTROL, SetFileInformationByHandle, WRITE_DAC,
 };
 use windows_sys::Win32::System::SystemServices::{
@@ -327,7 +327,10 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         rand::rng().random::<u64>()
     ));
     with_user_sid(|user| {
-        let mut file = create_private(&temp_path, user)?;
+        // The new name becomes visible before this handle closes. Permit
+        // readers of the published record in that interval, but keep
+        // write and delete sharing disabled.
+        let mut file = create_private(&temp_path, user, FILE_SHARE_READ)?;
         let result = (|| {
             // Some filesystems can ignore creation ACLs. Check before writing any secrets.
             require_private(&file, user)?;
@@ -456,12 +459,12 @@ pub fn create_private_file(path: &Path) -> io::Result<()> {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "NUL in file path"));
     }
     with_user_sid(|user| {
-        let file = create_private(path, user)?;
+        let file = create_private(path, user, 0)?;
         require_private(&file, user)
     })
 }
 
-fn create_private(path: &Path, user: PSID) -> io::Result<File> {
+fn create_private(path: &Path, user: PSID, share: u32) -> io::Result<File> {
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     // SAFETY: the path is NUL-terminated and the descriptor stays live. On
     // success the newly created handle is transferred to File exactly once.
@@ -469,7 +472,7 @@ fn create_private(path: &Path, user: PSID) -> io::Result<File> {
         let handle = CreateFileW(
             wide.as_ptr(),
             GENERIC_WRITE | READ_CONTROL | DELETE,
-            0,
+            share,
             attributes,
             CREATE_NEW,
             FILE_ATTRIBUTE_NORMAL,
@@ -533,4 +536,25 @@ fn check_error(code: u32) -> io::Result<()> {
 
 fn structure_size<T>() -> u32 {
     u32::try_from(size_of::<T>()).expect("Win32 ABI structures fit in a DWORD")
+}
+
+#[cfg(test)]
+#[test]
+fn published_record_is_readable_before_the_writer_closes() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let destination = root.join("server.json");
+    with_user_sid(|user| {
+        let mut writer = create_private(&root.join("staging"), user, FILE_SHARE_READ)?;
+        require_private(&writer, user)?;
+        writer.write_all(b"complete record")?;
+        writer.sync_all()?;
+        rename(&writer, &destination)?;
+        assert_eq!(fs::read(&destination)?, b"complete record");
+        assert_eq!(read(&destination)?, b"complete record");
+        assert!(OpenOptions::new().write(true).open(&destination).is_err());
+        assert!(fs::remove_file(&destination).is_err());
+        drop(writer);
+        fs::remove_file(&destination)
+    })
 }

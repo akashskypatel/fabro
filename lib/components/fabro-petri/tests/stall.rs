@@ -22,6 +22,10 @@ use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 const QUIET: &str = r#"work [shape=parallelogram, script="sleep 3; echo done", timeout="10s"] start -> work -> exit"#;
+// A cold PowerShell process may take over a second to emit its first tick.
+// Both active fixtures emit for three seconds, longer than either budget.
+// Quiet fixtures still have to trip the one-second watchdog.
+const ACTIVE_BUDGET: &str = if cfg!(windows) { "2s" } else { "1s" };
 const ACTIVE: &str = r#"work [shape=parallelogram, script="for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do echo tick; sleep 0.2; done", timeout="10s"] start -> work -> exit"#;
 
 fn request(
@@ -145,7 +149,7 @@ async fn zero_disables_the_watchdog() {
 
 #[tokio::test]
 async fn command_output_refreshes_the_budget() {
-    case(ACTIVE, "1s", RuntimeSpec::default(), RunStatus::Success).await;
+    case(ACTIVE, ACTIVE_BUDGET, RuntimeSpec::default(), RunStatus::Success).await;
 }
 
 fn parallel(active: bool) -> String {
@@ -169,7 +173,7 @@ fn parallel(active: bool) -> String {
 async fn one_active_child_keeps_the_whole_parallel_run_alive() {
     case(
         &parallel(true),
-        "1s",
+        ACTIVE_BUDGET,
         RuntimeSpec::default(),
         RunStatus::Success,
     )
