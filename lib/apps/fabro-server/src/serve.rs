@@ -1401,7 +1401,10 @@ mod tests {
         else {
             panic!("artifacts store should stay local");
         };
-        assert_eq!(root, "/srv/fabro-storage/objects/artifacts");
+        assert_eq!(
+            Path::new(root),
+            Path::new("/srv/fabro-storage").join("objects").join("artifacts")
+        );
     }
 
     #[test]
@@ -1428,7 +1431,11 @@ root = "/srv/from-disk/objects"
             assert_eq!(
                 resolved.server.artifacts.store,
                 fabro_types::settings::ObjectStoreSettings::Local {
-                    root: format!("{storage_root}/objects/artifacts"),
+                    root: Path::new(storage_root)
+                        .join("objects")
+                        .join("artifacts")
+                        .to_string_lossy()
+                        .into_owned(),
                 }
             );
             // Startup and config reload can apply the same override again.

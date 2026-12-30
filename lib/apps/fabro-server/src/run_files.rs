@@ -2936,18 +2936,32 @@ rename to .env.production
     /// A sandbox for the two-phase tests: it answers `cat-file --batch-check`
     /// and `cat-file --batch` differently and fails any other command, since
     /// `fetch_blob_table` runs nothing else.
-    fn blob_sandbox(batch_check_result: ExecResult, batch_result: ExecResult) -> MockSandbox {
+    fn blob_sandbox(
+        batch_check_result: ExecResult,
+        batch_result: ExecResult,
+        shas: &[String],
+        content_shas: Vec<String>,
+    ) -> MockSandbox {
+        let metadata_input = format!("{}\n", shas.join("\n"));
+        let content_input = format!("{}\n", content_shas.join("\n"));
         let sandbox = MockSandbox {
             exec_error: Some("unexpected command".into()),
             ..MockSandbox::default()
         };
-        sandbox.respond_with(move |command| {
-            if command.contains("cat-file --batch-check") {
-                Some(batch_check_result.clone())
-            } else if command.contains("cat-file --batch") {
-                Some(batch_result.clone())
-            } else {
-                None
+        sandbox.driver().scripted_exec().respond_with(move |spec| {
+            if spec.program != "git" {
+                return None;
+            }
+            match spec.args.as_slice() {
+                [.., verb, mode] if verb == "cat-file" && mode == "--batch-check" => {
+                    assert_eq!(spec.stdin.as_deref(), Some(metadata_input.as_bytes()));
+                    Some(batch_check_result.clone())
+                }
+                [.., verb, mode] if verb == "cat-file" && mode == "--batch" => {
+                    assert_eq!(spec.stdin.as_deref(), Some(content_input.as_bytes()));
+                    Some(batch_result.clone())
+                }
+                _ => None,
             }
         });
         sandbox
@@ -2991,7 +3005,12 @@ rename to .env.production
         // Permanent error.
         let batch_stdout = format!("{} blob 999999\n<no content>\n", shas[1]);
 
-        let sandbox = blob_sandbox(ok_exec(&batch_check_stdout), ok_exec(&batch_stdout));
+        let sandbox = blob_sandbox(
+            ok_exec(&batch_check_stdout),
+            ok_exec(&batch_stdout),
+            &shas,
+            shas[1..].to_vec(),
+        );
 
         let table = fetch_blob_table(&checkout(&sandbox), &shas)
             .await
@@ -3030,6 +3049,8 @@ rename to .env.production
         let sandbox = blob_sandbox(
             fail_exec("phase 1 should not have been called"),
             ok_exec(&batch_stdout),
+            &shas,
+            shas.clone(),
         );
 
         let table = fetch_blob_table(&checkout(&sandbox), &shas)
