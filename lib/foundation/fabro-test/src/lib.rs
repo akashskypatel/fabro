@@ -91,6 +91,7 @@ static INSTA_FILTERS: &[(&str, &str)] = &[
     // A local sandbox's registry-minted id (a creation time, a process id
     // and a counter), for a directory too long for a path-derived id.
     (r"host-g[0-9a-f]+-\d+-\d+", "host-g[ID]"),
+    (r"\[HOME_DIR\]\\", "[HOME_DIR]/"),
     (r"\\([\w\d])", "/$1"),
 ];
 
@@ -254,7 +255,7 @@ fn isolated_env_with_lookup(
     env.insert(EnvVars::NO_COLOR.to_string(), "1".to_string());
     env.insert(EnvVars::HOME.to_string(), home_dir.display().to_string());
     #[cfg(windows)]
-    for key in ["TMP", "TEMP"] {
+    for key in ["TMP", "TEMP", "USERPROFILE"] {
         env.insert(key.to_owned(), home_dir.display().to_string());
     }
     env.insert(
@@ -313,7 +314,9 @@ fn apply_test_isolation_with_lookup(
     cmd.env(EnvVars::NO_COLOR, "1");
     cmd.env(EnvVars::HOME, home_dir);
     #[cfg(windows)]
-    cmd.env("TMP", home_dir).env("TEMP", home_dir);
+    cmd.env("TMP", home_dir)
+        .env("TEMP", home_dir)
+        .env("USERPROFILE", home_dir);
     cmd.env(EnvVars::FABRO_NO_UPGRADE_CHECK, "true")
         .env(EnvVars::FABRO_HTTP_PROXY_POLICY, "disabled")
         .env(EnvVars::FABRO_TELEMETRY, "off")

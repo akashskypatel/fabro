@@ -70,6 +70,12 @@ fn config_settings(args: &McpConfigArgs) -> fabro_mcp_server::McpConfigSettings 
 }
 
 fn home_dir() -> Result<std::path::PathBuf> {
+    // `dirs::home_dir` reads USERPROFILE on Windows and ignores HOME, so an
+    // isolated HOME would otherwise write MCP config into the real user profile.
+    #[cfg(windows)]
+    if let Some(home) = std::env::var_os("HOME") {
+        return Ok(std::path::PathBuf::from(home));
+    }
     dirs::home_dir().context("failed to resolve home directory for MCP config")
 }
 
