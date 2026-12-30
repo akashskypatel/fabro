@@ -315,6 +315,10 @@ async fn hook_agent_with_tool_use() {
     let mut context = test_context!();
     let marker = context.temp_dir.join("hook_check.txt");
     std::fs::write(&marker, "READY").unwrap();
+    let prompt = toml::Value::String(format!(
+        r#"Read the file at {} using the read_file tool. If it contains 'READY', respond with {{"ok": true}}. Otherwise respond with {{"ok": false, "reason": "not ready"}}."#,
+        marker.display()
+    ));
     let workflow = write_hooked_workflow(
         &context,
         "hook_agent_tools",
@@ -328,12 +332,11 @@ async fn hook_agent_with_tool_use() {
 [[run.hooks]]
 name = "agent-tools"
 event = "run_start"
-prompt = "Read the file at {path} using the read_file tool. If it contains 'READY', respond with {{\"ok\": true}}. Otherwise respond with {{\"ok\": false, \"reason\": \"not ready\"}}."
+prompt = {prompt}
 model = "{model}"
 max_tool_rounds = 5
 agent = "enabled"
 "#,
-            path = marker.display(),
             model = hook_model()
         ),
     );
