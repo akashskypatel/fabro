@@ -1,0 +1,490 @@
+From 3ca3df72237107e44723e66d4530299793a76692 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Tue, 29 Dec 2026 16:54:12 -0800
+Subject: [PATCH] Add explicit PowerShell command stages for Windows Host
+
+---
+ crates/attractor/frontend/Cargo.toml          |   1 +
+ crates/attractor/frontend/src/lower/nodes.rs  |   8 +-
+ crates/attractor/frontend/src/template.rs     | 111 ++++++++++++-
+ crates/attractor/steps/Cargo.toml             |   4 +
+ crates/attractor/steps/src/command.rs         |  61 +++++--
+ crates/attractor/steps/src/command/windows.rs | 150 ++++++++++++++++++
+ 6 files changed, 307 insertions(+), 28 deletions(-)
+ create mode 100644 crates/attractor/steps/src/command/windows.rs
+
+diff --git a/crates/attractor/frontend/Cargo.toml b/crates/attractor/frontend/Cargo.toml
+index 37c2d05f..dbb83969 100644
+--- a/crates/attractor/frontend/Cargo.toml
++++ b/crates/attractor/frontend/Cargo.toml
+@@ -15,6 +15,7 @@ workspace = true
+ name = "frontend_attractor"
+ 
+ [dependencies]
++base64 = { workspace = true }
+ ir = { workspace = true }
+ frontend = { workspace = true }
+ minijinja = { workspace = true }
+diff --git a/crates/attractor/frontend/src/lower/nodes.rs b/crates/attractor/frontend/src/lower/nodes.rs
+index df28a7b8..f23338fa 100644
+--- a/crates/attractor/frontend/src/lower/nodes.rs
++++ b/crates/attractor/frontend/src/lower/nodes.rs
+@@ -579,17 +579,19 @@ impl Ctx<'_> {
+             .attrs
+             .text("language")
+             .unwrap_or_else(|| "shell".into());
+-        if language != "shell" && language != "python" {
++        if !matches!(language.as_str(), "shell" | "python" | "powershell") {
+             self.diags.error(
+                 "attractor.bad_language",
+                 node.attrs.span_of("language", &node.span),
+-                format!("`language` must be `shell` or `python`, not `{language}`"),
++                format!("`language` must be `shell`, `python`, or `powershell`, not `{language}`"),
+             );
+         }
+         config.insert("language".into(), Value::String(language.clone()));
+         match node.attrs.text("script") {
+             Some(script) if !script.trim().is_empty() => {
+-                lints::script_absolute_cd(node, &script, &mut self.diags);
++                if language != "powershell" {
++                    lints::script_absolute_cd(node, &script, &mut self.diags);
++                }
+                 let script = match template::render_script(&script, &language, &self.template) {
+                     Ok(script) => Some(script),
+                     Err(error) => {
+diff --git a/crates/attractor/frontend/src/template.rs b/crates/attractor/frontend/src/template.rs
+index e25c3e9f..eefb2f2c 100644
+--- a/crates/attractor/frontend/src/template.rs
++++ b/crates/attractor/frontend/src/template.rs
+@@ -10,6 +10,8 @@
+ use std::borrow::Cow;
+ use std::collections::BTreeMap;
+ 
++use base64::Engine as _;
++use base64::engine::general_purpose::STANDARD;
+ use frontend::{CompileInputs, FileSource};
+ use minijinja::{Environment, UndefinedBehavior};
+ use serde_json::Value;
+@@ -304,6 +306,9 @@ fn undefined_name(error: &minijinja::Error) -> Option<String> {
+ /// `{{ goal }}` token becomes one shell-quoted word (or, for Python, one
+ /// string literal). Anything else between braces stays literal.
+ pub fn render_script(script: &str, language: &str, ctx: &Context) -> Result<String, TemplateError> {
++    if language == "powershell" {
++        return render_powershell(script, ctx);
++    }
+     let mut out = String::with_capacity(script.len());
+     let mut rest = script;
+     while let Some(start) = rest.find("{{") {
+@@ -312,15 +317,8 @@ pub fn render_script(script: &str, language: &str, ctx: &Context) -> Result<Stri
+             return Ok(out);
+         };
+         let token = rest[start + 2..start + end].trim();
+-        let is_token = token
+-            .strip_prefix("inputs.")
+-            .or_else(|| token.strip_prefix("vars."))
+-            .is_some_and(|name| {
+-                !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+-            })
+-            || token == "goal";
+         out.push_str(&rest[..start]);
+-        if is_token {
++        if is_script_token(token) {
+             let text = ctx.token_text(token)?;
+             out.push_str(&quote(&text, language)?);
+         } else {
+@@ -332,6 +330,67 @@ pub fn render_script(script: &str, language: &str, ctx: &Context) -> Result<Stri
+     Ok(out)
+ }
+ 
++fn is_script_token(token: &str) -> bool {
++    token == "goal"
++        || token
++            .strip_prefix("inputs.")
++            .or_else(|| token.strip_prefix("vars."))
++            .is_some_and(|name| {
++                !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_')
++            })
++}
++
++fn render_powershell(script: &str, ctx: &Context) -> Result<String, TemplateError> {
++    // Only a leading assignment block is a supported interpolation context.
++    // Once arbitrary PowerShell begins, a token might be in a quoted string,
++    // a comment, a here-string, or a continued command. Never substitute it.
++    let mut in_header = true;
++    let mut out = String::with_capacity(script.len());
++    for line in script.split_inclusive('\n') {
++        let Some((before, value)) = line.split_once("{{") else {
++            in_header &= line.trim().is_empty();
++            out.push_str(line);
++            continue;
++        };
++        let token = value.split_once("}}").map(|(token, _)| token.trim());
++        let assignment = before.trim().strip_suffix('=').map(str::trim_end);
++        if let Some(token) = token.filter(|token| is_script_token(token))
++            && in_header
++            && value.trim_end().strip_suffix("}}").is_some_and(|body| body.trim() == token)
++            && assignment.is_some_and(simple_powershell_variable)
++        {
++            let encoded = STANDARD.encode(ctx.token_text(token)?.as_bytes());
++            out.push_str(before);
++            out.push_str(&format!("([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}')))"));
++            if line.ends_with('\n') {
++                out.push('\n');
++            }
++        } else {
++            if line.match_indices("{{").any(|(offset, _)| {
++                line[offset + 2..]
++                    .split_once("}}")
++                    .is_some_and(|(token, _)| is_script_token(token.trim()))
++            }) {
++                return Err(TemplateError::Syntax(
++                    "PowerShell template values require leading assignments such as `$name = {{ inputs.name }}`".into(),
++                ));
++            }
++            in_header = false;
++            out.push_str(line);
++        }
++    }
++    Ok(out)
++}
++
++fn simple_powershell_variable(assignment: &str) -> bool {
++    let Some(name) = assignment.strip_prefix('$') else {
++        return false;
++    };
++    let mut chars = name.chars();
++    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
++        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
++}
++
+ fn quote(text: &str, language: &str) -> Result<String, TemplateError> {
+     if language == "python" {
+         return serde_json::to_string(text)
+@@ -407,4 +466,40 @@ mod tests {
+                 .is_unbound()
+         );
+     }
++
++    #[test]
++    fn powershell_assignments_encode_hostile_literal_values() {
++        let mut ctx = ctx();
++        let value = "quote ' and \" and $dollar ` and ; | & < >\r\n日本語 😀";
++        ctx.default_input("msg", json!(value));
++        let rendered = render_script("$value = {{ inputs.msg }}\nWrite-Output $value", "powershell", &ctx)
++            .expect("renders");
++        let encoded = rendered
++            .strip_prefix("$value = ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('")
++            .and_then(|rest| rest.split_once("'))"))
++            .map(|(encoded, _)| encoded)
++            .expect("leading assignment should render one Base64 expression");
++        let decoded = STANDARD.decode(encoded).expect("valid Base64");
++        assert_eq!(decoded, value.as_bytes());
++        assert!(rendered.ends_with("\nWrite-Output $value"));
++    }
++
++    #[test]
++    fn powershell_rejects_tokens_outside_leading_assignments() {
++        let mut ctx = ctx();
++        ctx.default_input("msg", json!("hello"));
++        for script in [
++            "Write-Output {{ inputs.msg }}",
++            "$x = 1\nWrite-Output {{ inputs.msg }}",
++            "$x = {{ inputs.msg }} ; Write-Output $x",
++            "$x = {{ inputs.missing }}",
++        ] {
++            let error = render_script(script, "powershell", &ctx)
++                .expect_err("unsupported or unbound interpolation must fail");
++            assert!(
++                matches!(error, TemplateError::Syntax(_) | TemplateError::Unbound { .. }),
++                "{script}: {error}"
++            );
++        }
++    }
+ }
+diff --git a/crates/attractor/steps/Cargo.toml b/crates/attractor/steps/Cargo.toml
+index d56c4ece..428eacf5 100644
+--- a/crates/attractor/steps/Cargo.toml
++++ b/crates/attractor/steps/Cargo.toml
+@@ -42,6 +42,10 @@ thiserror = { workspace = true }
+ tokio = { workspace = true }
+ tracing = { workspace = true }
+ 
++[target.'cfg(windows)'.dependencies]
++base64 = { workspace = true }
++windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] }
++
+ [dev-dependencies]
+ pebble-coding-agent = { workspace = true, features = ["test-util"] }
+ # The fallback unit tests resolve chains against a catalog whose providers use
+diff --git a/crates/attractor/steps/src/command.rs b/crates/attractor/steps/src/command.rs
+index bfc2eb02..9f535d93 100644
+--- a/crates/attractor/steps/src/command.rs
++++ b/crates/attractor/steps/src/command.rs
+@@ -25,6 +25,9 @@ use crate::blobs::{self, OutputStore};
+ use crate::directive;
+ use crate::outcome::{ExplicitRoutes, Stage};
+ 
++#[cfg(windows)]
++mod windows;
++
+ /// The step kind id.
+ pub const KIND: StepKindId = COMMAND_KIND;
+ 
+@@ -237,15 +240,29 @@ impl OutputTail {
+     }
+ }
+ 
++fn command_line(language: &str, script: &str, host: bool) -> Result<(String, Vec<String>), StepFailure> {
++    let failure = |message: &str| StepFailure { class: SPAWN_CLASS, message: message.to_owned() };
++    match language {
++        "python" => Ok(("python3".into(), vec!["-c".into(), script.into()])),
++        "shell" => Ok(("bash".into(), vec![
++            "-c".to_string(),
++            format!("exec 2>&1\n{script}"),
++        ])),
++        #[cfg(windows)]
++        "powershell" if host => windows::powershell(script).map_err(failure),
++        "powershell" => Err(failure(if host {
++            "PowerShell command stages require a Windows Host"
++        } else {
++            "PowerShell command stages require a native Windows Host scope"
++        })),
++        _ => Err(failure("unsupported command language")),
++    }
++}
++
+ async fn execute(config: CommandConfig, mut ctx: StepCtx) -> Result<Outcome, StepFailure> {
+     let final_attempt = ctx.is_final_attempt();
+-    let (program, args) = match config.language.as_str() {
+-        "python" => ("python3", vec!["-c".to_string(), config.script.clone()]),
+-        _ => ("bash", vec![
+-            "-c".to_string(),
+-            format!("exec 2>&1\n{}", config.script),
+-        ]),
+-    };
++    let powershell = config.language == "powershell";
++    let (program, args) = command_line(&config.language, &config.script, ctx.env.shares_host_filesystem())?;
+     let store = ctx.capability::<OutputStore>();
+     let stdin_value = match &store {
+         Some(store) => blobs::hydrate(config.stdin.clone(), store.0.as_ref()).await,
+@@ -254,7 +271,7 @@ async fn execute(config: CommandConfig, mut ctx: StepCtx) -> Result<Outcome, Ste
+     let stdin = stdin_text(&stdin_value);
+     let env = resolve_env_refs(&config.env, ctx.secrets.as_ref())?;
+     let spec = ProcessSpec::new(
+-        program,
++        &program,
+         &args.iter().map(String::as_str).collect::<Vec<_>>(),
+     )
+     .with_env(env)
+@@ -271,7 +288,11 @@ async fn execute(config: CommandConfig, mut ctx: StepCtx) -> Result<Outcome, Ste
+     )));
+     let mut handle = ctx.env.spawn(spec).await.map_err(|e| StepFailure {
+         class:   SPAWN_CLASS,
+-        message: e.to_string(),
++        message: if powershell {
++            "could not start the Windows PowerShell command stage".into()
++        } else {
++            e.to_string()
++        },
+     })?;
+     if let (Some(bytes), Some(mut writer)) = (stdin, handle.stdin()) {
+         tokio::spawn(async move {
+@@ -330,12 +351,12 @@ async fn execute(config: CommandConfig, mut ctx: StepCtx) -> Result<Outcome, Ste
+         Ending::Natural(status) if status.timed_out => {
+             // Fabro's `Script timed out after {ms}ms`: a handler failure,
+             // classed as a timeout so the reference's transient rule applies.
+-            let mut reason = format!(
+-                "Script timed out after {}ms: {}",
+-                config.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS),
+-                config.script
+-            );
+-            append_tail(&mut reason, &output);
++            let mut reason = format!("Script timed out after {}ms", config.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS));
++            if !powershell {
++                reason.push_str(": ");
++                reason.push_str(&config.script);
++                append_tail(&mut reason, &output);
++            }
+             Stage::failed(reason, TIMEOUT_CLASS, config.on_failure)
+         }
+         Ending::Natural(status) => {
+@@ -353,7 +374,9 @@ async fn execute(config: CommandConfig, mut ctx: StepCtx) -> Result<Outcome, Ste
+                 }
+             };
+             let mut reason = reason;
+-            append_tail(&mut reason, &output);
++            if !powershell {
++                append_tail(&mut reason, &output);
++            }
+             Stage::failed(reason, class.as_str(), config.on_failure)
+         }
+         Ending::Signalled { .. } => {
+@@ -385,7 +408,11 @@ async fn execute(config: CommandConfig, mut ctx: StepCtx) -> Result<Outcome, Ste
+             }
+             Err(error) => {
+                 stage = Stage::failed(
+-                    format!("the script's output is not a routing directive: {error}"),
++                    if powershell {
++                        "the script's output is not a routing directive".to_owned()
++                    } else {
++                        format!("the script's output is not a routing directive: {error}")
++                    },
+                     "bad_output",
+                     config.on_failure,
+                 );
+diff --git a/crates/attractor/steps/src/command/windows.rs b/crates/attractor/steps/src/command/windows.rs
+new file mode 100644
+index 00000000..4ee5ae62
+--- /dev/null
++++ b/crates/attractor/steps/src/command/windows.rs
+@@ -0,0 +1,150 @@
++//! Absolute Windows PowerShell launch for a native Host command.
++#![allow(unsafe_code, reason = "GetSystemDirectoryW supplies the trusted system path.")]
++
++use std::ffi::OsString;
++use std::io;
++use std::os::windows::ffi::OsStringExt as _;
++use std::path::PathBuf;
++
++use base64::Engine as _;
++use base64::engine::general_purpose::STANDARD;
++use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
++
++const MAX_COMMAND_LINE: usize = 32_767; // UTF-16 units including NUL.
++const OPTIONS: &[&str] = &["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand"];
++const PREAMBLE: &str = concat!(
++    "$ErrorActionPreference = 'Stop'\n",
++    "[Console]::InputEncoding = [Text.UTF8Encoding]::new($false)\n",
++    "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n",
++    "$OutputEncoding = [Console]::OutputEncoding\n",
++    "$ProgressPreference = 'SilentlyContinue'\n",
++);
++
++fn system_directory() -> io::Result<PathBuf> {
++    const CAPACITY: u32 = 260;
++    let mut path = [0_u16; CAPACITY as usize];
++    // SAFETY: The writable UTF-16 buffer has CAPACITY elements.
++    let len = unsafe { GetSystemDirectoryW(path.as_mut_ptr(), CAPACITY) };
++    match len {
++        0 => Err(io::Error::last_os_error()),
++        len if len >= CAPACITY => Err(io::Error::new(
++            io::ErrorKind::InvalidData,
++            "the Windows system directory exceeds the supported path length",
++        )),
++        len => Ok(PathBuf::from(OsString::from_wide(&path[..len as usize]))),
++    }
++}
++
++pub(super) fn powershell(script: &str) -> Result<(String, Vec<String>), &'static str> {
++    let exe = system_directory()
++        .map_err(|_| "could not resolve the Windows system directory")?
++        .join("WindowsPowerShell")
++        .join("v1.0")
++        .join("powershell.exe");
++    let program = exe.to_str().ok_or("the PowerShell executable path is not valid Unicode")?;
++    if !exe.is_absolute() {
++        return Err("the PowerShell executable path is not absolute");
++    }
++    if script.contains('\0') {
++        return Err("the PowerShell script contains a NUL character");
++    }
++    let units = PREAMBLE.encode_utf16().count() + script.encode_utf16().count();
++    // The Windows launcher quotes argv[0]; the remaining argv are ASCII
++    // switches or Base64, with a space between entries.
++    let overhead = program.encode_utf16().count()
++        + 3
++        + OPTIONS.iter().map(|option| option.len() + 1).sum::<usize>()
++        + 1;
++    if overhead + (units * 2).div_ceil(3) * 4 > MAX_COMMAND_LINE {
++        return Err("the encoded PowerShell command exceeds the Windows process command-line limit");
++    }
++    let bytes: Vec<u8> = PREAMBLE
++        .encode_utf16()
++        .chain(script.encode_utf16())
++        .flat_map(u16::to_le_bytes)
++        .collect();
++    let mut args: Vec<String> = OPTIONS.iter().map(|&option| option.to_owned()).collect();
++    args.push(STANDARD.encode(bytes));
++    Ok((program.to_owned(), args))
++}
++
++#[cfg(test)]
++mod tests {
++    use std::process::Command;
++
++    use super::*;
++
++    fn decode_payload(args: &[String]) -> String {
++        let encoded = args.last().expect("encoded command argument");
++        let bytes = STANDARD.decode(encoded).expect("valid Base64 payload");
++        assert_eq!(bytes.len() % 2, 0);
++        let units: Vec<u16> = bytes
++            .chunks_exact(2)
++            .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
++            .collect();
++        String::from_utf16(&units).expect("valid UTF-16LE payload")
++    }
++
++    #[test]
++    fn powershell_launch_uses_absolute_system_powershell_and_encoded_utf16le() {
++        let (program, args) = powershell("Write-Output '日本語 😀'").expect("launch");
++        let program = PathBuf::from(program);
++        assert!(program.is_absolute());
++        assert!(program.ends_with(r"WindowsPowerShell\v1.0\powershell.exe"));
++        assert_eq!(&args[..4], OPTIONS);
++        let decoded = decode_payload(&args);
++        assert!(decoded.starts_with(PREAMBLE));
++        assert!(decoded.ends_with("Write-Output '日本語 😀'"));
++    }
++
++    #[test]
++    fn powershell_refuses_nul_and_command_line_overflow() {
++        assert!(powershell("exit 0\0").is_err());
++        let oversized = "a".repeat(40_000);
++        let error = powershell(&oversized).expect_err("encoded command too long");
++        assert!(error.contains("command-line limit"), "{error}");
++    }
++
++    #[test]
++    fn powershell_command_line_rejects_non_host_and_unknown_languages() {
++        let error = super::super::command_line("powershell", "exit 0", false)
++            .expect_err("non-host must not launch PowerShell");
++        assert!(error.message.contains("native Windows Host"), "{}", error.message);
++        let error = super::super::command_line("bash", "exit 0", true)
++            .expect_err("unknown language must not fall through to bash");
++        assert!(error.message.contains("unsupported command language"), "{}", error.message);
++    }
++
++    #[test]
++    fn powershell_preserves_literal_data_nonzero_exit_and_utf8_streams() {
++        let value = "quote ' \" $dollar ` ; | & < >\r\n日本語 😀";
++        let script = format!(
++            "$value = ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{}')))\n\
++             $stdin = [Console]::In.ReadToEnd()\n\
++             if ($stdin -ne 'input-日本語') {{ exit 11 }}\n\
++             Write-Output \"$value|$stdin\"\n\
++             exit 23",
++            STANDARD.encode(value.as_bytes())
++        );
++        let (program, args) = powershell(&script).expect("launch");
++        let mut child = Command::new(program)
++            .args(&args)
++            .stdin(std::process::Stdio::piped())
++            .stdout(std::process::Stdio::piped())
++            .stderr(std::process::Stdio::piped())
++            .spawn()
++            .expect("spawn native PowerShell");
++        use std::io::Write as _;
++        child
++            .stdin
++            .take()
++            .expect("stdin pipe")
++            .write_all("input-日本語".as_bytes())
++            .expect("write stdin");
++        let output = child.wait_with_output().expect("collect output");
++        assert_eq!(output.status.code(), Some(23), "{:?}", output);
++        let stdout = String::from_utf8(output.stdout).expect("UTF-8 stdout");
++        assert!(stdout.contains(&format!("{value}|input-日本語")), "{stdout:?}");
++        assert!(output.stderr.is_empty(), "{:?}", output.stderr);
++    }
++}

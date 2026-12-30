@@ -5196,6 +5196,7 @@ name = "petri-attractor-steps"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64",
  "globset",
  "jsonschema",
  "lithos-llm",
@@ -5219,6 +5220,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5326,6 +5328,7 @@ dependencies = [
 name = "petri-frontend-attractor"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "minijinja",
  "petri-frontend",
  "petri-ir",
