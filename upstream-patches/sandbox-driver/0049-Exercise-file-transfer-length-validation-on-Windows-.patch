@@ -1,0 +1,67 @@
+From c179b5701fd48f82220b575bf865e0522ec5051d Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Wed, 30 Dec 2026 10:55:16 -0800
+Subject: [PATCH] Exercise file transfer length validation on Windows with an
+ in-memory channel
+
+---
+ .../sandbox-driver-protocol/src/server/fs.rs  | 21 +++++++++++--------
+ 1 file changed, 12 insertions(+), 9 deletions(-)
+
+diff --git a/crates/sandbox-driver-protocol/src/server/fs.rs b/crates/sandbox-driver-protocol/src/server/fs.rs
+index 1e5ee10..315a174 100644
+--- a/crates/sandbox-driver-protocol/src/server/fs.rs
++++ b/crates/sandbox-driver-protocol/src/server/fs.rs
+@@ -5,7 +5,7 @@ use std::sync::Arc;
+ 
+ use sandbox_driver::{Error, Filesystem, Result};
+ use serde_json::Value;
+-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, duplex};
++use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, duplex};
+ use tokio::sync::OwnedSemaphorePermit;
+ 
+ use super::exec::collect_stdin_frames;
+@@ -47,7 +47,7 @@ async fn send_file(
+ }
+ 
+ async fn receive_file(
+-    reader: &mut FrameReader<ChannelReadHalf>,
++    reader: &mut FrameReader<impl AsyncRead + Unpin + Send>,
+     output: &mut (dyn AsyncWrite + Unpin + Send),
+     length: u64,
+ ) -> Result<()> {
+@@ -237,11 +237,10 @@ pub(super) async fn dispatch(
+     }
+ }
+ 
+-/// Unix socket pairs stand in for a connected channel here; the content
+-/// length rules they exercise are transport-independent, but the pair
+-/// itself is Unix-only.
+-#[cfg(all(test, unix))]
++/// File length rules are independent of the underlying transport.
++#[cfg(all(test, any(unix, windows)))]
+ mod file_transfer_tests {
++    #[cfg(unix)]
+     use tokio::net::UnixStream;
+ 
+     use super::*;
+@@ -250,9 +249,13 @@ mod file_transfer_tests {
+     #[tokio::test]
+     async fn write_channel_enforces_the_declared_content_length() {
+         for length in [0, 4, 5, 6] {
+-            let (host, plugin) = UnixStream::pair().expect("channel");
+-            let (_, host_write) = host.into_split();
+-            let (plugin_read, _) = plugin.into_split();
++            #[cfg(unix)]
++            let (host_write, plugin_read) = {
++                let (host, plugin) = UnixStream::pair().expect("channel");
++                (host.into_split().1, plugin.into_split().0)
++            };
++            #[cfg(windows)]
++            let (host_write, plugin_read) = duplex(1024);
+             let mut writer = FrameWriter::new(host_write, channel::MAX_FRAME_BYTES);
+             let mut reader = FrameReader::new(plugin_read, channel::MAX_FRAME_BYTES);
+             writer
+-- 
+2.56.1.windows.2
+

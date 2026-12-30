@@ -1,0 +1,103 @@
+From 62805e118c614d585308f44cf9eed6102f64bdba Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Wed, 30 Dec 2026 11:04:11 -0800
+Subject: [PATCH] Check Windows Host admission stays fenced across plugin
+ recovery until explicit start
+
+---
+ crates/sandbox-driver-host/tests/recovery.rs | 82 ++++++++++++++++++++
+ 1 file changed, 82 insertions(+)
+
+diff --git a/crates/sandbox-driver-host/tests/recovery.rs b/crates/sandbox-driver-host/tests/recovery.rs
+index a956eec..4219457 100644
+--- a/crates/sandbox-driver-host/tests/recovery.rs
++++ b/crates/sandbox-driver-host/tests/recovery.rs
+@@ -475,3 +475,85 @@ async fn an_idle_sentinel_exits_when_its_owner_dies() {
+     wait_for_sentinel_exit(pgid).await;
+     fs::remove_dir_all(root).await.expect("registry cleanup");
+ }
++
++/// Persisting the fence must close admission even if the plugin crashes
++/// before it can update the lifecycle record.
++#[cfg(windows)]
++#[tokio::test(flavor = "multi_thread")]
++async fn a_prefenced_generation_cannot_start_another_workload() {
++    time::timeout(Duration::from_secs(75), prefenced_windows_generation())
++        .await
++        .expect("pre-fenced generation check completed before the deadline");
++}
++
++#[cfg(windows)]
++async fn prefenced_windows_generation() {
++    let root = registry();
++    let (provider, mut child) = connect(&root).await;
++    let sandbox = provider
++        .create(
++            &{
++                let mut spec = SandboxSpec::new(SandboxSource::HostDirectory)
++                    .working_directory(root.join("named-workspace").to_string_lossy());
++                spec.workspace_ownership = Some(sandbox_driver::WorkspaceOwnership::Managed);
++                spec
++            },
++            None,
++        )
++        .await
++        .expect("create");
++    let id = sandbox.id().clone();
++    let workspace = PathBuf::from(sandbox.working_directory());
++
++    let first = sandbox
++        .exec()
++        .run(&native_exec::powershell("exit 0"))
++        .await
++        .expect("first workload");
++    assert_eq!(first.exit_code, Some(0));
++
++    // The native provider publishes `groups/fenced` under the sandbox's
++    // registry directory. Pre-create that marker before the second admission.
++    let groups = root.join(id.as_str()).join("groups");
++    assert!(
++        groups.is_dir(),
++        "the first workload created the jobs directory"
++    );
++    fs::write(groups.join("fenced"), b"")
++        .await
++        .expect("pre-fence");
++
++    let probe = native_exec::powershell("[IO.File]::WriteAllText('started', 'ran')");
++    let assert_fenced = async |handle: &dyn sandbox_driver::Sandbox| {
++        let fenced = handle.exec().run(&probe).await;
++        assert!(
++            matches!(&fenced, Err(sandbox_driver::Error::Provider(error))
++                if error.message.contains("cannot execute in a stopped sandbox")),
++            "expected a stopped sandbox error, got {fenced:?}"
++        );
++        assert!(!workspace.join("started").exists());
++    };
++    assert_fenced(sandbox.as_ref()).await;
++    child.kill().await.expect("crash and reap original plugin");
++    drop(sandbox);
++    drop(provider);
++
++    let (provider, mut child) = connect(&root).await;
++    let sandbox = provider.attach(&id, None).await.expect("recover sandbox");
++    assert_fenced(sandbox.as_ref()).await;
++    sandbox.start().await.expect("explicitly reopen admission");
++    let result = sandbox.exec().run(&probe).await.expect("run after start");
++    assert!(result.success(), "{}", result.stderr_lossy());
++    assert_eq!(
++        fs::read(workspace.join("started")).await.expect("marker"),
++        b"ran"
++    );
++
++    sandbox.delete().await.expect("delete");
++    provider.shutdown().await.expect("shutdown");
++    child
++        .kill()
++        .await
++        .expect("reap the externally owned plugin child");
++    fs::remove_dir_all(&root).await.expect("registry cleanup");
++}
+-- 
+2.56.1.windows.2
+
