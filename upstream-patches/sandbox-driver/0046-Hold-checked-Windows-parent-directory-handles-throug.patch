@@ -1,0 +1,197 @@
+From 650197aa0e10a2dd22c63052dc7f72a110315ebc Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Wed, 30 Dec 2026 07:09:26 -0800
+Subject: [PATCH] Hold checked Windows parent directory handles throughout
+ workspace deletion
+
+---
+ crates/sandbox-driver-host/src/fs.rs  | 134 ++++++++++++++++++++------
+ crates/sandbox-driver-host/src/lib.rs |   6 +-
+ 2 files changed, 108 insertions(+), 32 deletions(-)
+
+diff --git a/crates/sandbox-driver-host/src/fs.rs b/crates/sandbox-driver-host/src/fs.rs
+index 8c2d7f1..7b40fb7 100644
+--- a/crates/sandbox-driver-host/src/fs.rs
++++ b/crates/sandbox-driver-host/src/fs.rs
+@@ -79,8 +79,38 @@ pub(crate) async fn check_managed_root(path: &Path) -> Result<()> {
+     })
+ }
+ 
+-/// Check existing components from the volume down. Callers deleting a
+-/// link itself check only its parent so the link can be removed safely.
++/// Keep existing ancestors open without delete sharing. This prevents a
++/// rename of an inspected parent while a path-based operation is in flight.
++/// The deletion target itself must remain removable.
++#[cfg(windows)]
++fn pin_directories(path: &Path) -> io::Result<Vec<std::fs::File>> {
++    use std::os::windows::fs::OpenOptionsExt as _;
++    use windows_sys::Win32::Storage::FileSystem::{
++        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
++        FILE_SHARE_READ, FILE_SHARE_WRITE,
++    };
++
++    let absolute = std::path::absolute(path)?;
++    let prefixes: Vec<_> = absolute.ancestors().filter(|p| p.parent().is_some()).collect();
++    let mut pins = Vec::with_capacity(prefixes.len());
++    for prefix in prefixes.into_iter().rev() {
++        // Attribute-only opens do not enforce delete sharing on Windows.
++        let file = std::fs::OpenOptions::new()
++            .access_mode(FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY)
++            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
++            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
++            .open(prefix)?;
++        if is_reparse_point(&file.metadata()?) {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                format!("path traverses a reparse point: {}", prefix.display()),
++            ));
++        }
++        pins.push(file);
++    }
++    Ok(pins)
++}
++
+ #[cfg(windows)]
+ pub(crate) async fn reject_redirects(path: &Path) -> io::Result<()> {
+     let absolute = std::path::absolute(path)?;
+@@ -101,6 +131,45 @@ pub(crate) async fn reject_redirects(path: &Path) -> io::Result<()> {
+     Ok(())
+ }
+ 
++#[cfg(windows)]
++pub(crate) async fn delete_windows(path: &Path, recursive: bool, managed: bool) -> io::Result<()> {
++    use std::os::windows::fs::MetadataExt as _;
++    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
++
++    let path = std::path::absolute(path)?;
++    // The guard and the operation belong to one blocking task. Cancelling
++    // the caller must not drop the pins while removal continues.
++    tokio::task::spawn_blocking(move || {
++        let parent = path.parent().ok_or_else(|| {
++            io::Error::new(io::ErrorKind::InvalidInput, "cannot delete a volume root")
++        })?;
++        let _pins = match pin_directories(parent) {
++            Ok(pins) => pins,
++            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
++            Err(error) => return Err(error),
++        };
++        let metadata = match std::fs::symlink_metadata(&path) {
++            Ok(metadata) => metadata,
++            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
++            Err(error) => return Err(error),
++        };
++        let link = is_reparse_point(&metadata);
++        if managed && link {
++            return Err(io::Error::new(io::ErrorKind::InvalidInput, "redirected managed workspace"));
++        }
++        if metadata.file_attributes() & FILE_ATTRIBUTE_DIRECTORY == 0 {
++            if managed {
++                return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected a workspace directory"));
++            }
++            std::fs::remove_file(path)
++        } else if recursive && !link {
++            std::fs::remove_dir_all(path)
++        } else {
++            std::fs::remove_dir(path)
++        }
++    }).await.map_err(io::Error::other)?
++}
++
+ pub(crate) fn listed_kind(metadata: &std::fs::Metadata) -> FileKind {
+     #[cfg(windows)]
+     if is_reparse_point(metadata) {
+@@ -268,37 +337,23 @@ impl Filesystem for HostFs {
+     async fn delete(&self, path: &str, recursive: bool) -> Result<()> {
+         let full = self.resolve(path);
+         #[cfg(windows)]
+-        {
+-            let absolute = std::path::absolute(&full).map_err(io_error("resolving deletion path"))?;
+-            let parent = absolute.parent().ok_or_else(|| {
+-                Error::invalid_spec("path", "cannot delete a volume root")
+-            })?;
+-            reject_redirects(parent).await.map_err(io_error("checking deletion path"))?;
+-        }
+-        let metadata = match fs::symlink_metadata(&full).await {
+-            Ok(metadata) => metadata,
+-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+-            Err(error) => return Err(Error::io(format!("inspecting {}", full.display()), error)),
+-        };
+-        #[cfg(windows)]
+-        if is_reparse_point(&metadata) {
+-            // Never use recursive removal for the link itself.
+-            use std::os::windows::fs::MetadataExt as _;
+-            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+-            return if metadata.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0 {
+-                fs::remove_dir(&full).await
++        let outcome = delete_windows(&full, recursive, false).await;
++        #[cfg(not(windows))]
++        let outcome = {
++            let metadata = match fs::symlink_metadata(&full).await {
++                Ok(metadata) => metadata,
++                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
++                Err(error) => return Err(Error::io(format!("inspecting {}", full.display()), error)),
++            };
++            if metadata.is_dir() {
++                if recursive {
++                    fs::remove_dir_all(&full).await
++                } else {
++                    fs::remove_dir(&full).await
++                }
+             } else {
+                 fs::remove_file(&full).await
+-            }.map_err(io_error("deleting link"));
+-        }
+-        let outcome = if metadata.is_dir() {
+-            if recursive {
+-                fs::remove_dir_all(&full).await
+-            } else {
+-                fs::remove_dir(&full).await
+             }
+-        } else {
+-            fs::remove_file(&full).await
+         };
+         outcome.map_err(io_error(format!("deleting {}", full.display())))
+     }
+@@ -454,3 +509,22 @@ async fn managed_root_rejects_the_volume_itself() {
+         Err(Error::InvalidSpec { field, .. }) if field == "working_directory"
+     ));
+ }
++
++#[cfg(all(test, windows))]
++#[test]
++fn cleanup_pins_prevent_ancestor_rename_until_released() -> io::Result<()> {
++    let root = std::env::temp_dir().join(crate::win32::random_name()?);
++    let parent = root.join("parent");
++    let leaf = parent.join("leaf");
++    std::fs::create_dir_all(&leaf)?;
++    let pins = pin_directories(&parent)?;
++    let renamed = root.join("renamed");
++    let result = std::fs::rename(&parent, &renamed);
++    drop(pins);
++    if result.is_ok() {
++        std::fs::remove_dir_all(&root)?;
++        panic!("a pinned ancestor was renamed");
++    }
++    std::fs::rename(&parent, &renamed)?;
++    std::fs::remove_dir_all(root)
++}
+diff --git a/crates/sandbox-driver-host/src/lib.rs b/crates/sandbox-driver-host/src/lib.rs
+index 3e4a341..060e630 100644
+--- a/crates/sandbox-driver-host/src/lib.rs
++++ b/crates/sandbox-driver-host/src/lib.rs
+@@ -952,8 +952,10 @@ impl HostSandbox {
+             return Ok(());
+         }
+         #[cfg(windows)]
+-        fs::check_managed_root(&self.record.workspace).await?;
+-        match tokio_fs::remove_dir_all(&self.record.workspace).await {
++        let removed = fs::delete_windows(&self.record.workspace, true, true).await;
++        #[cfg(not(windows))]
++        let removed = tokio_fs::remove_dir_all(&self.record.workspace).await;
++        match removed {
+             Ok(()) => Ok(()),
+             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+             Err(error) => Err(Error::io(
+-- 
+2.56.1.windows.2
+

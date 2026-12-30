@@ -1,0 +1,191 @@
+From 2be58e8cac2a7027b0d44019fc4b96dfa5d87560 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Wed, 30 Dec 2026 07:00:25 -0800
+Subject: [PATCH] Reject Windows directory traversal through junctions during
+ listing and deletion
+
+---
+ crates/sandbox-driver-host/src/fs.rs      | 63 ++++++++++++++++++-----
+ crates/sandbox-driver-host/src/runtime.rs |  6 ++-
+ crates/sandbox-driver-host/tests/fs.rs    |  9 ++++
+ 3 files changed, 64 insertions(+), 14 deletions(-)
+
+diff --git a/crates/sandbox-driver-host/src/fs.rs b/crates/sandbox-driver-host/src/fs.rs
+index 0c9c4b2..8c2d7f1 100644
+--- a/crates/sandbox-driver-host/src/fs.rs
++++ b/crates/sandbox-driver-host/src/fs.rs
+@@ -70,25 +70,45 @@ pub(crate) async fn check_managed_root(path: &Path) -> Result<()> {
+             "a volume root cannot be a managed workspace",
+         ));
+     }
+-    // Walk from the volume down so even inspecting a child cannot cross
+-    // an already-present redirection in its parent.
++    reject_redirects(&absolute).await.map_err(|error| {
++        if error.kind() == io::ErrorKind::InvalidInput {
++            Error::invalid_spec("working_directory", error.to_string())
++        } else {
++            Error::io("checking managed workspace", error)
++        }
++    })
++}
++
++/// Check existing components from the volume down. Callers deleting a
++/// link itself check only its parent so the link can be removed safely.
++#[cfg(windows)]
++pub(crate) async fn reject_redirects(path: &Path) -> io::Result<()> {
++    let absolute = std::path::absolute(path)?;
+     let prefixes: Vec<_> = absolute.ancestors().filter(|p| p.parent().is_some()).collect();
+     for prefix in prefixes.into_iter().rev() {
+         match fs::symlink_metadata(prefix).await {
+             Ok(meta) if is_reparse_point(&meta) => {
+-                return Err(Error::invalid_spec(
+-                    "working_directory",
+-                    format!("managed workspace traverses a reparse point: {}", prefix.display()),
++                return Err(io::Error::new(
++                    io::ErrorKind::InvalidInput,
++                    format!("path traverses a reparse point: {}", prefix.display()),
+                 ));
+             }
+             Ok(_) => {}
+             Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+-            Err(error) => return Err(Error::io("checking managed workspace", error)),
++            Err(error) => return Err(error),
+         }
+     }
+     Ok(())
+ }
+ 
++pub(crate) fn listed_kind(metadata: &std::fs::Metadata) -> FileKind {
++    #[cfg(windows)]
++    if is_reparse_point(metadata) {
++        return FileKind::Symlink;
++    }
++    kind_of(metadata.file_type())
++}
++
+ fn io_error(context: impl Into<String>) -> impl FnOnce(io::Error) -> Error {
+     let context = context.into();
+     move |error| Error::io(context, error)
+@@ -247,11 +267,30 @@ impl Filesystem for HostFs {
+     )]
+     async fn delete(&self, path: &str, recursive: bool) -> Result<()> {
+         let full = self.resolve(path);
++        #[cfg(windows)]
++        {
++            let absolute = std::path::absolute(&full).map_err(io_error("resolving deletion path"))?;
++            let parent = absolute.parent().ok_or_else(|| {
++                Error::invalid_spec("path", "cannot delete a volume root")
++            })?;
++            reject_redirects(parent).await.map_err(io_error("checking deletion path"))?;
++        }
+         let metadata = match fs::symlink_metadata(&full).await {
+             Ok(metadata) => metadata,
+             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+             Err(error) => return Err(Error::io(format!("inspecting {}", full.display()), error)),
+         };
++        #[cfg(windows)]
++        if is_reparse_point(&metadata) {
++            // Never use recursive removal for the link itself.
++            use std::os::windows::fs::MetadataExt as _;
++            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
++            return if metadata.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0 {
++                fs::remove_dir(&full).await
++            } else {
++                fs::remove_file(&full).await
++            }.map_err(io_error("deleting link"));
++        }
+         let outcome = if metadata.is_dir() {
+             if recursive {
+                 fs::remove_dir_all(&full).await
+@@ -288,6 +327,8 @@ impl Filesystem for HostFs {
+     #[tracing::instrument(skip_all, fields(provider_kind = "host", depth), err(level = "debug"))]
+     async fn list_dir(&self, path: &str, depth: usize) -> Result<Vec<DirEntry>> {
+         let root = self.resolve(path);
++        #[cfg(windows)]
++        reject_redirects(&root).await.map_err(io_error("checking listing path"))?;
+         let mut entries = Vec::new();
+         let mut pending: Vec<(PathBuf, usize)> = vec![(root.clone(), 1)];
+         while let Some((dir, level)) = pending.pop() {
+@@ -299,6 +340,7 @@ impl Filesystem for HostFs {
+                 .await
+                 .map_err(io_error(format!("listing {}", dir.display())))?
+             {
++                #[cfg(not(windows))]
+                 let file_type = entry
+                     .file_type()
+                     .await
+@@ -307,17 +349,14 @@ impl Filesystem for HostFs {
+                     .path()
+                     .strip_prefix(&root)
+                     .map_or_else(|_| entry.path(), Path::to_path_buf);
++                #[cfg(not(windows))]
+                 let kind = kind_of(file_type);
+                 #[cfg(windows)]
+-                let kind = if is_reparse_point(
++                let kind = listed_kind(
+                     &fs::symlink_metadata(entry.path())
+                         .await
+                         .map_err(io_error(format!("inspecting {}", entry.path().display())))?,
+-                ) {
+-                    FileKind::Symlink
+-                } else {
+-                    kind
+-                };
++                );
+                 let mut dir_entry = DirEntry::new(relative.to_string_lossy(), kind);
+                 if kind == FileKind::File {
+                     dir_entry.size = entry.metadata().await.ok().map(|m| m.len());
+diff --git a/crates/sandbox-driver-host/src/runtime.rs b/crates/sandbox-driver-host/src/runtime.rs
+index 4417cd7..fc3cfb2 100644
+--- a/crates/sandbox-driver-host/src/runtime.rs
++++ b/crates/sandbox-driver-host/src/runtime.rs
+@@ -35,7 +35,7 @@ use serde_json::json;
+ use tokio::fs as tokio_fs;
+ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, copy as io_copy};
+ 
+-use crate::fs::kind_of;
++use crate::fs::listed_kind;
+ use crate::{HostProvider, host_kind, registry, temporary_root};
+ 
+ /// The credential-free metadata `--describe-schema` prints. Host takes no
+@@ -549,6 +549,8 @@ impl Files for HostSandbox {
+ 
+     async fn list(&self, path: &str, depth: u32) -> Result<Vec<FileEntry>, Error> {
+         let root = self.resolve(path)?;
++        #[cfg(windows)]
++        crate::fs::reject_redirects(&root).await.map_err(|error| file_error(path, &error))?;
+         let mut entries = Vec::new();
+         let mut pending = vec![(root, path.trim_end_matches('/').to_owned(), 0)];
+         while let Some((directory, prefix, level)) = pending.pop() {
+@@ -564,7 +566,7 @@ impl Files for HostSandbox {
+                 let metadata = tokio_fs::symlink_metadata(&child_path)
+                     .await
+                     .map_err(|error| file_error(path, &error))?;
+-                let kind = kind_of(metadata.file_type());
++                let kind = listed_kind(&metadata);
+                 let entry_path = format!("{prefix}/{}", child.file_name().to_string_lossy());
+                 if kind == FileKind::Directory && level < depth {
+                     pending.push((child_path, entry_path.clone(), level + 1));
+diff --git a/crates/sandbox-driver-host/tests/fs.rs b/crates/sandbox-driver-host/tests/fs.rs
+index 45e69a3..41e2f92 100644
+--- a/crates/sandbox-driver-host/tests/fs.rs
++++ b/crates/sandbox-driver-host/tests/fs.rs
+@@ -374,6 +374,15 @@ mod windows_junctions {
+             "junction as an absolute traversal base must not surface the sentinel: {from_abs_link:?}"
+         );
+ 
++        let files = sandbox.fs();
++        let link = "outer/mid/link-to-outside";
++        assert!(files.list_dir(link, 3).await.is_err());
++        assert!(files.delete("outer/mid/link-to-outside/sentinel.txt", false).await.is_err());
++        std::fs::create_dir(outside.path().join("retained"))?;
++        assert!(files.delete("outer/mid/link-to-outside/retained", true).await.is_err());
++        assert!(outside.path().join("retained").is_dir());
++        files.delete(link, true).await.expect("unlink the junction itself");
++        assert!(!outside_link.exists());
+         assert_eq!(std::fs::read(&sentinel)?, b"keep-me");
+         assert!(outside.path().is_dir());
+         Ok(())
+-- 
+2.56.1.windows.2
+
