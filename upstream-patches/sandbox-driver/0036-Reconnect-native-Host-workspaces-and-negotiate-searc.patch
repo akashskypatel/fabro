@@ -1,0 +1,1397 @@
+From 9e1421a1163ff09b366f5c105d1a7da5f3d1bb44 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Wed, 30 Dec 2026 05:01:30 -0800
+Subject: [PATCH] Reconnect native Host workspaces and negotiate search and Git
+ credential handling with plugins
+
+---
+ crates/sandbox-driver-host/src/exec.rs        |  39 ++-
+ crates/sandbox-driver-host/src/lib.rs         |  30 +-
+ crates/sandbox-driver-host/tests/discovery.rs |  14 +
+ crates/sandbox-driver-host/tests/host.rs      | 268 +++++++++++++++---
+ crates/sandbox-driver-host/tests/spawned.rs   |   3 +
+ .../sandbox-driver-protocol/src/client/mod.rs |  12 +-
+ .../src/client/provider.rs                    |  21 +-
+ .../src/client/sandbox.rs                     |  46 ++-
+ crates/sandbox-driver-protocol/src/lib.rs     |   4 +-
+ crates/sandbox-driver-protocol/src/methods.rs |  22 ++
+ .../src/server/access.rs                      |  29 +-
+ .../sandbox-driver-protocol/src/server/mod.rs |   3 +-
+ .../sandbox-driver-protocol/tests/compat.rs   |  16 ++
+ .../tests/roundtrip.rs                        |  39 ++-
+ .../src/derived/git/credentials.rs            |   2 +-
+ crates/sandbox-driver/src/derived/git/mod.rs  |  44 ++-
+ crates/sandbox-driver/src/git.rs              |  12 -
+ docs/design.md                                |  14 +-
+ docs/protocol.md                              |  41 +--
+ 19 files changed, 539 insertions(+), 120 deletions(-)
+
+diff --git a/crates/sandbox-driver-host/src/exec.rs b/crates/sandbox-driver-host/src/exec.rs
+index 35edfe0..604cd7f 100644
+--- a/crates/sandbox-driver-host/src/exec.rs
++++ b/crates/sandbox-driver-host/src/exec.rs
+@@ -452,14 +452,30 @@ impl HostExec {
+                 )?;
+                 Ok::<(), PumpError>(())
+             });
+-            self.race(
++            let raced = self.race(
+                 &mut child,
+                 &controls,
+                 spec.timeout,
+                 pumps.as_mut(),
+                 &progress,
+             )
+-            .await?
++            .await?;
++            // On Windows the blocking pipe readers can report EOF only after
++            // the job has drained. Give those reads a bounded chance to finish.
++            // Never wait on a caller's sink after its timeout or cancellation.
++            #[cfg(windows)]
++            let raced = if raced.pump_outcome.is_none()
++                && sink.is_none()
++                && matches!(raced.termination, Termination::TimedOut | Termination::Killed)
++            {
++                Raced {
++                    pump_outcome: time::timeout(Duration::from_millis(250), pumps).await.ok(),
++                    ..raced
++                }
++            } else {
++                raced
++            };
++            raced
+         };
+         if let Some(stdin_task) = stdin_task {
+             finish_stdin_writer(stdin_task).await?;
+@@ -757,6 +773,12 @@ mod tests {
+             retained_output_limit: Some(0),
+             ..ExecControls::buffered()
+         };
++        #[cfg(windows)]
++        let spec = ExecSpec::new("powershell.exe").args([
++            "-NoProfile", "-NonInteractive", "-Command",
++            "[Console]::Write(((1..20000) -join [char]10) + [char]10)",
++        ]).timeout(Duration::from_secs(60));
++        #[cfg(not(windows))]
+         let spec = ExecSpec::new("seq")
+             .args(["1", "20000"])
+             .timeout(Duration::from_secs(60));
+@@ -773,6 +795,19 @@ mod tests {
+         let exec = HostExec::new(env::temp_dir(), BTreeMap::new(), false)
+             .with_drain_grace(Duration::from_millis(200));
+         let started = Instant::now();
++        #[cfg(windows)]
++        let spec = ExecSpec::new("powershell.exe").args([
++            "-NoProfile", "-NonInteractive", "-Command",
++            "$ErrorActionPreference = 'Stop'
++             $child = [Diagnostics.ProcessStartInfo]::new()
++             $child.FileName = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
++             $child.Arguments = '-NoProfile -NonInteractive -Command Start-Sleep -Seconds 30'
++             $child.UseShellExecute = $false
++             $child.CreateNoWindow = $true
++             [Diagnostics.Process]::Start($child) | Out-Null
++             [Console]::Write('leader' + [char]10)",
++        ]).timeout(Duration::from_secs(60));
++        #[cfg(not(windows))]
+         let spec =
+             ExecSpec::bash("echo leader; sleep 30 & exit 0").timeout(Duration::from_secs(60));
+         let streaming = exec
+diff --git a/crates/sandbox-driver-host/src/lib.rs b/crates/sandbox-driver-host/src/lib.rs
+index 34ab8ee..045552d 100644
+--- a/crates/sandbox-driver-host/src/lib.rs
++++ b/crates/sandbox-driver-host/src/lib.rs
+@@ -225,7 +225,13 @@ impl HostProvider {
+     async fn recorded_at(&self, workspace: &Path) -> Result<Option<SandboxId>> {
+         for root in self.registry_roots() {
+             let found = registry::records(root).await?.into_iter().find(|record| {
+-                record.state != SandboxState::Deleted && record.workspace == workspace
++                // Older managed records carry the verbatim prefix returned
++                // by canonicalize. Directory lookup uses the ordinary spelling.
++                #[cfg(windows)]
++                let recorded = win32::strip_verbatim_prefix(&record.workspace);
++                #[cfg(not(windows))]
++                let recorded = &record.workspace;
++                record.state != SandboxState::Deleted && recorded == workspace
+             });
+             if let Some(record) = found {
+                 return Ok(Some(record.id));
+@@ -492,6 +498,7 @@ fn host_capabilities() -> Capabilities {
+     caps.search.supported = true;
+     caps.search.native = cfg!(windows);
+     caps.git.supported = true;
++    caps.git.native = cfg!(windows); // Host supplies a protected credential store.
+     // The Services contract accepts Bash source. The native Windows Host
+     // refuses implicit POSIX shells and cannot run that service backend.
+     caps.services.supported = !cfg!(windows);
+@@ -760,6 +767,8 @@ pub struct HostSandbox {
+     state:             Arc<Mutex<SandboxState>>,
+     /// Shared across attached handles.
+     exec:              Arc<HostExec>,
++    #[cfg(windows)]
++    git:               Arc<sandbox_driver::DerivedGit<'static>>,
+     fs:                HostFs,
+     events:            EventEmitter,
+     working_directory: String,
+@@ -781,13 +790,13 @@ impl HostSandbox {
+             read_only || record.state == SandboxState::Running,
+             provider.cleanup_on_drop,
+         ));
+-        let exec = HostExec::with_groups(
++        let exec = Arc::new(HostExec::with_groups(
+             record.workspace.clone(),
+             record.env.clone(),
+             // Recreating a vanished managed workspace is the owner's call.
+             !read_only && record.ownership == WorkspaceOwnership::Managed,
+             groups.clone(),
+-        );
++        ));
+         Ok(Self {
+             registry: Arc::downgrade(&provider.registry),
+             root,
+@@ -798,7 +807,12 @@ impl HostSandbox {
+             fs: HostFs::new(record.workspace.clone()),
+             state: Arc::new(Mutex::new(record.state)),
+             record,
+-            exec: Arc::new(exec),
++            #[cfg(windows)]
++            git: Arc::new(sandbox_driver::DerivedGit::windows_host(
++                exec.clone(),
++                win32::update_credential_store,
++            )),
++            exec,
+             events,
+         })
+     }
+@@ -821,6 +835,8 @@ impl HostSandbox {
+             capabilities: self.capabilities.clone(),
+             state: Arc::clone(&self.state),
+             exec: Arc::clone(&self.exec),
++            #[cfg(windows)]
++            git: Arc::clone(&self.git),
+             fs: HostFs::new(self.record.workspace.clone()),
+             events,
+             working_directory: self.working_directory.clone(),
+@@ -1030,10 +1046,8 @@ impl Sandbox for HostSandbox {
+     }
+ 
+     #[cfg(windows)]
+-    fn git(&self) -> Option<sandbox_driver::GitFacet<'_>> {
+-        self.capabilities.git.supported.then(|| {
+-            sandbox_driver::GitFacet::windows_host(self.exec(), win32::update_credential_store)
+-        })
++    fn provider_git(&self) -> Option<&dyn sandbox_driver::Git> {
++        Some(self.git.as_ref())
+     }
+ 
+     fn fs(&self) -> &dyn Filesystem {
+diff --git a/crates/sandbox-driver-host/tests/discovery.rs b/crates/sandbox-driver-host/tests/discovery.rs
+index 117bdd2..fe92943 100644
+--- a/crates/sandbox-driver-host/tests/discovery.rs
++++ b/crates/sandbox-driver-host/tests/discovery.rs
+@@ -24,6 +24,13 @@ async fn launch_verifies_checksum_and_scrubs_environment() {
+         .env_var("SD_DISCOVERY_MARKER", "expected")
+         .inherit_env_var("PATH");
+ 
++    // Keep the plugin allowlist explicit. Windows otherwise falls back
++    // to the system directory for its registry and cannot create it.
++    #[cfg(windows)]
++    let config = config
++        .inherit_env_var("SystemRoot")
++        .inherit_env_var("TEMP")
++        .inherit_env_var("TMP");
+     let launch = launch_plugin("unused-prefix", &config)
+         .await
+         .expect("launch");
+@@ -36,11 +43,18 @@ async fn launch_verifies_checksum_and_scrubs_environment() {
+         .create(&SandboxSpec::new(SandboxSource::HostDirectory), None)
+         .await
+         .expect("create");
++    #[cfg(windows)]
++    let spec = ExecSpec::new("powershell.exe")
++        .args(["-NoProfile", "-NonInteractive", "-Command",
++            "if ($env:CARGO_MANIFEST_DIR) { exit 1 }; [Console]::Write($env:SD_DISCOVERY_MARKER + ':scrubbed')"])
++        .timeout(Duration::from_secs(30));
++    #[cfg(not(windows))]
+     let spec = ExecSpec::bash(
+         "printf '%s:%s' \"${SD_DISCOVERY_MARKER:-unset}\" \"${CARGO_MANIFEST_DIR:-scrubbed}\"",
+     )
+     .timeout(Duration::from_secs(30));
+     let result = sandbox.exec().run(&spec).await.expect("exec");
++    assert!(result.success(), "{}", result.stderr_lossy());
+     assert_eq!(
+         result.stdout_lossy(),
+         "expected:scrubbed",
+diff --git a/crates/sandbox-driver-host/tests/host.rs b/crates/sandbox-driver-host/tests/host.rs
+index d192a54..f45cb4a 100644
+--- a/crates/sandbox-driver-host/tests/host.rs
++++ b/crates/sandbox-driver-host/tests/host.rs
+@@ -24,6 +24,19 @@ use tokio_util::sync::CancellationToken;
+ #[path = "support/native_exec.rs"]
+ mod native_exec;
+ 
++fn host_command(posix: ExecSpec, windows: &str) -> ExecSpec {
++    #[cfg(windows)]
++    {
++        let _ = posix;
++        native_exec::powershell(windows)
++    }
++    #[cfg(not(windows))]
++    {
++        let _ = windows;
++        posix
++    }
++}
++
+ type SeenChunks = Arc<Mutex<Vec<(OutputStream, Vec<u8>)>>>;
+ 
+ #[derive(Default)]
+@@ -153,7 +166,7 @@ async fn exec_recreates_a_managed_workspace_the_os_cleaned_up() {
+ 
+     let result = sandbox
+         .exec()
+-        .run(&ExecSpec::new("pwd").timeout(Duration::from_secs(10)))
++        .run(&host_command(ExecSpec::new("pwd"), "[Environment]::CurrentDirectory").timeout(Duration::from_secs(10)))
+         .await
+         .expect("exec self-heals the workspace");
+     assert!(result.success(), "exec failed: {result:?}");
+@@ -336,9 +349,9 @@ async fn exec_filters_inherited_secrets_but_trusts_spec_env() {
+     let provider = HostProvider::new();
+     let sandbox = provider.create(&host_spec(), None).await.expect("create");
+ 
+-    let spec = ExecSpec::bash(
++    let spec = host_command(ExecSpec::bash(
+         "echo \"${SD_TEST_WORKER_TOKEN:-absent} ${SPEC_DEPLOY_TOKEN:-absent} ${HOME:+home}\"",
+-    )
++    ), "if ($env:SD_TEST_WORKER_TOKEN -or !$env:USERPROFILE) { exit 1 }; Write-Output ('absent ' + $env:SPEC_DEPLOY_TOKEN + ' home')")
+     .env_var("SPEC_DEPLOY_TOKEN", "explicit")
+     .timeout(Duration::from_secs(10));
+     let result = sandbox.exec().run(&spec).await.expect("exec");
+@@ -368,17 +381,30 @@ async fn exec_never_sources_bash_env() {
+ 
+     // The helper blanks BASH_ENV itself; a hand-built `bash -c` relies on
+     // the inherited variable being dropped from the effective environment.
++    #[cfg(windows)]
++    {
++        let check = native_exec::powershell("if ($env:BASH_ENV) { exit 1 }; Write-Output ok");
++        let result = sandbox.exec().run(&check).await.expect("native child");
++        assert!(result.success());
++        assert_eq!(result.stdout_lossy().trim_end(), "ok");
++    }
+     for spec in [
+         ExecSpec::bash("echo ok"),
+         ExecSpec::new("bash").args(["-c", "echo ok"]),
+     ] {
+-        let result = sandbox
+-            .exec()
+-            .run(&spec.timeout(Duration::from_secs(10)))
+-            .await
+-            .expect("exec");
+-        assert!(result.success(), "stderr: {}", result.stderr_lossy());
+-        assert_eq!(result.stdout_lossy(), "ok\n");
++        #[cfg(windows)]
++        assert!(matches!(sandbox.exec().run(&spec).await,
++            Err(Error::InvalidSpec { field, reason, .. }) if field == "program" && reason.contains("refusing")));
++        #[cfg(not(windows))]
++        {
++            let result = sandbox
++                .exec()
++                .run(&spec.timeout(Duration::from_secs(10)))
++                .await
++                .expect("exec");
++            assert!(result.success(), "stderr: {}", result.stderr_lossy());
++            assert_eq!(result.stdout_lossy(), "ok\n");
++        }
+     }
+ 
+     sandbox.delete().await.expect("delete");
+@@ -479,10 +505,14 @@ async fn exec_timeout_kills_a_command_that_left_its_process_group() {
+     let provider = HostProvider::new();
+     let sandbox = provider.create(&host_spec(), None).await.expect("create");
+ 
+-    // The immediate child replaces itself with a TERM-ignoring process
++    // On Windows a separate process group remains inside the workload job.
++    // On Unix the immediate child replaces itself with a TERM-ignoring process
+     // that joins the test runner's process group, so both group signals
+     // (aimed at the child's original group, now empty) miss. Only the
+     // direct kill fallback ends it before the sleep does.
++    #[cfg(windows)]
++    let spec = timeout_fixture("group");
++    #[cfg(not(windows))]
+     let spec = ExecSpec::bash(
+         r#"exec perl -e '$SIG{TERM} = "IGNORE"; use POSIX (); POSIX::setpgid(0, getpgrp(getppid())); sleep 30'"#,
+     )
+@@ -497,6 +527,8 @@ async fn exec_timeout_kills_a_command_that_left_its_process_group() {
+     assert_eq!(result.termination, Termination::TimedOut);
+     assert!(started.elapsed() < Duration::from_secs(10));
+ 
++    #[cfg(windows)]
++    assert!(sandbox.fs().exists("fixture-ready").await.expect("marker"), "child did not start: {:?}", result);
+     sandbox.delete().await.expect("delete");
+ }
+ 
+@@ -518,6 +550,9 @@ async fn exec_term_lets_the_process_run_its_term_trap() {
+         term: Some(term),
+         ..ExecControls::buffered()
+     };
++    #[cfg(windows)]
++    let spec = native_exec::powershell("Start-Sleep -Seconds 30");
++    #[cfg(not(windows))]
+     let spec = ExecSpec::bash("trap 'echo cleaned >&2; exit 0' TERM; sleep 30 & wait");
+     let result = sandbox
+         .exec()
+@@ -526,6 +561,9 @@ async fn exec_term_lets_the_process_run_its_term_trap() {
+         .expect("exec resolves")
+         .result;
+     assert_eq!(result.termination, Termination::Cancelled);
++    #[cfg(windows)]
++    assert_eq!(result.signal, None, "job termination has no POSIX signal");
++    #[cfg(not(windows))]
+     assert!(
+         result.stderr_lossy().contains("cleaned"),
+         "the TERM trap must run before SIGKILL; stderr: {}",
+@@ -543,6 +581,9 @@ async fn exec_timeout_fires_after_output_streams_close() {
+     // `exec >/dev/null 2>&1` drops the pipe write ends, so both output
+     // streams reach EOF while the process keeps running — the shape of
+     // any daemonizing command. The timeout must still fire.
++    #[cfg(windows)]
++    let spec = timeout_fixture("eof");
++    #[cfg(not(windows))]
+     let spec = ExecSpec::bash("exec >/dev/null 2>&1; sleep 30").timeout(Duration::from_millis(300));
+     let started = Instant::now();
+     let streaming = sandbox
+@@ -552,10 +593,17 @@ async fn exec_timeout_fires_after_output_streams_close() {
+         .expect("exec resolves");
+     assert_eq!(streaming.result.termination, Termination::TimedOut);
+     assert!(started.elapsed() < Duration::from_secs(10));
++    #[cfg(windows)]
++    {
++        assert!(streaming.result.stdout.ends_with(b"before eof\n"));
++        assert!(streaming.result.stderr.ends_with(b"before eof\n"));
++    }
+     // Both pipes reached EOF before the kill, so nothing was left unread.
+     assert!(!streaming.stdout_capture.truncated);
+     assert!(!streaming.stderr_capture.truncated);
+ 
++    #[cfg(windows)]
++    assert!(sandbox.fs().exists("fixture-ready").await.expect("marker"), "child did not start: {:?}", streaming.result);
+     sandbox.delete().await.expect("delete");
+ }
+ 
+@@ -574,7 +622,7 @@ async fn exec_term_resolves_with_cancelled() {
+         time::sleep(Duration::from_millis(200)).await;
+         cancel_after.cancel();
+     });
+-    let spec = ExecSpec::new("sleep").arg("30");
++    let spec = host_command(ExecSpec::new("sleep").arg("30"), "Start-Sleep -Seconds 30");
+     let result = sandbox
+         .exec()
+         .run_streaming(&spec, controls)
+@@ -848,6 +896,55 @@ async fn normalized_search_works_over_host_exec() {
+     sandbox.delete().await.expect("delete");
+ }
+ 
++/// Native PowerShell setup for the pinned-clone fixtures. Normalizes an
++/// inherited verbatim cwd, keeps LF working-tree files and unsigned
++/// commits/tags, disables hooks, and aborts on any failing git command.
++#[cfg(windows)]
++fn native_git_setup(script: &str) -> ExecSpec {
++    let script = format!(
++        "$ErrorActionPreference = 'Stop'\n\
++         $cwd = [Environment]::CurrentDirectory\n\
++         if ($cwd.StartsWith('\\\\?\\UNC\\')) {{ $cwd = '\\\\' + $cwd.Substring(8) }}\n\
++         elseif ($cwd.StartsWith('\\\\?\\')) {{ $cwd = $cwd.Substring(4) }}\n\
++         Set-Location -LiteralPath $cwd\n\
++         [Environment]::CurrentDirectory = (Get-Location).Path\n\
++         $env:GIT_CONFIG_COUNT = '4'\n\
++         $env:GIT_CONFIG_KEY_0 = 'core.autocrlf'\n\
++         $env:GIT_CONFIG_VALUE_0 = 'false'\n\
++         $env:GIT_CONFIG_KEY_1 = 'commit.gpgsign'\n\
++         $env:GIT_CONFIG_VALUE_1 = 'false'\n\
++         $env:GIT_CONFIG_KEY_2 = 'tag.gpgsign'\n\
++         $env:GIT_CONFIG_VALUE_2 = 'false'\n\
++         $env:GIT_CONFIG_KEY_3 = 'core.hooksPath'\n\
++         $env:GIT_CONFIG_VALUE_3 = '/dev/null'\n\
++         function Check {{ if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} }}\n\
++         {script}"
++    );
++    native_exec::powershell(&script).timeout(Duration::from_secs(30))
++}
++
++/// Win32 filesystem path and `file://` URL for a workspace-relative suffix,
++/// stripping any verbatim prefix and normalizing separators for git.
++#[cfg(windows)]
++fn native_git_path_and_url(workspace: &str, suffix: &str) -> (String, String) {
++    let trimmed = workspace.trim_end_matches(['/', '\\']);
++    let root = if let Some(unc) = trimmed.strip_prefix(r"\\?\UNC\") {
++        format!("//{}", unc.replace('\\', "/"))
++    } else {
++        trimmed
++            .strip_prefix(r"\\?\")
++            .unwrap_or(trimmed)
++            .replace('\\', "/")
++    };
++    let path = format!("{root}/{suffix}");
++    let url = if root.starts_with("//") {
++        format!("file:{path}")
++    } else {
++        format!("file:///{path}")
++    };
++    (path, url)
++}
++
+ #[tokio::test]
+ async fn pinned_clone_attaches_the_admitted_branch() {
+     let provider = HostProvider::new();
+@@ -856,6 +953,7 @@ async fn pinned_clone_attaches_the_admitted_branch() {
+     let workspace = sandbox.working_directory().to_owned();
+ 
+     // A source repo whose main advanced past the commit being pinned.
++    #[cfg(not(windows))]
+     let setup = ExecSpec::bash(
+         "git init -q -b main src && cd src && \
+          git -c user.name=T -c user.email=t@example.com commit -q --allow-empty -m one && \
+@@ -864,21 +962,42 @@ async fn pinned_clone_attaches_the_admitted_branch() {
+          git config uploadpack.allowReachableSHA1InWant true",
+     )
+     .timeout(Duration::from_secs(30));
++    #[cfg(windows)]
++    let setup = native_git_setup(
++        "if (Test-Path -LiteralPath 'src') { throw 'fixture directory already exists: src' }\n\
++         & git init -q -b main src; Check\n\
++         Set-Location -LiteralPath 'src'\n\
++         [Environment]::CurrentDirectory = (Get-Location).Path\n\
++         & git -c user.name=T -c user.email=t@example.com commit -q --allow-empty -m one; Check\n\
++         & git rev-parse HEAD; Check\n\
++         & git -c user.name=T -c user.email=t@example.com commit -q --allow-empty -m two; Check\n\
++         & git config uploadpack.allowReachableSHA1InWant true; Check\n",
++    );
+     let result = exec.run(&setup).await.expect("source repo setup");
+     assert!(result.success(), "stderr: {}", result.stderr_lossy());
+     let pinned = result.stdout_lossy().trim().to_owned();
+     assert_eq!(pinned.len(), 40, "sha: {pinned}");
+ 
++    #[cfg(not(windows))]
++    let (src_url, repo) = (
++        format!("file://{workspace}/src"),
++        format!("{workspace}/dst"),
++    );
++    #[cfg(windows)]
++    let (src_url, repo) = {
++        let (_, src_url) = native_git_path_and_url(&workspace, "src");
++        let (repo, _) = native_git_path_and_url(&workspace, "dst");
++        (src_url, repo)
++    };
+     let git = sandbox.git().expect("git facet");
+     let mut options = sandbox_driver::GitCloneOptions::default();
+     options.branch = Some("main".to_owned());
+     options.commit = Some(pinned.clone());
+     options.depth = Some(1);
+-    git.clone_repo(&format!("file://{workspace}/src"), "dst", &options)
++    git.clone_repo(&src_url, "dst", &options)
+         .await
+         .expect("pinned clone");
+ 
+-    let repo = format!("{workspace}/dst");
+     let status = git.status(&repo).await.expect("git status");
+     assert_eq!(status.current_branch.as_deref(), Some("main"));
+     assert!(!status.detached);
+@@ -905,6 +1024,7 @@ async fn tag_pinned_clone_attaches_the_admitted_branch() {
+     // A source repo whose main advanced past the tagged commit, with a
+     // branch that shares the tag's name so a short-name lookup would
+     // pick the wrong revision.
++    #[cfg(not(windows))]
+     let setup = ExecSpec::bash(
+         "git init -q -b main src && cd src && \
+          git -c user.name=T -c user.email=t@example.com commit -q --allow-empty -m one && \
+@@ -914,21 +1034,45 @@ async fn tag_pinned_clone_attaches_the_admitted_branch() {
+          git branch v1.0.0 HEAD",
+     )
+     .timeout(Duration::from_secs(30));
++    #[cfg(windows)]
++    let setup = native_git_setup(
++        "if (Test-Path -LiteralPath 'src') { throw 'fixture directory already exists: src' }\n\
++         & git init -q -b main src; Check\n\
++         Set-Location -LiteralPath 'src'\n\
++         [Environment]::CurrentDirectory = (Get-Location).Path\n\
++         & git -c user.name=T -c user.email=t@example.com commit -q --allow-empty -m one; Check\n\
++         & git -c user.name=T -c user.email=t@example.com tag -a -m release v1.0.0; Check\n\
++         & git rev-parse 'HEAD^{commit}'; Check\n\
++         & git -c user.name=T -c user.email=t@example.com commit -q --allow-empty -m two; Check\n\
++         & git branch v1.0.0 HEAD; Check\n",
++    );
+     let result = exec.run(&setup).await.expect("source repo setup");
+     assert!(result.success(), "stderr: {}", result.stderr_lossy());
+     let tagged = result.stdout_lossy().trim().to_owned();
+     assert_eq!(tagged.len(), 40, "sha: {tagged}");
+ 
++    #[cfg(not(windows))]
++    let (src_url, repo, missing_repo) = (
++        format!("file://{workspace}/src"),
++        format!("{workspace}/dst"),
++        format!("{workspace}/missing"),
++    );
++    #[cfg(windows)]
++    let (src_url, repo, missing_repo) = {
++        let (_, src_url) = native_git_path_and_url(&workspace, "src");
++        let (repo, _) = native_git_path_and_url(&workspace, "dst");
++        let (missing_repo, _) = native_git_path_and_url(&workspace, "missing");
++        (src_url, repo, missing_repo)
++    };
+     let git = sandbox.git().expect("git facet");
+     let mut options = sandbox_driver::GitCloneOptions::default();
+     options.branch = Some("main".to_owned());
+     options.tag = Some("v1.0.0".to_owned());
+     options.depth = Some(1);
+-    git.clone_repo(&format!("file://{workspace}/src"), "dst", &options)
++    git.clone_repo(&src_url, "dst", &options)
+         .await
+         .expect("tag clone");
+ 
+-    let repo = format!("{workspace}/dst");
+     let status = git.status(&repo).await.expect("git status");
+     assert_eq!(status.current_branch.as_deref(), Some("main"));
+     assert!(!status.detached);
+@@ -946,19 +1090,13 @@ async fn tag_pinned_clone_attaches_the_admitted_branch() {
+     let mut missing = sandbox_driver::GitCloneOptions::default();
+     missing.branch = Some("main".to_owned());
+     missing.tag = Some("v9.9.9".to_owned());
+-    git.clone_repo(&format!("file://{workspace}/src"), "missing", &missing)
++    git.clone_repo(&src_url, "missing", &missing)
+         .await
+         .expect_err("missing tag fails");
+     let leftover = exec
+         .run(
+             &ExecSpec::new("git")
+-                .args([
+-                    "-C",
+-                    &format!("{workspace}/missing"),
+-                    "rev-parse",
+-                    "--verify",
+-                    "HEAD",
+-                ])
++                .args(["-C", &missing_repo, "rev-parse", "--verify", "HEAD"])
+                 .timeout(Duration::from_secs(10)),
+         )
+         .await
+@@ -983,7 +1121,7 @@ async fn normalized_git_drives_a_real_repository() {
+     let repo = format!("{workspace}/repo");
+ 
+     assert!(sandbox.capabilities().supports(Capability::Git));
+-    assert!(!sandbox.capabilities().git.native);
++    assert_eq!(sandbox.capabilities().git.native, cfg!(windows));
+     let git = sandbox.git().expect("git facet");
+     sandbox
+         .fs()
+@@ -1094,12 +1232,19 @@ async fn exec_and_stdio_preserve_high_exit_codes() {
+         let script = format!("exit {code}");
+         let result = sandbox
+             .exec()
+-            .run(&ExecSpec::bash(&script))
++            .run(&host_command(ExecSpec::bash(&script), &script))
+             .await
+             .expect("exec");
++        #[cfg(windows)]
++        let spawn = {
++            let [program, args @ ..] = native_exec::powershell_argv(&script);
++            SpawnSpec::new(program).args(args)
++        };
++        #[cfg(not(windows))]
++        let spawn = SpawnSpec::new("sh").args(["-c", &script]);
+         let process = sandbox
+             .exec()
+-            .spawn_stdio(&SpawnSpec::new("sh").args(["-c", &script]))
++            .spawn_stdio(&spawn)
+             .await
+             .expect("stdio");
+         assert_eq!(result.exit_code, Some(code));
+@@ -1155,16 +1300,13 @@ async fn designated_directories_attach_by_a_path_derived_id_from_any_provider()
+         .attach(created.id(), None)
+         .await
+         .expect("attach by directory id without a record");
+-    assert_eq!(
+-        attached.working_directory(),
+-        workspace.to_str().expect("utf-8")
+-    );
++    assert_eq!(tokio_fs::canonicalize(attached.working_directory()).await.expect("attached path"), workspace);
+     let result = attached
+         .exec()
+-        .run(&ExecSpec::bash("printf '%s' \"$PWD\""))
++        .run(&host_command(ExecSpec::bash("printf '%s' \"$PWD\""), "[Console]::Write([Environment]::CurrentDirectory)"))
+         .await
+         .expect("exec in the adopted directory");
+-    assert_eq!(result.stdout_lossy(), workspace.to_str().expect("utf-8"));
++    assert_eq!(result.stdout_lossy(), attached.working_directory());
+     let listed = other.list(&SandboxFilter::default()).await.expect("list");
+     assert!(
+         listed.iter().any(|status| status.id == *created.id()),
+@@ -1244,7 +1386,7 @@ async fn another_process_attaches_read_only_to_a_managed_workspace_by_path() {
+     );
+     let result = observed
+         .exec()
+-        .run(&ExecSpec::bash("printf '%s' \"$PWD\""))
++        .run(&host_command(ExecSpec::bash("printf '%s' \"$PWD\""), "[Console]::Write([Environment]::CurrentDirectory)"))
+         .await
+         .expect("exec in the observed workspace");
+     assert_eq!(
+@@ -1332,7 +1474,7 @@ async fn another_process_attaches_read_only_to_a_managed_workspace_by_path() {
+     );
+     let result = observed
+         .exec()
+-        .run(&ExecSpec::bash("cat keep"))
++        .run(&host_command(ExecSpec::bash("cat keep"), "[Console]::Write([IO.File]::ReadAllText('keep'))"))
+         .await
+         .expect("exec in a stopped sandbox's retained workspace");
+     assert_eq!(result.stdout_lossy(), "hello");
+@@ -1462,7 +1604,7 @@ async fn a_failed_persist_leaves_admission_with_the_live_state() {
+     );
+     let result = sandbox
+         .exec()
+-        .run(&ExecSpec::bash("exit 0"))
++        .run(&host_command(ExecSpec::bash("exit 0"), "exit 0"))
+         .await
+         .expect("a sandbox still reported Running admits work");
+     assert!(result.success());
+@@ -1479,7 +1621,7 @@ async fn a_failed_persist_leaves_admission_with_the_live_state() {
+         sandbox.describe().await.expect("describe").state,
+         SandboxState::Stopped
+     );
+-    let refused = sandbox.exec().run(&ExecSpec::bash("exit 0")).await;
++    let refused = sandbox.exec().run(&host_command(ExecSpec::bash("exit 0"), "exit 0")).await;
+     assert!(
+         matches!(&refused, Err(Error::Provider(error)) if error.message.contains("stopped")),
+         "a sandbox still reported Stopped refuses work: {refused:?}"
+@@ -1503,3 +1645,55 @@ async fn native_host_does_not_offer_bash_services() {
+     assert!(sandbox.services().is_none());
+     sandbox.delete().await.expect("delete");
+ }
++
++#[cfg(windows)]
++fn timeout_fixture(mode: &str) -> ExecSpec {
++    ExecSpec::new(env::current_exe().expect("test binary").to_string_lossy())
++        .args(["--exact", "windows_timeout_child", "--ignored", "--nocapture"])
++        .env_var("SD_TIMEOUT_CHILD", mode)
++        .timeout(Duration::from_secs(5))
++}
++
++#[cfg(windows)]
++#[test]
++#[ignore = "entry point for the Windows timeout tests"]
++#[expect(unsafe_code, reason = "close the dedicated child output handles for the EOF probe")]
++fn windows_timeout_child() {
++    use std::os::windows::io::AsRawHandle as _;
++    use windows_sys::Win32::Foundation::CloseHandle;
++    use std::os::windows::process::CommandExt as _;
++    use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
++
++    match env::var("SD_TIMEOUT_CHILD").as_deref() {
++        Ok("group") => {
++            // A new console process group still belongs to the workload job.
++            let mut child = process::Command::new(env::current_exe().expect("test binary"))
++                .args(["--exact", "windows_timeout_child", "--ignored", "--nocapture"])
++                .env("SD_TIMEOUT_CHILD", "sleep")
++                .creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
++                .spawn().expect("spawn new process group");
++            child.wait().expect("wait for process group");
++            return;
++        }
++        Ok("eof") => {
++            use std::io::Write as _;
++            std::io::stdout().write_all(b"before eof\n").expect("stdout");
++            std::io::stderr().write_all(b"before eof\n").expect("stderr");
++            // SAFETY: the launcher supplied distinct pipe handles. This
++            // subprocess never uses stdio again or returns to libtest.
++            unsafe {
++                if CloseHandle(std::io::stdout().as_raw_handle()) == 0
++                    || CloseHandle(std::io::stderr().as_raw_handle()) == 0 {
++                    process::exit(2);
++                }
++            }
++        }
++        Ok("sleep") => {}
++        _ => return,
++    }
++    if std::fs::write("fixture-ready", b"ready").is_err() {
++        process::exit(3);
++    }
++    std::thread::sleep(Duration::from_secs(30));
++    process::exit(4);
++}
+diff --git a/crates/sandbox-driver-host/tests/spawned.rs b/crates/sandbox-driver-host/tests/spawned.rs
+index 0e81a5a..8b47718 100644
+--- a/crates/sandbox-driver-host/tests/spawned.rs
++++ b/crates/sandbox-driver-host/tests/spawned.rs
+@@ -58,9 +58,12 @@ async fn spawned_plugin_passes_conformance() {
+     assert_eq!(provider.kind().as_str(), "host");
+ 
+     let specs = SpecFactory::new(|| SandboxSpec::new(SandboxSource::HostDirectory));
++    #[cfg(windows)]
++    let specs = specs.with_windows_commands();
+     let provider = Arc::new(provider);
+     let as_provider: Arc<dyn SandboxProvider> = Arc::clone(&provider) as Arc<dyn SandboxProvider>;
+     let report = Conformance::new(as_provider, specs).run().await;
++    eprintln!("{report}");
+     report.assert_pass();
+ 
+     provider
+diff --git a/crates/sandbox-driver-protocol/src/client/mod.rs b/crates/sandbox-driver-protocol/src/client/mod.rs
+index 21c9acf..cd681d0 100644
+--- a/crates/sandbox-driver-protocol/src/client/mod.rs
++++ b/crates/sandbox-driver-protocol/src/client/mod.rs
+@@ -936,8 +936,15 @@ mod tests {
+ 
+     #[tokio::test]
+     async fn shutdown_kills_a_plugin_that_never_acknowledges() {
+-        let mut child = Command::new("sh")
+-            .args(["-c", "read request; exec sleep 300"])
++        #[cfg(not(windows))]
++        let (program, args) = ("sh", &["-c", "read request; exec sleep 300"][..]);
++        #[cfg(windows)]
++        let (program, args) = ("powershell.exe", &[
++            "-NoProfile", "-NonInteractive", "-Command",
++            "$null = [Console]::ReadLine(); Start-Sleep -Seconds 300",
++        ][..]);
++        let mut child = Command::new(program)
++            .args(args)
+             .stdin(Stdio::piped())
+             .stdout(Stdio::piped())
+             .kill_on_drop(true)
+@@ -946,6 +953,7 @@ mod tests {
+         let reader = child.stdout.take().expect("stdout");
+         let writer = child.stdin.take().expect("stdin");
+         let provider = PluginProvider {
++            provider_facets: false,
+             client:       Client::start(
+                 reader,
+                 writer,
+diff --git a/crates/sandbox-driver-protocol/src/client/provider.rs b/crates/sandbox-driver-protocol/src/client/provider.rs
+index 88404ef..c273177 100644
+--- a/crates/sandbox-driver-protocol/src/client/provider.rs
++++ b/crates/sandbox-driver-protocol/src/client/provider.rs
+@@ -31,6 +31,7 @@ use crate::{TransportDiagnostics, TransportLimits, methods as m};
+ /// declared set. The background read and write tasks end when the
+ /// transport closes or the provider is dropped.
+ pub struct PluginProvider {
++    pub(super) provider_facets: bool,
+     pub(super) client:       Arc<Client>,
+     pub(super) kind:         ProviderKind,
+     pub(super) capabilities: Capabilities,
+@@ -83,7 +84,7 @@ impl PluginProvider {
+             ));
+         }
+         let mut capabilities = result.capabilities;
+-        mask_wire_capabilities(&mut capabilities);
++        mask_wire_capabilities(&mut capabilities, result.provider_facets);
+         let snapshots = capabilities.snapshots.is_some().then(|| ProviderSnapshots {
+             client: Arc::clone(&client),
+         });
+@@ -93,6 +94,7 @@ impl PluginProvider {
+         Ok(Self {
+             client,
+             kind: result.provider.kind,
++            provider_facets: result.provider_facets,
+             capabilities,
+             snapshots,
+             volumes,
+@@ -274,14 +276,13 @@ impl PluginProvider {
+ 
+     fn wrap_handle(
+         &self,
+-        mut info: m::HandleInfo,
++        info: m::HandleInfo,
+         events: Option<EventContext>,
+     ) -> Arc<dyn Sandbox> {
+-        mask_wire_capabilities(&mut info.capabilities);
+         if let Some(context) = &events {
+             self.client.remember_event_context(&info.status.id, context);
+         }
+-        Arc::new(SandboxHandle::new(Arc::clone(&self.client), info, events))
++        Arc::new(SandboxHandle::new(Arc::clone(&self.client), info, events, self.provider_facets))
+     }
+ }
+ 
+@@ -529,14 +530,10 @@ impl VolumeProvider for ProviderVolumes {
+ }
+ 
+ /// Removes capabilities the protocol cannot deliver through the wire.
+-/// Native search/service passthrough and local shell commands remain
+-/// process-local; everything else, streamed stdin, the effective
+-/// environment, and the provider's own git clone included, crosses in
+-/// version 2. `git.native` stays as declared: when true the host sends
+-/// `git/clone` so the plugin runs its native clone, and the host derives
+-/// the remaining operations either way.
+-fn mask_wire_capabilities(capabilities: &mut Capabilities) {
+-    capabilities.search.native = false;
++/// Older peers derive search through exec. Native services and local
++/// shell commands remain process-local for all version 2 peers.
++pub(super) fn mask_wire_capabilities(capabilities: &mut Capabilities, provider_facets: bool) {
++    capabilities.search.native &= provider_facets;
+     capabilities.services.native = false;
+     capabilities.access.shell_command = false;
+ }
+diff --git a/crates/sandbox-driver-protocol/src/client/sandbox.rs b/crates/sandbox-driver-protocol/src/client/sandbox.rs
+index be6e818..e69a047 100644
+--- a/crates/sandbox-driver-protocol/src/client/sandbox.rs
++++ b/crates/sandbox-driver-protocol/src/client/sandbox.rs
+@@ -15,6 +15,8 @@ use sandbox_driver::{
+     SandboxStatus, SnapshotId, SshAccess, SshAccessInfo, Vnc, VncConnection, WebTerminal,
+ };
+ 
++use sandbox_driver::{GrepMatch, GrepOptions, Search, WalkOptions, WalkedFile};
++
+ use super::Client;
+ use super::exec::{SandboxExec, SandboxOneShot};
+ use super::fs::SandboxFs;
+@@ -140,18 +142,39 @@ pub(super) struct SandboxHandle {
+     events:            Option<EventContext>,
+ }
+ 
++#[async_trait]
++impl Search for SandboxHandle {
++    async fn grep(&self, pattern: &str, base: &str, options: &GrepOptions) -> Result<Vec<GrepMatch>> {
++        self.client.call(m::SEARCH_GREP, &self.search_params(base, (pattern, options))).await
++    }
++
++    async fn glob(&self, pattern: &str, base: &str) -> Result<Vec<String>> {
++        self.client.call(m::SEARCH_GLOB, &self.search_params(base, pattern)).await
++    }
++
++    async fn walk(&self, base: &str, options: &WalkOptions) -> Result<Vec<WalkedFile>> {
++        self.client.call(m::SEARCH_WALK, &self.search_params(base, options)).await
++    }
++}
++
+ impl SandboxHandle {
++    fn search_params<T>(&self, base: &str, query: T) -> m::SearchParams<T> {
++        m::SearchParams { sandbox_id: self.id.as_str().to_owned(), base: base.to_owned(), query }
++    }
++
+     pub(super) fn new(
+         client: Arc<Client>,
+         info: m::HandleInfo,
+         events: Option<EventContext>,
++        provider_facets: bool,
+     ) -> Self {
+         let m::HandleInfo {
+             status,
+-            capabilities,
++            mut capabilities,
+             working_directory,
+             runtime_directory,
+         } = info;
++        super::provider::mask_wire_capabilities(&mut capabilities, provider_facets);
+         let id = status.id;
+         Self {
+             exec: SandboxExec {
+@@ -159,6 +182,7 @@ impl SandboxHandle {
+                 sandbox_id: id.clone(),
+             },
+             git: SandboxGit {
++                provider_facets,
+                 client:            Arc::clone(&client),
+                 sandbox_id:        id.clone(),
+                 exec:              SandboxExec {
+@@ -300,6 +324,7 @@ impl Sandbox for SandboxHandle {
+             Arc::clone(&self.client),
+             info,
+             self.events.clone(),
++            self.git.provider_facets,
+         )))
+     }
+ 
+@@ -367,6 +392,10 @@ impl Sandbox for SandboxHandle {
+         &self.fs
+     }
+ 
++    fn provider_search(&self) -> Option<&dyn Search> {
++        self.capabilities.search.native.then_some(self as &dyn Search)
++    }
++
+     fn provider_git(&self) -> Option<&dyn Git> {
+         // A plugin whose clone is exec-derived runs exactly what the host's
+         // derived git runs, so the host derives every operation itself and
+@@ -428,11 +457,10 @@ impl Sandbox for SandboxHandle {
+     }
+ }
+ 
+-/// The host side of a plugin sandbox's git facet, selected when the
+-/// plugin declares `git.native`: clone crosses the wire so the plugin runs
+-/// its native clone (Daytona's toolbox clone, say), and every other
+-/// operation is exec-derived here.
++/// Native clone and negotiated credential updates run on the plugin.
++/// All other operations use the existing sandbox exec channel.
+ pub(super) struct SandboxGit {
++    provider_facets: bool,
+     client:            Arc<Client>,
+     sandbox_id:        SandboxId,
+     exec:              SandboxExec,
+@@ -512,6 +540,14 @@ impl Git for SandboxGit {
+         repo_path: &str,
+         credentials: Option<&GitCredentials>,
+     ) -> Result<()> {
++        if self.provider_facets {
++            let _: m::Empty = self.client.call(m::GIT_AMBIENT, &m::AmbientParams {
++                sandbox_id: self.sandbox_id.as_str().to_owned(),
++                repo: repo_path.to_owned(),
++                credentials: credentials.cloned(),
++            }).await?;
++            return Ok(());
++        }
+         self.derived()
+             .set_ambient_credentials(repo_path, credentials)
+             .await
+diff --git a/crates/sandbox-driver-protocol/src/lib.rs b/crates/sandbox-driver-protocol/src/lib.rs
+index 1ff6525..85867d8 100644
+--- a/crates/sandbox-driver-protocol/src/lib.rs
++++ b/crates/sandbox-driver-protocol/src/lib.rs
+@@ -12,11 +12,11 @@
+ //! filesystem, list/attach, snapshot and volume services, bidirectional
+ //! stdio and PTY, provider and snapshot logs, the effective environment,
+ //! preview-URL, SSH, web-terminal, and VNC access facets, the provider's
+-//! own git clone (`git/clone`), plugin→host `host/event` notifications,
++//! own git clone, negotiated search and ambient credentials, plugin→host `host/event` notifications,
+ //! and plugin binaries spawned over stdio ([`serve_stdio`],
+ //! [`PluginProvider::spawn`]). Control messages are JSON on the plugin's
+ //! stdio; every byte stream rides a per-operation Unix-socket data
+-//! channel ([`channel`]). Native search/service passthrough, local shell
++//! channel ([`channel`]). Native service passthrough, local shell
+ //! commands, and `host/credentials` remain deferred.
+ //!
+ //! The normative wire specification is `docs/protocol.md` at the
+diff --git a/crates/sandbox-driver-protocol/src/methods.rs b/crates/sandbox-driver-protocol/src/methods.rs
+index 5759760..6a3b94b 100644
+--- a/crates/sandbox-driver-protocol/src/methods.rs
++++ b/crates/sandbox-driver-protocol/src/methods.rs
+@@ -73,6 +73,24 @@ pub const FS_CREATE_DIR: &str = "fs/create_dir";
+ pub const FS_RENAME: &str = "fs/rename";
+ pub const FS_SET_PERMISSIONS: &str = "fs/set_permissions";
+ pub const GIT_CLONE: &str = "git/clone";
++pub const GIT_AMBIENT: &str = "git/set_ambient_credentials";
++pub const SEARCH_GREP: &str = "search/grep";
++pub const SEARCH_GLOB: &str = "search/glob";
++pub const SEARCH_WALK: &str = "search/walk";
++
++#[derive(Serialize, Deserialize)]
++pub(crate) struct AmbientParams {
++    pub sandbox_id: String,
++    pub repo: String,
++    pub credentials: Option<sandbox_driver::GitCredentials>,
++}
++
++#[derive(Serialize, Deserialize)]
++pub(crate) struct SearchParams<T> {
++    pub sandbox_id: String,
++    pub base: String,
++    pub query: T,
++}
+ 
+ pub const SNAPSHOT_CREATE: &str = "snapshot/create";
+ pub const SNAPSHOT_GET: &str = "snapshot/get";
+@@ -157,6 +175,10 @@ pub struct InitializeParams {
+ 
+ #[derive(Debug, Serialize, Deserialize)]
+ pub struct InitializeResult {
++    /// A version 2 peer without this extension derives search and
++    /// credential management on the client as before.
++    #[serde(default)]
++    pub provider_facets: bool,
+     pub protocol_version: u32,
+     pub provider:         ProviderInfo,
+     pub capabilities:     Capabilities,
+diff --git a/crates/sandbox-driver-protocol/src/server/access.rs b/crates/sandbox-driver-protocol/src/server/access.rs
+index 0577007..52042db 100644
+--- a/crates/sandbox-driver-protocol/src/server/access.rs
++++ b/crates/sandbox-driver-protocol/src/server/access.rs
+@@ -1,10 +1,10 @@
+-//! `access/*` and `git/clone`: the sandbox facets a host reaches by
++//! `access/*` and negotiated Git and search operations: the sandbox facets a host reaches by
+ //! request rather than by stream.
+ 
+ use std::sync::Arc;
+ use std::time::Duration;
+ 
+-use sandbox_driver::{Capability, Error, Git};
++use sandbox_driver::{Capability, Error, Git, GrepOptions, Search, WalkOptions};
+ use serde_json::Value;
+ 
+ use super::{DispatchError, ServerState, parse, to_value};
+@@ -16,6 +16,31 @@ pub(super) async fn dispatch(
+     params: Value,
+ ) -> Result<Value, DispatchError> {
+     match method {
++        m::GIT_AMBIENT => {
++            let request: m::AmbientParams = parse(params)?;
++            let handle = state.sandbox(&request.sandbox_id).await?;
++            let git = handle.git().ok_or_else(|| Error::unsupported(Capability::Git))?;
++            git.set_ambient_credentials(&request.repo, request.credentials.as_ref()).await?;
++            to_value(&m::Empty)
++        }
++        m::SEARCH_GREP => {
++            let request: m::SearchParams<(String, GrepOptions)> = parse(params)?;
++            let handle = state.sandbox(&request.sandbox_id).await?;
++            let search = handle.search().ok_or_else(|| Error::unsupported(Capability::Search))?;
++            to_value(&search.grep(&request.query.0, &request.base, &request.query.1).await?)
++        }
++        m::SEARCH_GLOB => {
++            let request: m::SearchParams<String> = parse(params)?;
++            let handle = state.sandbox(&request.sandbox_id).await?;
++            let search = handle.search().ok_or_else(|| Error::unsupported(Capability::Search))?;
++            to_value(&search.glob(&request.query, &request.base).await?)
++        }
++        m::SEARCH_WALK => {
++            let request: m::SearchParams<WalkOptions> = parse(params)?;
++            let handle = state.sandbox(&request.sandbox_id).await?;
++            let search = handle.search().ok_or_else(|| Error::unsupported(Capability::Search))?;
++            to_value(&search.walk(&request.base, &request.query).await?)
++        }
+         m::GIT_CLONE => {
+             let request: m::GitCloneParams = parse(params)?;
+             let handle = state.sandbox(&request.sandbox_id).await?;
+diff --git a/crates/sandbox-driver-protocol/src/server/mod.rs b/crates/sandbox-driver-protocol/src/server/mod.rs
+index d20613c..8370a58 100644
+--- a/crates/sandbox-driver-protocol/src/server/mod.rs
++++ b/crates/sandbox-driver-protocol/src/server/mod.rs
+@@ -670,7 +670,7 @@ async fn dispatch(
+         "one_shot" => exec::dispatch(state, method, params, io_permit).await,
+         "pty" => sessions::dispatch(state, method, params, io_permit).await,
+         "fs" => fs::dispatch(state, method, params, io_permit).await,
+-        "git" | "access" => access::dispatch(state, method, params).await,
++        "git" | "access" | "search" => access::dispatch(state, method, params).await,
+         "logs" | "stream" | "snapshot" | "volume" => {
+             services::dispatch(state, method, params, io_permit, stream).await
+         }
+@@ -727,6 +727,7 @@ fn initialize(state: &ServerState, params: Value) -> Result<Value, DispatchError
+     // host is already waiting on were named against it.
+     let _ = state.transport.set(request.data_transport);
+     to_value(&m::InitializeResult {
++        provider_facets: true,
+         protocol_version: m::PROTOCOL_VERSION,
+         provider:         m::ProviderInfo {
+             kind:    state.provider.kind().clone(),
+diff --git a/crates/sandbox-driver-protocol/tests/compat.rs b/crates/sandbox-driver-protocol/tests/compat.rs
+index 3989f0c..3c71be9 100644
+--- a/crates/sandbox-driver-protocol/tests/compat.rs
++++ b/crates/sandbox-driver-protocol/tests/compat.rs
+@@ -727,3 +727,19 @@ fn unknown_or_underspecified_error_kinds_fall_back_to_the_report() {
+     };
+     assert_eq!(provider.code.as_deref(), Some("not_found"));
+ }
++
++#[test]
++fn provider_facets_require_explicit_advertisement() {
++    use sandbox_driver_protocol::methods::InitializeResult;
++
++    let mut message = serde_json::json!({
++        "provider": { "kind": "host", "version": "1" },
++        "protocol_version": 2,
++        "capabilities": Capabilities::minimal(sandbox_driver::Isolation::None)
++    });
++    let legacy: InitializeResult = serde_json::from_value(message.clone()).expect("old peer");
++    assert!(!legacy.provider_facets);
++    message["provider_facets"] = serde_json::json!(true);
++    let current: InitializeResult = serde_json::from_value(message).expect("current peer");
++    assert!(current.provider_facets);
++}
+diff --git a/crates/sandbox-driver-protocol/tests/roundtrip.rs b/crates/sandbox-driver-protocol/tests/roundtrip.rs
+index 9b29ff0..81c1c2b 100644
+--- a/crates/sandbox-driver-protocol/tests/roundtrip.rs
++++ b/crates/sandbox-driver-protocol/tests/roundtrip.rs
+@@ -421,7 +421,7 @@ impl AsyncWrite for ByteSink {
+ async fn derived_git_is_selected_transparently_over_the_wire() {
+     let provider = connect().await;
+     assert!(provider.capabilities().supports(Capability::Git));
+-    assert!(!provider.capabilities().git.native);
++    assert_eq!(provider.capabilities().git.native, cfg!(windows));
+     let sandbox = provider.create(&host_spec(), None).await.expect("create");
+ 
+     let result = sandbox
+@@ -460,6 +460,22 @@ async fn derived_pinned_clone_through_a_plugin_sandbox_attaches_the_branch() {
+     let workspace = sandbox.working_directory().to_owned();
+ 
+     // A source repo whose main advanced past the commit being pinned.
++    #[cfg(windows)]
++    let workspace = {
++        let path = workspace.strip_prefix(r"\\?\").unwrap_or(&workspace);
++        format!("/{}", path.replace('\\', "/"))
++    };
++    #[cfg(windows)]
++    let setup = sandbox.exec().run(&ExecSpec::new("powershell.exe").args([
++        "-NoProfile", "-NonInteractive", "-Command",
++        "function Invoke-FixtureGit { & git -c core.hooksPath=/dev/null -c commit.gpgsign=false -c user.name=T -c user.email=t@example.com @args; if ($LASTEXITCODE) { exit $LASTEXITCODE } }
++         Invoke-FixtureGit init -q -b main src
++         Invoke-FixtureGit -C src commit -q --allow-empty -m one
++         Invoke-FixtureGit -C src rev-parse HEAD
++         Invoke-FixtureGit -C src commit -q --allow-empty -m two
++         Invoke-FixtureGit -C src config uploadpack.allowReachableSHA1InWant true",
++    ]).timeout(Duration::from_secs(30))).await.expect("source repo setup");
++    #[cfg(not(windows))]
+     let setup = sandbox
+         .exec()
+         .run(
+@@ -852,14 +868,29 @@ async fn native_git_clone_is_routed_through_the_plugin() {
+     let provider = PluginProvider::connect(host_read, host_write)
+         .await
+         .expect("handshake");
+-    // A native clone survives the wire mask; only search, services, and
+-    // shell commands are forced off.
++    // The negotiated search and clone capabilities survive the wire mask.
+     assert!(provider.capabilities().git.native);
+-    assert!(!provider.capabilities().search.native);
++    assert_eq!(provider.capabilities().search.native, cfg!(windows));
+ 
+     let sandbox = provider.create(&host_spec(), None).await.expect("create");
+     assert!(sandbox.capabilities().git.native);
+     let workspace = sandbox.working_directory().to_owned();
++    #[cfg(windows)]
++    let workspace = {
++        let path = workspace.strip_prefix(r"\\?\").unwrap_or(&workspace);
++        format!("/{}", path.replace('\\', "/"))
++    };
++    #[cfg(windows)]
++    let setup = sandbox.exec().run(&ExecSpec::new("powershell.exe").args([
++        "-NoProfile", "-NonInteractive", "-Command",
++        "function Invoke-FixtureGit { & git -c core.hooksPath=/dev/null -c commit.gpgsign=false -c user.name=T -c user.email=t@example.com @args; if ($LASTEXITCODE) { exit $LASTEXITCODE } }
++         Invoke-FixtureGit init -q -b main src
++         Invoke-FixtureGit -C src commit -q --allow-empty -m one
++         Invoke-FixtureGit -C src rev-parse HEAD
++         Invoke-FixtureGit -C src commit -q --allow-empty -m two
++         Invoke-FixtureGit -C src config uploadpack.allowReachableSHA1InWant true",
++    ]).timeout(Duration::from_secs(30))).await.expect("source repo setup");
++    #[cfg(not(windows))]
+     let setup = sandbox
+         .exec()
+         .run(
+diff --git a/crates/sandbox-driver/src/derived/git/credentials.rs b/crates/sandbox-driver/src/derived/git/credentials.rs
+index 950ad28..bd06759 100644
+--- a/crates/sandbox-driver/src/derived/git/credentials.rs
++++ b/crates/sandbox-driver/src/derived/git/credentials.rs
+@@ -211,7 +211,7 @@ impl DerivedGit<'_> {
+             tokio::task::spawn_blocking(move || write(&store, entry.as_deref()))
+                 .await.map_err(|e| Error::io("joining credential store update", std::io::Error::other(e)))?
+                 .map_err(|e| Error::io("updating the private Git credential store", e))?;
+-            let result = self.exec.run(&super::command::git_native_spec(&config, repo_path)).await?;
++            let result = self.exec.get().run(&super::command::git_native_spec(&config, repo_path)).await?;
+             if result.success() || (!installing && result.exit_code == Some(5)) {
+                 return Ok(());
+             }
+diff --git a/crates/sandbox-driver/src/derived/git/mod.rs b/crates/sandbox-driver/src/derived/git/mod.rs
+index 9076903..c199816 100644
+--- a/crates/sandbox-driver/src/derived/git/mod.rs
++++ b/crates/sandbox-driver/src/derived/git/mod.rs
+@@ -23,6 +23,40 @@ use crate::git::{
+     GitPushOptions, GitStatus, validate_argument, validate_config_key, validate_object_name,
+ };
+ 
++// A provider facet can outlive the call that constructs the sandbox.
++// Keep the ordinary derived path borrowed and share the Host executor
++// across the sandbox and its native credential implementation.
++enum GitExec<'e> {
++    Borrowed(&'e dyn Exec),
++    #[cfg(windows)]
++    Shared(std::sync::Arc<dyn Exec>),
++}
++
++impl GitExec<'_> {
++    fn get(&self) -> &dyn Exec {
++        match self {
++            Self::Borrowed(exec) => *exec,
++            #[cfg(windows)]
++            Self::Shared(exec) => exec.as_ref(),
++        }
++    }
++}
++
++#[cfg(windows)]
++impl DerivedGit<'static> {
++    /// A Windows Host using its own protected file writer for Git credentials.
++    pub fn windows_host(
++        exec: std::sync::Arc<dyn Exec>,
++        writer: fn(&str, Option<&str>) -> std::io::Result<()>,
++    ) -> Self {
++        Self {
++            exec: GitExec::Shared(exec),
++            runtime_directory: None,
++            private_store: Some(writer),
++        }
++    }
++}
++
+ /// Exec-derived [`Git`]: plumbing over the `git` CLI.
+ ///
+ /// The sandbox environment must provide a `git` executable on `PATH`.
+@@ -33,16 +67,16 @@ use crate::git::{
+ /// a git credential store file under the sandbox's runtime directory, or
+ /// inside the repository's git directory when the sandbox has none.
+ pub struct DerivedGit<'e> {
+-    exec:              &'e dyn Exec,
++    exec:              GitExec<'e>,
+     runtime_directory: Option<&'e str>,
+     #[cfg(windows)]
+-    pub(crate) private_store: Option<fn(&str, Option<&str>) -> std::io::Result<()>>,
++    private_store: Option<fn(&str, Option<&str>) -> std::io::Result<()>>,
+ }
+ 
+ impl<'e> DerivedGit<'e> {
+     pub fn new(exec: &'e dyn Exec) -> Self {
+         Self {
+-            exec,
++            exec: GitExec::Borrowed(exec),
+             runtime_directory: None,
+             #[cfg(windows)]
+             private_store: None,
+@@ -116,7 +150,7 @@ impl<'e> DerivedGit<'e> {
+     }
+ 
+     async fn run_spec(&self, label: &str, spec: ExecSpec) -> Result<ExecResult> {
+-        let result = self.exec.run(&spec).await?;
++        let result = self.exec.get().run(&spec).await?;
+         if result.success() {
+             return Ok(result);
+         }
+@@ -290,7 +324,7 @@ impl Git for DerivedGit<'_> {
+             None,
+             merge_base.timeout,
+         );
+-        let result = self.exec.run(&spec).await?;
++        let result = self.exec.get().run(&spec).await?;
+         match result.exit_code {
+             Some(0) if result.termination == Termination::Exited => Ok(true),
+             Some(1) if result.termination == Termination::Exited => Ok(false),
+diff --git a/crates/sandbox-driver/src/git.rs b/crates/sandbox-driver/src/git.rs
+index 2c0c464..f4264a7 100644
+--- a/crates/sandbox-driver/src/git.rs
++++ b/crates/sandbox-driver/src/git.rs
+@@ -166,18 +166,6 @@ impl<'a> GitFacet<'a> {
+         }
+     }
+ 
+-    /// Use a provider-local private file writer only for a Windows Host.
+-    /// Remote providers keep their sandbox-side credential storage.
+-    #[cfg(windows)]
+-    pub fn windows_host(
+-        exec: &'a dyn Exec,
+-        writer: fn(&str, Option<&str>) -> std::io::Result<()>,
+-    ) -> Self {
+-        let mut git = DerivedGit::new(exec);
+-        git.private_store = Some(writer);
+-        Self { implementation: GitImplementation::Derived(git) }
+-    }
+-
+     fn implementation(&self) -> &dyn Git {
+         match &self.implementation {
+             GitImplementation::Provider(git) => *git,
+diff --git a/docs/design.md b/docs/design.md
+index 207b772..2ddbb5c 100644
+--- a/docs/design.md
++++ b/docs/design.md
+@@ -143,12 +143,12 @@ Per-sandbox functionality is grouped into small **facet traits** (per the style
+ 
+ | Facet | Contents | Host | Docker | Daytona | boxd |
+ | --- | --- | --- | --- | --- | --- |
+-| `Exec` (core) | Buffered run; streaming run (callback sink, stdin, term/kill, timeout); literal argv, Bash as a helper | ✔ | ✔ | ✔ (streams via log-poll fallback) | ✔ |
++| `Exec` (core) | Buffered run; streaming run (callback sink, stdin, term/kill, timeout); literal argv, Bash as a helper | native argv on Windows, implicit Bash refused | ✔ | ✔ (streams via log-poll fallback) | ✔ |
+ | `StdioProcess` | Spawn long-lived bidirectional process (ACP backends) | ✔ | ✔ | ✔ (command sessions; UTF-8 payloads only — the ACP case) | ? |
+-| `Filesystem` (core) | read/write/delete/exists/stat/list/move/mkdir/permissions, upload/download (binary-safe, chunked) | native | native | native (toolbox FS) | ✔ |
+-| `Search` (core, derived) | grep, glob, walk — default impl derived from `Exec` (rg with grep/find fallback); provider may override | derived | derived | derived (native find/replace exists) | derived |
+-| `Git` | clone, fetch, status, add, add_all, commit, push, pull, branches, checkout, rev_parse, is_ancestor, diff (entries, numstat, patch), log, blob sizes and contents, config_set, untracked_files, set_ambient_credentials — low-level plumbing only, hardened by default (no hooks, fsmonitor, path quoting, or signing; read verbs refuse the file transport); providers hide native, derived, or hybrid selection; per-call credentials for the facet's own network operations, a credential store for the workload's git commands; over the wire, clone is the plugin's own (`git/clone`) and the rest derive on the host | derived | derived | hybrid: native branch clone, derived pinned clone and remainder | derived |
+-| `Services` (derived) | Background processes that outlive their exec (MCP servers, dev servers): spawn / status / logs / stop, plus wait_for_port (readiness of a listener) and listening_ports (what listens where) — default impl derived from `Exec` (`setsid` + pidfile, fabro's proven pattern); state is per-boot | derived | derived | derived | derived |
++| `Filesystem` (core) | read/write/delete/exists/stat/list/move/mkdir/permissions, upload/download (binary-safe, chunked) | native, Unix modes unavailable on Windows | native | native (toolbox FS) | ✔ |
++| `Search` (core, derived) | grep, glob, walk — default impl derived from `Exec` (rg with grep/find fallback); provider may override | native on Windows, otherwise derived | derived | derived (native find/replace exists) | derived |
++| `Git` | clone, fetch, status, add, add_all, commit, push, pull, branches, checkout, rev_parse, is_ancestor, diff (entries, numstat, patch), log, blob sizes and contents, config_set, untracked_files, set_ambient_credentials — low-level plumbing only, hardened by default (no hooks, fsmonitor, path quoting, or signing; read verbs refuse the file transport); providers hide native, derived, or hybrid selection; per-call credentials for the facet's own network operations, a credential store for the workload's git commands; the plugin can serve clone and negotiated ambient credential updates | hybrid on Windows with private credential storage, otherwise derived | derived | hybrid: native branch clone, derived pinned clone and remainder | derived |
++| `Services` (derived) | Background processes that outlive their exec (MCP servers, dev servers): spawn / status / logs / stop, plus wait_for_port (readiness of a listener) and listening_ports (what listens where) — default impl derived from `Exec` (`setsid` + pidfile, fabro's proven pattern); state is per-boot | unavailable on Windows, otherwise derived | derived | derived | derived |
+ | `Pty` | create/resize/kill + bidirectional byte stream (fabro's `TerminalSession`) | ✔ | ✔ (exec+tty) | ✔ (websocket) | ✔ (console) |
+ | `Logs` | Provider-side logs: build/provision logs, entrypoint output, sandbox event log; streaming follow | — | ✔ (container logs) | ✔ | ? |
+ | `OneShot` | Ephemeral containers in the sandbox's world: same workspace, same network namespace, own image (registry or built from the workspace); stream, term/kill, timeout; ended by the sandbox's `stop`/`delete` | — | ✔ (workspace volume, `container:` network) | ✔ (with nested Docker configured) | — |
+@@ -163,7 +163,7 @@ Legend: ✔ supported · \~ partial/approximated · — unsupported (facet retur
+ 
+ Notes:
+ 
+-- **Services hide native-versus-derived selection.** `Sandbox::services()` returns one normalized facet or `None`. Host, Docker, and Daytona use the shared exec-derived `setsid`/pidfile implementation; a provider with native service management can override it. Derived services require `bash`, `mktemp`, `basename`, `cat`, `tail`, `seq`, and `sleep`; `setsid` is optional. Service state is per-boot, and ids from before a sandbox restart report not running.
++- **Services hide native-versus-derived selection.** `Sandbox::services()` returns one normalized facet or `None`. Unix Host, Docker, and Daytona use the shared exec-derived `setsid`/pidfile implementation; a provider with native service management can override it. Derived services require `bash`, `mktemp`, `basename`, `cat`, `tail`, `seq`, and `sleep`; `setsid` is optional. Service state is per-boot, and ids from before a sandbox restart report not running.
+ - **Search and Git hide implementation selection.** `Sandbox::search()` and `Sandbox::git()` return normalized facets or `None`; callers never construct a fallback. Host, Docker, and Daytona derive Search through `Exec`. Search requires `find`, `grep`, and `head`; `rg` is optional acceleration. Daytona follows Fabro's battle-tested Git hybrid: native toolbox clone for a branch, then exec-derived status, add, commit, push, pull, branch, and checkout operations. A clone pinned to a commit or tag is exec-derived on Daytona too: the toolbox clones the branch and checks the pin out afterwards, which cannot honor a pin outside a shallow window and fails outright for a local remote, while the derived clone fetches the pin itself. Host and Docker derive every Git operation.
+ - **Derived git is hardened by default.** Every derived git call disables background maintenance, repository hooks, the fsmonitor daemon, path quoting, and commit and tag signing, and runs with terminal prompts and external diff drivers off; the read verbs (`rev_parse`, `is_ancestor`, the diffs, `log`, the blob reads, `untracked_files`) also refuse the file transport. A consumer that wants a hook to run runs it itself.
+ - **Git is a sandbox environment prerequisite.** When `git.supported` is true, the image, snapshot, or Host environment must provide a `git` executable on `PATH`. Providers do not probe for it. Daytona also requires it because only clone is native; the remaining operations use the executable. A missing executable is a non-conforming environment, not a reason for callers to choose another implementation; a command that fails because of it is classified `GitFailureKind::GitUnavailable` so the caller can say so.
+@@ -618,4 +618,4 @@ Each of these is implementable over `Exec`/`Git`/core — the fabro survey confi
+ 13. **Provider health is a report, not an error**: `health()` always answers; non-`ok` statuses (`unreachable`, `unauthorized` with `missing_permissions`) are successful responses, and `Err` is reserved for the check itself failing.
+ 14. **Git is an environment prerequisite when advertised.** Images and snapshots used by Docker or Daytona, and the Host process environment, provide `git` on `PATH`. Providers do not probe for it or change immutable capabilities based on guest package discovery.
+ 15. **Services are normalized when advertised.** `services.supported` reports complete availability; `services.native` is diagnostic only. The sandbox chooses the provider implementation or `DerivedServices`, so consumers never construct the fallback.
+-16. **Search is normalized when advertised.** `search.supported` reports complete availability; `search.native` is diagnostic only. The sandbox chooses the provider implementation or `DerivedSearch`. Derived Search requires `find`, `grep`, and `head`; `rg` remains optional.
++16. **Search is normalized when advertised.** `search.supported` reports complete availability; The plugin client routes native search to peers that advertise `provider_facets`. The sandbox chooses the provider implementation or `DerivedSearch`. Derived Search requires `find`, `grep`, and `head`; `rg` remains optional.
+diff --git a/docs/protocol.md b/docs/protocol.md
+index 6e48a12..534e7c1 100644
+--- a/docs/protocol.md
++++ b/docs/protocol.md
+@@ -317,18 +317,13 @@ Rules:
+   work; an undeclared operation must fail with the `unsupported` error
+   kind (§7). Capabilities optimize failure timing; the error is still
+   the enforcement.
+-- **The wire mask.** Native search/service passthrough and local shell
+-  commands do not cross the wire. A host forces `search.native`,
+-  `services.native`, and `access.shell_command` to false.
+-  `search.supported`, `git.supported`, and `services.supported` remain true when
+-  the complete facets can run through `exec/stream`; the host then selects the
+-  exec-derived implementations for search and services. `git.native`
+-  crosses as declared and selects the clone path: when true the host
+-  sends `git/clone` (§8.6) so the plugin runs its native clone; when
+-  false the host's exec-derived clone is the plugin's own implementation
+-  and runs host-side. Either way a plugin and an in-process provider
+-  select the same implementation, and the host derives every other git
+-  operation. Streamed stdin
++- **The wire mask.** The optional `provider_facets` boolean on the
++  `initialize` result defaults to false. With it enabled, `search.native`
++  selects the plugin search methods and `git.native` selects both plugin
++  clone and ambient credential management (§8.6). Otherwise the client
++  masks native search and derives search and credential management through
++  exec. The client always masks `services.native` and `access.shell_command`.
++  The plugin handles clone whenever `git.native` is true. Streamed stdin
+   (`exec.stdin_stream`) and the effective environment
+   (`exec.environment`) cross as declared.
+ - `one_shot` is a nullable object `{"build": false}`: non-null authorizes
+@@ -689,7 +684,7 @@ file crosses in pieces without paging by the host. Providers can stream
+ file content with bounded memory; providers whose native APIs require
+ complete byte arrays may still buffer it.
+ 
+-### 8.6 Git
++### 8.6 Git and native search
+ 
+ Available when `git.supported` is true. The plugin runs the clone with
+ the sandbox's own git implementation — native (Daytona's toolbox),
+@@ -697,15 +692,21 @@ derived (Host and Docker), or hybrid — exactly as it would in-process.
+ A host sends it when the sandbox declares `git.native`; for a sandbox
+ that does not, the host's exec-derived clone is the same implementation
+ the plugin would run, so the host runs it locally through `exec/stream`.
+-Both transports therefore select one implementation. Every other git
+-operation (fetch, status, add, add_all, commit, push, pull, branches,
+-checkout, rev_parse, is_ancestor, the diff views, log, blob sizes and
+-contents, config_set, untracked_files, and the ambient credential store)
+-is exec-derived on the host and has no wire method; the host places a sandbox's credential store under the
+-`runtime_directory` the plugin reported at create or attach.
++With `provider_facets` and `git.native`, the plugin also manages the
++ambient credential store. Null credentials remove the store and its helper
++entry. The request contains sensitive data and must never be logged.
++Other Git operations continue to use the sandbox exec interface.
++
++With `provider_facets` and `search.native`, the client sends search requests
++to the plugin. Results are JSON arrays bounded by the control frame limit.
++Search options and results use the same field names as the Search API.
+ 
+ | method | params | result |
+ | --- | --- | --- |
++| `search/grep` | `{sandbox_id, base, query:[pattern, GrepOptions]}` | `GrepMatch[]` |
++| `search/glob` | `{sandbox_id, base, query:pattern}` | `string[]` |
++| `search/walk` | `{sandbox_id, base, query:WalkOptions}` | `WalkedFile[]` |
++| `git/set_ambient_credentials` | `{sandbox_id, repo, credentials:{username,password} or null}` | `{}` |
+ | `git/clone` | `{sandbox_id, url, target_path, options:{branch?, commit?, tag?, depth?, credentials?:{username,password}}}` | `{}` |
+ 
+ `target_path` resolves against the sandbox working directory when
+@@ -1094,7 +1095,7 @@ version-1 `fs/read` or `fs/write` shape is a `-32600` here.
+ 
+ ## 14. Deferred beyond version 2
+ 
+-Native search/service passthrough, local `shell_command`, and
++Native service passthrough, local `shell_command`, and
+ `host/credentials` (per-call secret fetches from the host) remain
+ deferred. They are masked or absent per §5.
+ 
+-- 
+2.56.1.windows.2
+
