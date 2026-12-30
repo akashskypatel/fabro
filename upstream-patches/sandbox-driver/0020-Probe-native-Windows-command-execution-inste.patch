@@ -1,0 +1,84 @@
+From 7661e92d7125d12f750bc4b454a955e61e19429a Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Tue, 29 Dec 2026 18:21:50 -0800
+Subject: [PATCH] Probe native Windows command execution instead of Bash
+
+---
+ crates/sandbox-driver/src/probe.rs | 40 ++++++++++++++++++++++++++++++
+ 1 file changed, 40 insertions(+)
+
+diff --git a/crates/sandbox-driver/src/probe.rs b/crates/sandbox-driver/src/probe.rs
+index 712f488..46f73d9 100644
+--- a/crates/sandbox-driver/src/probe.rs
++++ b/crates/sandbox-driver/src/probe.rs
+@@ -15,6 +15,11 @@ use crate::wait::{WaitOptions, wait_for_stable_state, wait_for_state};
+ /// POSIX mode is active. Success requires exit 0 and stdout
+ /// `fabro-bash-ready` — surrounding whitespace tolerated, because exec
+ /// transports pad or normalize output.
++///
++/// On Windows there is no Bash: `bash.exe` is the WSL launcher and is
++/// refused by the host shell guard. [`native_probe_spec`] asserts the same
++/// guarantee over the native command shell: both buffered and streaming
++/// exec transports run a command, exit 0, and return the exact marker.
+ pub const BASH_PROBE_SCRIPT: &str = r#"
+ if [ -n "${BASH_ENV:-}" ]; then echo "probe: BASH_ENV is set" >&2; exit 1; fi
+ if [ -z "${BASH_VERSION:-}" ]; then echo "probe: not running under bash" >&2; exit 1; fi
+@@ -23,6 +28,25 @@ if shopt -qo posix; then echo "probe: posix mode" >&2; exit 1; fi
+ printf 'fabro-bash-ready'
+ "#;
+ 
++#[cfg(windows)]
++const NATIVE_PROBE_SCRIPT: &str = "echo fabro-bash-ready";
++
++/// The native Windows activation probe. Uses `ComSpec` (the OS-owned
++/// absolute `cmd.exe` path) when present so a stripped environment or a
++/// shadowed `PATH` cannot redirect activation, and asserts the same exec
++/// transport guarantee as the Unix Bash probe.
++#[cfg(windows)]
++fn native_probe_spec() -> ExecSpec {
++    let program = std::env::var_os("ComSpec")
++        .map(std::path::PathBuf::from)
++        .filter(|path| path.is_file())
++        .unwrap_or_else(|| std::path::PathBuf::from("cmd.exe"));
++    ExecSpec::new(program.to_string_lossy().into_owned())
++        .arg("/c")
++        .arg(NATIVE_PROBE_SCRIPT)
++        .timeout(PROBE_TIMEOUT)
++}
++
+ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+ const PROBE_OK_MARKER: &str = "fabro-bash-ready";
+ 
+@@ -37,6 +61,9 @@ const PROBE_OK_MARKER: &str = "fabro-bash-ready";
+ /// "Bash runs but the streaming contract is broken".
+ #[tracing::instrument(skip_all, err)]
+ pub async fn run_bash_probe(exec: &dyn Exec) -> Result<()> {
++    #[cfg(windows)]
++    let spec = native_probe_spec();
++    #[cfg(not(windows))]
+     let spec = ExecSpec::bash(BASH_PROBE_SCRIPT).timeout(PROBE_TIMEOUT);
+     let result = exec.run(&spec).await?;
+     check_probe_result("bash probe", result)?;
+@@ -102,6 +129,19 @@ mod tests {
+     use super::*;
+     use crate::test_exec::ScriptedExec;
+ 
++    #[cfg(windows)]
++    #[test]
++    fn native_probe_uses_a_native_command_shell_and_exact_marker() {
++        let spec = native_probe_spec();
++        assert_eq!(spec.args, ["/c", NATIVE_PROBE_SCRIPT]);
++        let program = spec.program.to_ascii_lowercase();
++        assert!(
++            program.ends_with("cmd.exe") && !program.ends_with("bash.exe"),
++            "native probe must never delegate to WSL: {program}"
++        );
++        assert_eq!(spec.timeout, Some(PROBE_TIMEOUT));
++    }
++
+     #[tokio::test]
+     async fn probe_exercises_both_transports() {
+         let exec = ScriptedExec::new(vec![
+-- 
+2.56.1.windows.2
+
