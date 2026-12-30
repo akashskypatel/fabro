@@ -65,6 +65,18 @@ fn unescape_dot(value: &str) -> String {
     out
 }
 
+/// Report the waiting stage's PID once, from inside the polling loop.
+/// Callers embedding this script in a graph must escape it for DOT.
+#[cfg(windows)]
+pub fn powershell_gate_wait(path: &str, poll_ms: u32) -> String {
+    let gate = escape_literal(path);
+    format!(
+        "$announce = $true; while (-not (Test-Path -LiteralPath '{gate}')) {{ \
+         if ($announce) {{ [IO.File]::WriteAllText('{gate}.ready', [string]$PID); \
+         $announce = $false }}; Start-Sleep -Milliseconds {poll_ms} }}"
+    )
+}
+
 #[cfg(windows)]
 pub fn shell_to_powershell(script: &str) -> String {
     let script = script.trim();
@@ -96,11 +108,8 @@ pub fn shell_to_powershell(script: &str) -> String {
     let mut placeholders: Vec<String> = Vec::new();
     let flattened = gate_loop
         .replace_all(script, |caps: &Captures| {
-            let gate = escape_literal(caps[1].trim());
             let placeholder = format!("__FABRO_GATE_WAIT_{}__", placeholders.len());
-            placeholders.push(format!(
-                "$announce = $true; while (-not (Test-Path -LiteralPath '{gate}')) {{ if ($announce) {{ [IO.File]::WriteAllText('{gate}.ready', [string]$PID); $announce = $false }}; Start-Sleep -Milliseconds 50 }}"
-            ));
+            placeholders.push(powershell_gate_wait(caps[1].trim(), 50));
             placeholder
         })
         .into_owned();

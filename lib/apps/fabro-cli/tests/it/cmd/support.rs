@@ -687,10 +687,12 @@ pub(crate) fn write_gated_workflow(path: &Path, name: &str, goal: &str) -> Workf
     #[cfg(not(windows))]
     let wait = format!(r#"script="while [ ! -f {quoted_gate_path} ]; do sleep 0.01; done""#);
     #[cfg(windows)]
-    let wait = format!(
-        r#"language="powershell", script="while (-not (Test-Path -LiteralPath '{}')) {{ Start-Sleep -Milliseconds 10 }}""#,
-        gate_path_str.replace('\\', r"\\").replace('\'', "''")
-    );
+    let wait = {
+        use fabro_test::native_shell;
+
+        let script = native_shell::powershell_gate_wait(&gate_path_str, 10);
+        format!(r#"language="powershell", script="{}""#, native_shell::escape_dot(&script))
+    };
     write_text_file(
         path,
         &format!(
