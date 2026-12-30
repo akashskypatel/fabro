@@ -60,6 +60,8 @@ const WORKER_ENV_ALLOWLIST: &[&str] = &[
     EnvVars::AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE,
     // Petri's sandbox settings the worker's in-process providers read. No
     // plugin settings cross: the worker never launches a provider plugin.
+    #[cfg(windows)]
+    EnvVars::FABRO_WINDOWS_APPCONTAINER,
     EnvVars::PETRI_SANDBOX_DOCKER_HOST_ADDRESS,
     EnvVars::PETRI_SANDBOX_ACTION_HOST_IMAGE,
     // The Docker daemon selection: the worker's Docker provider reads these
@@ -127,6 +129,7 @@ mod windows_tests {
         worker.env("UNLISTED", "discard");
         apply_allowlist(&mut worker, WORKER_ENV_ALLOWLIST, &|name| {
             match name {
+                "FABRO_WINDOWS_APPCONTAINER" => Some(OsString::from("1")),
                 "SystemRoot" => Some(OsString::from(r"C:\Windows")),
                 "TMP" => Some(OsString::from(r"C:\Worker Temp")),
                 "TEMP" => Some(OsString::from(r"D:\Fallback")),
@@ -139,6 +142,7 @@ mod windows_tests {
         assert_eq!(
             worker.as_std().get_envs().collect::<HashMap<_, _>>(),
             HashMap::from([
+                (OsStr::new("FABRO_WINDOWS_APPCONTAINER"), Some(OsStr::new("1"))),
                 (OsStr::new("SystemRoot"), Some(OsStr::new(r"C:\Windows"))),
                 (OsStr::new("TMP"), Some(OsStr::new(r"C:\Worker Temp"))),
                 (OsStr::new("TEMP"), Some(OsStr::new(r"D:\Fallback"))),

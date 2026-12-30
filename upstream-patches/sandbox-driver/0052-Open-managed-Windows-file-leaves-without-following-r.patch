@@ -1,0 +1,307 @@
+From 7e3913a344f1c1270d496864d0b11b55e42aa034 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Wed, 30 Dec 2026 12:55:58 -0800
+Subject: [PATCH] Open managed Windows file leaves without following
+ replacement links before truncating
+
+---
+ crates/sandbox-driver-host/src/exec.rs    |   4 +
+ crates/sandbox-driver-host/src/fs.rs      | 148 +++++++++++++++++++++-
+ crates/sandbox-driver-host/src/runtime.rs |  10 ++
+ crates/sandbox-driver-host/src/search.rs  |   4 +-
+ 4 files changed, 161 insertions(+), 5 deletions(-)
+
+diff --git a/crates/sandbox-driver-host/src/exec.rs b/crates/sandbox-driver-host/src/exec.rs
+index 26f7d7e..07452c5 100644
+--- a/crates/sandbox-driver-host/src/exec.rs
++++ b/crates/sandbox-driver-host/src/exec.rs
+@@ -161,6 +161,10 @@ impl HostExec {
+         self
+     }
+ 
++    pub(crate) fn is_managed(&self) -> bool {
++        self.managed.is_some()
++    }
++
+     pub(crate) async fn directory_id(&self) -> Option<crate::win32::DirectoryId> {
+         match &self.managed {
+             Some(managed) => managed.record.lock().await.directory_id,
+diff --git a/crates/sandbox-driver-host/src/fs.rs b/crates/sandbox-driver-host/src/fs.rs
+index 34456e6..6e05632 100644
+--- a/crates/sandbox-driver-host/src/fs.rs
++++ b/crates/sandbox-driver-host/src/fs.rs
+@@ -53,6 +53,19 @@ impl HostFs {
+         }
+     }
+ 
++    async fn open_read(&self, path: &Path) -> io::Result<fs::File> {
++        #[cfg(windows)]
++        if self.managed() {
++            return open_managed(path, Access::Read).await;
++        }
++        fs::File::open(path).await
++    }
++
++    #[cfg(windows)]
++    fn managed(&self) -> bool {
++        self.executor.as_ref().is_some_and(|exec| exec.is_managed())
++    }
++
+     fn resolve(&self, path: &str) -> PathBuf {
+         let candidate = Path::new(path);
+         if candidate.is_absolute() {
+@@ -63,6 +76,51 @@ impl HostFs {
+     }
+ }
+ 
++#[cfg(windows)]
++#[derive(Clone, Copy)]
++pub(crate) enum Access {
++    Read,
++    Write,
++    Append,
++}
++
++/// Open the final entry itself, even if it changed after inspection. Never
++/// truncate by name. Validate and truncate through the same open handle.
++#[cfg(windows)]
++pub(crate) fn open_leaf(path: &Path, access: Access) -> io::Result<std::fs::File> {
++    use std::os::windows::fs::OpenOptionsExt as _;
++    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
++
++    let mut options = std::fs::OpenOptions::new();
++    match access {
++        Access::Read => options.read(true),
++        Access::Write => options.write(true).create(true),
++        Access::Append => options.append(true).create(true),
++    };
++    let file = options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
++    let info = file.metadata()?;
++    if is_reparse_point(&info) || !info.is_file() {
++        return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected a regular file"));
++    }
++    if matches!(access, Access::Write) {
++        file.set_len(0)?;
++    }
++    Ok(file)
++}
++
++#[cfg(windows)]
++pub(crate) async fn open_managed(path: &Path, access: Access) -> io::Result<fs::File> {
++    let path = std::path::absolute(path)?;
++    tokio::task::spawn_blocking(move || {
++        let parent = path.parent().ok_or_else(|| io::Error::other("missing parent"))?;
++        let _pins = pin_directories(parent)?;
++        open_leaf(&path, access)
++    })
++    .await
++    .map_err(io::Error::other)?
++    .map(fs::File::from_std)
++}
++
+ pub(crate) fn kind_of(file_type: FileType) -> FileKind {
+     if file_type.is_file() {
+         FileKind::File
+@@ -366,7 +424,7 @@ impl Filesystem for HostFs {
+         #[cfg(windows)]
+         let _workspace = self.pin(&[path]).await?;
+         let full = self.resolve(path);
+-        let mut file = fs::File::open(&full)
++        let mut file = self.open_read(&full)
+             .await
+             .map_err(read_error(path, &full))?;
+         let mut bytes = sandbox_driver::BoundedBuffer::new(sandbox_driver::DEFAULT_BUFFER_BYTES);
+@@ -386,7 +444,7 @@ impl Filesystem for HostFs {
+         #[cfg(windows)]
+         let _workspace = self.pin(&[path]).await?;
+         let full = self.resolve(path);
+-        let mut file = fs::File::open(&full)
++        let mut file = self.open_read(&full)
+             .await
+             .map_err(read_error(path, &full))?;
+         copy_buf(
+@@ -404,7 +462,7 @@ impl Filesystem for HostFs {
+         #[cfg(windows)]
+         let _workspace = self.pin(&[path]).await?;
+         let full = self.resolve(path);
+-        let mut file = fs::File::open(&full)
++        let mut file = self.open_read(&full)
+             .await
+             .map_err(read_error(path, &full))?;
+         file.seek(io::SeekFrom::Start(offset))
+@@ -432,6 +490,15 @@ impl Filesystem for HostFs {
+                 .await
+                 .map_err(io_error(format!("creating parent of {}", full.display())))?;
+         }
++        #[cfg(windows)]
++        if self.managed() {
++            use tokio::io::AsyncWriteExt;
++            return async {
++                let mut file = open_managed(&full, Access::Write).await?;
++                file.write_all(content).await?;
++                file.flush().await
++            }.await.map_err(io_error(format!("writing {}", full.display())));
++        }
+         fs::write(&full, content)
+             .await
+             .map_err(io_error(format!("writing {}", full.display())))
+@@ -453,6 +520,13 @@ impl Filesystem for HostFs {
+                 .map_err(io_error(format!("creating parent of {}", full.display())))?;
+         }
+         let outcome = async {
++            #[cfg(windows)]
++            let mut file = if self.managed() {
++                open_managed(&full, Access::Write).await?
++            } else {
++                fs::File::create(&full).await?
++            };
++            #[cfg(not(windows))]
+             let mut file = fs::File::create(&full).await?;
+             let mut input = BufReader::with_capacity(TRANSFER_BUFFER_BYTES, input.take(length));
+             let copied = copy_buf(&mut input, &mut file).await?;
+@@ -485,6 +559,13 @@ impl Filesystem for HostFs {
+         }
+         let context = io_error(format!("appending to {}", full.display()));
+         let outcome = async {
++            #[cfg(windows)]
++            let mut file = if self.managed() {
++                open_managed(&full, Access::Append).await?
++            } else {
++                fs::OpenOptions::new().create(true).append(true).open(&full).await?
++            };
++            #[cfg(not(windows))]
+             let mut file = fs::OpenOptions::new()
+                 .create(true)
+                 .append(true)
+@@ -663,6 +744,16 @@ impl Filesystem for HostFs {
+                 .await
+                 .map_err(io_error(format!("creating parent of {}", full.display())))?;
+         }
++        #[cfg(windows)]
++        if self.managed() {
++            use tokio::io::AsyncWriteExt;
++            return async {
++                let mut input = fs::File::open(local).await?;
++                let mut output = open_managed(&full, Access::Write).await?;
++                copy(&mut input, &mut output).await?;
++                output.flush().await
++            }.await.map_err(io_error("transferring managed file"));
++        }
+         fs::copy(local, &full)
+             .await
+             .map(|_| ())
+@@ -679,6 +770,16 @@ impl Filesystem for HostFs {
+                 .await
+                 .map_err(io_error(format!("creating parent of {}", local.display())))?;
+         }
++        #[cfg(windows)]
++        if self.managed() {
++            use tokio::io::AsyncWriteExt;
++            return async {
++                let mut input = open_managed(&full, Access::Read).await?;
++                let mut output = fs::File::create(local).await?;
++                copy(&mut input, &mut output).await?;
++                output.flush().await
++            }.await.map_err(io_error("transferring managed file"));
++        }
+         fs::copy(&full, local)
+             .await
+             .map(|_| ())
+@@ -715,3 +816,44 @@ fn cleanup_pins_prevent_ancestor_rename_until_released() -> io::Result<()> {
+     std::fs::rename(&parent, &renamed)?;
+     std::fs::remove_dir_all(root)
+ }
++
++#[cfg(all(test, windows))]
++#[tokio::test]
++async fn replacement_between_inspection_and_open_cannot_redirect_file_io() -> io::Result<()> {
++    let root = std::env::temp_dir().join(crate::win32::random_name()?);
++    std::fs::create_dir(&root)?;
++    let leaf = root.join("leaf");
++    let sentinel = root.join("sentinel");
++    std::fs::write(&sentinel, b"original")?;
++    std::fs::write(&leaf, b"safe")?;
++    let mut pins = Vec::new();
++    pin_file_path(&leaf, &mut pins).await.map_err(io::Error::other)?;
++    std::fs::remove_file(&leaf)?;
++    // Developer Mode is not required for the ordinary handle tests.
++    match std::os::windows::fs::symlink_file(&sentinel, &leaf) {
++        Ok(()) => {
++            for access in [Access::Read, Access::Write, Access::Append] {
++                assert!(open_managed(&leaf, access).await.is_err());
++            }
++            std::fs::remove_file(&leaf)?;
++        }
++        Err(error) if error.raw_os_error() == Some(1314) => {
++            std::fs::create_dir(&leaf)?;
++            assert!(open_managed(&leaf, Access::Write).await.is_err());
++            std::fs::remove_dir(&leaf)?;
++        }
++        Err(error) => return Err(error),
++    }
++    assert_eq!(std::fs::read(&sentinel)?, b"original");
++    let mut handle = open_managed(&leaf, Access::Write).await?;
++    std::fs::rename(&leaf, root.join("moved"))?;
++    std::fs::rename(&sentinel, &leaf)?;
++    use tokio::io::AsyncWriteExt;
++    handle.write_all(b"intended").await?;
++    handle.flush().await?;
++    drop(handle);
++    assert_eq!(std::fs::read(&leaf)?, b"original");
++    assert_eq!(std::fs::read(root.join("moved"))?, b"intended");
++    drop(pins);
++    std::fs::remove_dir_all(root)
++}
+diff --git a/crates/sandbox-driver-host/src/runtime.rs b/crates/sandbox-driver-host/src/runtime.rs
+index fb085d4..39f673b 100644
+--- a/crates/sandbox-driver-host/src/runtime.rs
++++ b/crates/sandbox-driver-host/src/runtime.rs
+@@ -525,6 +525,13 @@ impl Files for HostSandbox {
+         let resolved = self.resolve(path)?;
+         #[cfg(windows)]
+         let _workspace = self.pin_file(&resolved).await?;
++        #[cfg(windows)]
++        let mut file = if self.owned.exec.is_managed() {
++            crate::fs::open_managed(&resolved, crate::fs::Access::Read).await
++        } else {
++            tokio_fs::File::open(&resolved).await
++        }.map_err(|error| file_error(path, &error))?;
++        #[cfg(not(windows))]
+         let mut file = tokio_fs::File::open(&resolved)
+             .await
+             .map_err(|error| file_error(path, &error))?;
+@@ -568,6 +575,9 @@ impl Files for HostSandbox {
+             registry::fresh_id()
+         ));
+         let written = async {
++            #[cfg(windows)]
++            let mut file = tokio_fs::File::create_new(&temporary).await?;
++            #[cfg(not(windows))]
+             let mut file = tokio_fs::File::create(&temporary).await?;
+             io_copy(&mut bytes, &mut file).await?;
+             file.flush().await?;
+diff --git a/crates/sandbox-driver-host/src/search.rs b/crates/sandbox-driver-host/src/search.rs
+index c367481..be3ce9b 100644
+--- a/crates/sandbox-driver-host/src/search.rs
++++ b/crates/sandbox-driver-host/src/search.rs
+@@ -1,7 +1,7 @@
+ //! Windows Host search without a POSIX shell. Do not descend through junctions
+ //! or other reparse points, including a link in a relative traversal root.
+ 
+-use std::fs::{self, File, Metadata};
++use std::fs::{self, Metadata};
+ use std::io::{self, BufRead, BufReader};
+ use std::os::windows::fs::MetadataExt;
+ use std::path::{Path, PathBuf};
+@@ -183,7 +183,7 @@ impl Search for HostSandbox {
+                     base.join(relative)
+                 };
+                 let start = hits.len();
+-                for (index, line) in BufReader::new(File::open(file)?).split(b'\n').enumerate() {
++                for (index, line) in BufReader::new(crate::fs::open_leaf(file, crate::fs::Access::Read)?).split(b'\n').enumerate() {
+                     let bytes = line?;
+                     if bytes.contains(&0) {
+                         hits.truncate(start);
+-- 
+2.56.1.windows.2
+

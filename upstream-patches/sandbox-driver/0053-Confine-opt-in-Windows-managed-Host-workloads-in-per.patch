@@ -1,0 +1,990 @@
+From 44a03b04593eb916226c303e77929dd7ff706568 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Wed, 30 Dec 2026 13:11:24 -0800
+Subject: [PATCH] Confine opt-in Windows managed Host workloads in
+ per-workspace AppContainers
+
+---
+ crates/sandbox-driver-host/Cargo.toml         |   8 +-
+ crates/sandbox-driver-host/src/exec.rs        |  34 +-
+ crates/sandbox-driver-host/src/fence/job.rs   |  22 ++
+ .../src/fence/job/tests.rs                    |   2 +-
+ crates/sandbox-driver-host/src/lib.rs         |  96 ++++-
+ crates/sandbox-driver-host/src/registry.rs    |  18 +-
+ crates/sandbox-driver-host/src/win32.rs       |   1 +
+ .../src/win32/containment.rs                  | 374 ++++++++++++++++++
+ .../sandbox-driver-host/src/win32/launch.rs   |  45 ++-
+ .../src/win32/launch/tests.rs                 |   2 +-
+ .../tests/windows_ownership.rs                |  64 +++
+ 11 files changed, 650 insertions(+), 16 deletions(-)
+ create mode 100644 crates/sandbox-driver-host/src/win32/containment.rs
+
+diff --git a/crates/sandbox-driver-host/Cargo.toml b/crates/sandbox-driver-host/Cargo.toml
+index a77744e..781fff8 100644
+--- a/crates/sandbox-driver-host/Cargo.toml
++++ b/crates/sandbox-driver-host/Cargo.toml
+@@ -39,6 +39,8 @@ windows-sys = { version = "0.61", features = [
+     "Win32_Globalization",
+     "Win32_Security",
+     "Win32_Security_Cryptography",
++    "Win32_Security_Authorization",
++    "Win32_Security_Isolation",
+     "Win32_Storage_FileSystem",
+     "Win32_System_JobObjects",
+     "Win32_System_Pipes",
+@@ -50,9 +52,3 @@ windows-sys = { version = "0.61", features = [
+ [dev-dependencies]
+ sandbox-driver-conformance.workspace = true
+ tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+-
+-[target.'cfg(windows)'.dev-dependencies]
+-windows-sys = { version = "0.61", features = [
+-    "Win32_Security_Authorization",
+-    "Win32_Security_Isolation",
+-] }
+diff --git a/crates/sandbox-driver-host/src/exec.rs b/crates/sandbox-driver-host/src/exec.rs
+index 07452c5..bb9e35d 100644
+--- a/crates/sandbox-driver-host/src/exec.rs
++++ b/crates/sandbox-driver-host/src/exec.rs
+@@ -197,6 +197,7 @@ impl HostExec {
+                 if current.state == sandbox_driver::SandboxState::Deleted
+                     || current.workspace != path
+                     || current.ownership != record.ownership
++                    || current.appcontainer != record.appcontainer
+                 {
+                     return Err(registry::missing(&record.id));
+                 }
+@@ -219,6 +220,14 @@ impl HostExec {
+                         && *state == sandbox_driver::SandboxState::Running =>
+                 {
+                     let (id, pins) = crate::fs::create_workspace(&path).await?;
++                    if let Some(name) = &record.appcontainer
++                        && let Err(error) = crate::win32::containment::Containment::from_name(name)
++                            .and_then(|container| container.grant(&path))
++                    {
++                        drop(pins);
++                        let _ = crate::fs::delete_windows(&path, false, true, Some(id), Vec::new()).await;
++                        return Err(Error::io("restoring AppContainer workspace", error));
++                    }
+                     let replacement = registry::Record {
+                         state: *state,
+                         directory_id: Some(id),
+@@ -298,6 +307,29 @@ impl HostExec {
+         }
+     }
+ 
++    pub(crate) fn environment(&self) -> BTreeMap<String, String> {
++        #[cfg(windows)]
++        if self.groups.container().is_some() {
++            let mut vars = BTreeMap::new();
++            let work = crate::win32::strip_verbatim_prefix(&self.working_dir);
++            for key in ["HOME", "TEMP", "TMP", "APPDATA", "LOCALAPPDATA", "USERPROFILE"] {
++                vars.insert(key.into(), work.to_string_lossy().into_owned());
++            }
++            for key in ["SystemRoot", "ComSpec", "PATH", "PATHEXT"] {
++                if let Ok(value) = env::var(key) {
++                    vars.insert(key.into(), value);
++                }
++            }
++            vars.insert("GIT_CONFIG_NOSYSTEM".into(), "1".into());
++            vars.insert("GIT_CONFIG_GLOBAL".into(), "NUL".into());
++            for (key, value) in &self.base_env {
++                overlay(&mut vars, key, value);
++            }
++            return vars;
++        }
++        effective_env(&self.base_env)
++    }
++
+     async fn spawn_command(
+         &self,
+         program: &str,
+@@ -309,7 +341,7 @@ impl HostExec {
+         // The child environment: inherited process env through the secret
+         // filter, base_env overlaid, then the spec env on top. Built once so
+         // the guard and the spawn see the same variables.
+-        let mut child_env = effective_env(&self.base_env);
++        let mut child_env = self.environment();
+         for (key, value) in env {
+             overlay(&mut child_env, key, value);
+         }
+diff --git a/crates/sandbox-driver-host/src/fence/job.rs b/crates/sandbox-driver-host/src/fence/job.rs
+index dc2b45f..d8f6065 100644
+--- a/crates/sandbox-driver-host/src/fence/job.rs
++++ b/crates/sandbox-driver-host/src/fence/job.rs
+@@ -32,6 +32,8 @@ const DRAIN: Duration = Duration::from_secs(5);
+ const FENCED: &str = "fenced";
+ 
+ pub(crate) struct ProcessGroups {
++    container: Option<win32::containment::Containment>,
++    temporary_profile: bool,
+     root: PathBuf,
+     state: Mutex<State>,
+     cleanup_on_drop: bool,
+@@ -47,6 +49,8 @@ impl ProcessGroups {
+     pub(crate) fn new(root: PathBuf, running: bool, cleanup_on_drop: bool) -> Self {
+         Self {
+             root,
++            container: None,
++            temporary_profile: false,
+             state: Mutex::new(State {
+                 accepting_work: running,
+                 recovered: false,
+@@ -56,6 +60,17 @@ impl ProcessGroups {
+         }
+     }
+ 
++    pub(crate) fn with_container(mut self, name: Option<&str>, owner: bool) -> Result<Self> {
++        self.temporary_profile = owner && self.cleanup_on_drop;
++        self.container = name.map(win32::containment::Containment::from_name).transpose()
++            .map_err(|e| Error::io("opening AppContainer identity", e))?;
++        Ok(self)
++    }
++
++    pub(crate) fn container(&self) -> Option<&win32::containment::Containment> {
++        self.container.as_ref()
++    }
++
+     pub(crate) async fn start(&self) -> Result<()> {
+         let mut state = self.state.lock().await;
+         let _lock = self.lock().await?;
+@@ -87,6 +102,9 @@ impl ProcessGroups {
+             );
+         }
+         let mut command = command::prepare(program, args, options.env)?;
++        if let Some(container) = self.container() {
++            container.ensure_profile().map_err(|e| Error::io("creating workload profile", e))?;
++        }
+         if !state.recovered {
+             self.reclaim_recovered().await?;
+             state.recovered = true;
+@@ -116,6 +134,7 @@ impl ProcessGroups {
+             &mut command.line,
+             &command.environment,
+             options.pipe_stdin,
++            self.container(),
+         ).await;
+         let child = match child {
+             Ok(child) => child,
+@@ -290,6 +309,9 @@ impl Drop for ProcessGroups {
+     fn drop(&mut self) {
+         // Close the owning handles before removing their private records.
+         self.state.get_mut().jobs.clear();
++        if self.temporary_profile && let Some(container) = self.container() {
++            let _ = container.remove_profile();
++        }
+         if self.cleanup_on_drop {
+             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                 let root = self.root.clone();
+diff --git a/crates/sandbox-driver-host/src/fence/job/tests.rs b/crates/sandbox-driver-host/src/fence/job/tests.rs
+index f989cad..713cfff 100644
+--- a/crates/sandbox-driver-host/src/fence/job/tests.rs
++++ b/crates/sandbox-driver-host/src/fence/job/tests.rs
+@@ -396,7 +396,7 @@ async fn spawn_fixture(
+ async fn spawn_in_job(job: &Job, root: &Path, role: &str) -> win32::Spawned {
+     let exe = env::current_exe().unwrap();
+     let mut cmd = command::prepare(exe.to_str().unwrap(), &fixture_args(), &fixture_env(root, role)).unwrap();
+-    win32::spawn(job, &cmd.program, root, &mut cmd.line, &cmd.environment, false).await.unwrap()
++    win32::spawn(job, &cmd.program, root, &mut cmd.line, &cmd.environment, false, None).await.unwrap()
+ }
+ 
+ fn fixture_args() -> [String; 3] {
+diff --git a/crates/sandbox-driver-host/src/lib.rs b/crates/sandbox-driver-host/src/lib.rs
+index 42a8b00..4f45c9a 100644
+--- a/crates/sandbox-driver-host/src/lib.rs
++++ b/crates/sandbox-driver-host/src/lib.rs
+@@ -83,7 +83,6 @@ use tokio::sync::Mutex;
+ 
+ use crate::access::HostPreview;
+ pub use crate::exec::HostExec;
+-use crate::exec::effective_env;
+ use crate::fence::ProcessGroups;
+ pub use crate::fs::HostFs;
+ use crate::registry::Record;
+@@ -105,6 +104,8 @@ pub(crate) fn host_kind() -> ProviderKind {
+ /// sandbox identity across provider or plugin restarts, and
+ /// [`Self::observe_registry`] to reach another process's sandboxes.
+ pub struct HostProvider {
++    #[cfg(windows)]
++    confined: bool,
+     kind:            ProviderKind,
+     capabilities:    Capabilities,
+     root:            PathBuf,
+@@ -144,6 +145,16 @@ impl HostProvider {
+         Ok(Self::at(root, false))
+     }
+ 
++    /// Require a separate, network-disabled AppContainer for each new
++    /// managed workspace. Never adopt or grant access to caller directories.
++    /// This confines child processes only. Host-side file APIs remain trusted.
++    #[cfg(windows)]
++    #[must_use]
++    pub fn require_appcontainer(mut self) -> Self {
++        self.confined = true;
++        self
++    }
++
+     /// A temporary provider that also reads the registry another process
+     /// owns at `root`, without writing to it: the owner stays its only
+     /// writer. A sandbox recorded there attaches by id or by directory
+@@ -166,6 +177,8 @@ impl HostProvider {
+ 
+     fn at(root: PathBuf, cleanup_on_drop: bool) -> Self {
+         Self {
++            #[cfg(windows)]
++            confined: false,
+             kind: host_kind(),
+             capabilities: host_capabilities(),
+             root,
+@@ -184,6 +197,10 @@ impl HostProvider {
+         let mut registry = self.registry.lock().await;
+         if let Some(sandbox) = registry.get(id) {
+             let sandbox = sandbox.clone();
++            #[cfg(windows)]
++            if self.confined && sandbox.record.appcontainer.is_none() {
++                return Err(Error::invalid_spec("working_directory", "existing sandbox is unconfined"));
++            }
+             // An owned handle leaves the cache when it is deleted; an
+             // observed one learns of its owner's delete here.
+             if sandbox.observed.is_some() && sandbox.status().await?.state == SandboxState::Deleted
+@@ -296,6 +313,10 @@ impl HostProvider {
+     /// directory must exist; the sandbox is recorded here from now on with
+     /// the identity a fresh create would give it.
+     async fn adopt_directory(&self, id: &SandboxId) -> Result<Arc<HostSandbox>> {
++        #[cfg(windows)]
++        if self.confined {
++            return Err(registry::missing(id));
++        }
+         let Some(path) = directory_from_id(id) else {
+             return Err(registry::missing(id));
+         };
+@@ -316,6 +337,8 @@ impl HostProvider {
+             ownership: WorkspaceOwnership::Designated,
+             #[cfg(windows)]
+             directory_id: None,
++            #[cfg(windows)]
++            appcontainer: None,
+             env: BTreeMap::new(),
+             labels: BTreeMap::new(),
+             state: SandboxState::Running,
+@@ -640,6 +663,10 @@ impl SandboxProvider for HostProvider {
+         let emitter = EventEmitter::new(self.kind.clone(), events);
+         let plan = WorkspacePlan::from_spec(spec);
+         #[cfg(windows)]
++        if self.confined && matches!(plan, WorkspacePlan::Designated(_)) {
++            return Err(Error::invalid_spec("working_directory", "AppContainer requires a new managed workspace"));
++        }
++        #[cfg(windows)]
+         if let WorkspacePlan::ManagedNamed(path) = &plan {
+             fs::check_managed_root(path).await?;
+             let absolute = std::path::absolute(path)
+@@ -658,6 +685,7 @@ impl SandboxProvider for HostProvider {
+                 let old = &existing.record;
+                 if existing.observed.is_some()
+                     || old.ownership != WorkspaceOwnership::Managed
++                    || old.appcontainer.is_some() != self.confined
+                     || old.labels != spec.labels
+                     || old.env != spec.env
+                     || old.name != spec.name
+@@ -719,9 +747,33 @@ impl SandboxProvider for HostProvider {
+                 let (workspace, ownership, identity) = plan.realize_windows(&root, &id).await?;
+                 #[cfg(not(windows))]
+                 let (workspace, ownership) = plan.realize(&root, &id).await?;
++                #[cfg(windows)]
++                let appcontainer = if self.confined {
++                    let name = format!("Fabro.{}", win32::random_name()
++                        .map_err(|e| Error::io("naming AppContainer", e))?);
++                    let (directory, _) = identity.as_ref().ok_or_else(|| {
++                        Error::invalid_spec("working_directory", "missing creation proof")
++                    })?;
++                    if let Err(error) = win32::containment::Containment::from_name(&name)
++                        .and_then(|container| container.grant(&workspace))
++                    {
++                        let expected = *directory;
++                        drop(identity);
++                        let _ = fs::delete_windows(&workspace, false, true, Some(expected), Vec::new()).await;
++                        return Err(Error::io("granting AppContainer workspace", error));
++                    }
++                    Some(name)
++                } else {
++                    None
++                };
+                 let record = Record {
++                    #[cfg(not(windows))]
+                     version: 1,
+                     #[cfg(windows)]
++                    version: if appcontainer.is_some() { 2 } else { 1 },
++                    #[cfg(windows)]
++                    appcontainer,
++                    #[cfg(windows)]
+                     directory_id: identity.as_ref().map(|(id, _)| *id),
+                     id: id.clone(),
+                     name: spec.name.clone(),
+@@ -865,13 +917,20 @@ impl HostSandbox {
+     ) -> Result<Self> {
+         let root = provider.root.clone();
+         let read_only = observed.is_some();
+-        let groups = Arc::new(ProcessGroups::new(
++        #[cfg(windows)]
++        if provider.confined && record.appcontainer.is_none() {
++            return Err(Error::invalid_spec("working_directory", "cannot upgrade an unconfined workspace"));
++        }
++        let groups = ProcessGroups::new(
+             registry::resource_dir(&root, &record.id)?.join("groups"),
+             // The owner's state gates the owner's groups; a read-only
+             // handle's groups are its own and admit work in any state.
+             read_only || record.state == SandboxState::Running,
+             provider.cleanup_on_drop,
+-        ));
++        );
++        #[cfg(windows)]
++        let groups = groups.with_container(record.appcontainer.as_deref(), !read_only)?;
++        let groups = Arc::new(groups);
+         let state = Arc::new(Mutex::new(record.state));
+         let exec = HostExec::with_groups(
+             record.workspace.clone(),
+@@ -1060,6 +1119,10 @@ impl HostSandbox {
+         };
+         #[cfg(not(windows))]
+         let removed = tokio_fs::remove_dir_all(&self.record.workspace).await;
++        #[cfg(windows)]
++        if removed.is_ok() && let Some(container) = self.groups.container() {
++            container.remove_profile().map_err(|e| Error::io("removing workload profile", e))?;
++        }
+         match removed {
+             Ok(()) => Ok(()),
+             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+@@ -1105,7 +1168,7 @@ impl Sandbox for HostSandbox {
+     }
+ 
+     async fn environment(&self) -> Result<BTreeMap<String, String>> {
+-        Ok(effective_env(&self.record.env))
++        Ok(self.exec.environment())
+     }
+ 
+     #[tracing::instrument(skip_all, fields(provider_kind = "host", sandbox_id = %self.record.id), err)]
+@@ -1181,6 +1244,31 @@ impl Sandbox for HostSandbox {
+ mod tests {
+     use super::*;
+ 
++    #[cfg(windows)]
++    #[tokio::test]
++    async fn required_container_never_upgrades_an_existing_workspace() {
++        let owner = HostProvider::new();
++        let sandbox = owner
++            .create(&SandboxSpec::new(SandboxSource::HostDirectory), None)
++            .await
++            .expect("create");
++        let strict = HostProvider::with_registry(&owner.root)
++            .await
++            .expect("open registry")
++            .require_appcontainer();
++        assert!(strict.attach(sandbox.id(), None).await.is_err());
++        let original = registry::read(&owner.root, sandbox.id()).await.expect("record");
++        let mut damaged = original.clone();
++        damaged.version = 2;
++        for name in [None, Some("missing-identity".to_string())] {
++            damaged.appcontainer = name;
++            registry::write(&owner.root, &damaged).await.expect("write fixture");
++            assert!(registry::read(&owner.root, sandbox.id()).await.is_err());
++        }
++        registry::write(&owner.root, &original).await.expect("restore");
++        sandbox.delete().await.expect("remove workspace");
++    }
++
+     #[cfg(windows)]
+     #[tokio::test]
+     async fn legacy_managed_record_never_authorizes_recursive_cleanup() {
+diff --git a/crates/sandbox-driver-host/src/registry.rs b/crates/sandbox-driver-host/src/registry.rs
+index 2a3c55e..a5180ea 100644
+--- a/crates/sandbox-driver-host/src/registry.rs
++++ b/crates/sandbox-driver-host/src/registry.rs
+@@ -24,6 +24,9 @@ pub(crate) struct Record {
+     #[cfg(windows)]
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub(crate) directory_id: Option<crate::win32::DirectoryId>,
++    #[cfg(windows)]
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub(crate) appcontainer: Option<String>,
+     pub(crate) ownership:  WorkspaceOwnership,
+     pub(crate) env:        BTreeMap<String, String>,
+     pub(crate) labels:     BTreeMap<String, String>,
+@@ -95,7 +98,20 @@ pub(crate) async fn read(root: &Path, id: &SandboxId) -> Result<Record> {
+     })?;
+     let record: Record = serde_json::from_slice(&bytes)
+         .map_err(|e| Error::io("decoding host sandbox record", e.into()))?;
+-    if record.version != 1 || &record.id != id || !record.workspace.is_absolute() {
++    // Version 2 prevents an older provider from attaching without confinement.
++    #[cfg(windows)]
++    let valid_version = match record.appcontainer.as_deref() {
++        None => record.version == 1,
++        Some(name) => record.version == 2
++            && record.ownership == WorkspaceOwnership::Managed
++            && record.directory_id.is_some()
++            && name.strip_prefix("Fabro.").is_some_and(|suffix| {
++                suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
++            }),
++    };
++    #[cfg(not(windows))]
++    let valid_version = record.version == 1;
++    if !valid_version || &record.id != id || !record.workspace.is_absolute() {
+         return Err(Error::io(
+             "invalid host sandbox record",
+             io::Error::other("record identity, version, or workspace differs"),
+diff --git a/crates/sandbox-driver-host/src/win32.rs b/crates/sandbox-driver-host/src/win32.rs
+index e04587b..7eb50d4 100644
+--- a/crates/sandbox-driver-host/src/win32.rs
++++ b/crates/sandbox-driver-host/src/win32.rs
+@@ -42,6 +42,7 @@ use windows_sys::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWind
+ use windows_sys::Win32::System::SystemServices::{JOB_OBJECT_QUERY, JOB_OBJECT_TERMINATE};
+ use windows_sys::Win32::System::Threading::{GetExitCodeProcess, TerminateProcess, WaitForSingleObject};
+ 
++pub(crate) mod containment;
+ mod launch;
+ mod record;
+ 
+diff --git a/crates/sandbox-driver-host/src/win32/containment.rs b/crates/sandbox-driver-host/src/win32/containment.rs
+new file mode 100644
+index 0000000..aaa9be6
+--- /dev/null
++++ b/crates/sandbox-driver-host/src/win32/containment.rs
+@@ -0,0 +1,374 @@
++//! Capability-free AppContainer identity for provider-created managed roots.
++//!
++//! The SID is derived from a unique name persisted by the caller, so a later
++//! provider instance recovers the same identity after a restart. The owner removes the
++//! profile on explicit deletion. The ACL grant is strictly guarded: it applies
++//! only to an empty, non-reparse, provider-created managed root on a volume
++//! with persistent ACLs, replaced with a protected two-ACE DACL (current user
++//! and this AppContainer) plus a Low integrity label. Caller-owned directories
++//! are never modified.
++
++use std::ffi::OsStr;
++use std::fs;
++use std::io;
++use std::mem::{offset_of, size_of};
++use std::os::windows::fs::MetadataExt as _;
++use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
++use std::path::Path;
++use std::ptr;
++use std::slice;
++
++use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
++use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetNamedSecurityInfoW};
++use windows_sys::Win32::Security::Isolation::{
++    CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
++};
++use windows_sys::Win32::Security::{
++    ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAceEx, AddMandatoryAce,
++    CONTAINER_INHERIT_ACE, CreateWellKnownSid, DACL_SECURITY_INFORMATION, FreeSid, GetLengthSid,
++    GetTokenInformation, InitializeAcl, IsValidSid, LABEL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE,
++    PROTECTED_DACL_SECURITY_INFORMATION, PSID, SECURITY_CAPABILITIES, SECURITY_MAX_SID_SIZE,
++    SYSTEM_MANDATORY_LABEL_ACE, TOKEN_QUERY, TOKEN_USER, TokenUser, WinLowLabelSid,
++};
++use windows_sys::Win32::Storage::FileSystem::{
++    CreateFileW, DELETE, FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
++    FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
++    FILE_SHARE_READ, FILE_SHARE_WRITE, GetVolumeInformationByHandleW, OPEN_EXISTING,
++};
++use windows_sys::Win32::System::SystemServices::{
++    FILE_PERSISTENT_ACLS, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
++};
++use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
++
++/// Modify: read, write, execute/append and delete, without WRITE_DAC or
++/// WRITE_OWNER. The owner keeps FILE_ALL_ACCESS so it can revoke the grant.
++const CONTAINMENT_ACCESS: u32 =
++    FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE;
++const MAX_NAME_LEN: usize = 64;
++
++pub(crate) struct Containment {
++    sid: PSID,
++    name: Vec<u16>,
++}
++
++// SAFETY: `sid` is an exclusively owned heap allocation returned by Windows.
++// It is immutable while this struct lives and is released only once in Drop.
++// Callers may hold `SECURITY_CAPABILITIES` only while borrowing this value.
++unsafe impl Send for Containment {}
++unsafe impl Sync for Containment {}
++
++impl Containment {
++    /// Derives a durable, capability-free AppContainer SID from a unique
++    /// caller-persisted name. No persistent profile is created or deleted.
++    pub(crate) fn from_name(name: &str) -> io::Result<Self> {
++        if name.is_empty()
++            || name.len() > MAX_NAME_LEN
++            || !name
++                .bytes()
++                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
++        {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "AppContainer name must be 1..=64 ASCII letters, digits, '.', '_' or '-'",
++            ));
++        }
++        let wide = super::wide_nul(OsStr::new(name))?;
++        let mut sid: PSID = ptr::null_mut();
++        // SAFETY: `wide` is NUL-terminated and `sid` is a writable out slot.
++        let hr = unsafe { DeriveAppContainerSidFromAppContainerName(wide.as_ptr(), &raw mut sid) };
++        if hr != 0 {
++            return Err(io::Error::other(format!(
++                "cannot derive AppContainer SID: HRESULT {hr:#x}"
++            )));
++        }
++        // SAFETY: S_OK returned an OS-allocated SID that must be freed with FreeSid.
++        if unsafe { IsValidSid(sid) } == 0 {
++            // SAFETY: this invalid SID is still the allocation returned above.
++            unsafe { FreeSid(sid) };
++            return Err(io::Error::other(
++                "Windows returned an invalid AppContainer SID",
++            ));
++        }
++        Ok(Self { sid, name: wide })
++    }
++
++    /// CreateProcessW needs a registered profile even with a derived SID.
++    pub(crate) fn ensure_profile(&self) -> io::Result<()> {
++        let mut sid = ptr::null_mut();
++        let name = self.name.as_ptr();
++        // SAFETY: all three strings are NUL-terminated and sid is writable.
++        let hr = unsafe {
++            CreateAppContainerProfile(name, name, name, ptr::null(), 0, &raw mut sid)
++        };
++        if hr == 0 {
++            // SAFETY: this allocation belongs to the successful create call.
++            unsafe { FreeSid(sid) };
++            Ok(())
++        } else if hr as u32 == 0x8007_00b7 {
++            Ok(()) // HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)
++        } else {
++            Err(io::Error::other(format!("creating AppContainer profile: {hr:#x}")))
++        }
++    }
++
++    pub(crate) fn remove_profile(&self) -> io::Result<()> {
++        // SAFETY: the persisted name is NUL-terminated.
++        let hr = unsafe { DeleteAppContainerProfile(self.name.as_ptr()) };
++        match hr as u32 {
++            0 | 0x8007_0002 | 0x8007_0003 | 0x8007_0490 => Ok(()),
++            _ => Err(io::Error::other(format!("removing AppContainer profile: {hr:#x}"))),
++        }
++    }
++
++    /// The launch token's security capabilities: AppContainer SID only, with
++    /// zero declared capabilities (in particular, no network capability).
++    /// The returned raw SID pointer is valid only while `self` is alive.
++    pub(crate) fn security(&self) -> SECURITY_CAPABILITIES {
++        SECURITY_CAPABILITIES {
++            AppContainerSid: self.sid,
++            ..Default::default()
++        }
++    }
++
++    /// Grants this identity access to an empty, provider-created managed root.
++    ///
++    /// The caller must already hold pinned, non-deletable handles on the root
++    /// and its ancestors from creation through cleanup; this function checks
++    /// the structural preconditions it can observe from the path alone.
++    pub(crate) fn grant(&self, workspace: &Path) -> io::Result<()> {
++        let absolute = std::path::absolute(workspace)?;
++        if absolute.parent().is_none() {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "a volume root cannot be a confined workspace",
++            ));
++        }
++        for prefix in absolute.ancestors() {
++            if prefix.parent().is_none() {
++                break;
++            }
++            let metadata = fs::symlink_metadata(prefix)?;
++            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
++                return Err(io::Error::new(
++                    io::ErrorKind::InvalidInput,
++                    format!(
++                        "confined workspace traverses a reparse point: {}",
++                        prefix.display()
++                    ),
++                ));
++            }
++        }
++        let metadata = fs::symlink_metadata(&absolute)?;
++        if !metadata.is_dir() {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "confined workspace must be an existing directory",
++            ));
++        }
++        if fs::read_dir(&absolute)?.next().is_some() {
++            return Err(io::Error::new(
++                io::ErrorKind::AlreadyExists,
++                "confined workspace must be a fresh empty managed directory",
++            ));
++        }
++        require_persistent_acls(&absolute)?;
++
++        let wide = super::wide_nul(absolute.as_os_str())?;
++        let user = current_user_sid()?;
++        const ACL_BYTES: usize = size_of::<ACL>()
++            + 2 * (offset_of!(ACCESS_ALLOWED_ACE, SidStart) + SECURITY_MAX_SID_SIZE as usize);
++        let acl_len =
++            u32::try_from(ACL_BYTES).map_err(|_| io::Error::other("ACL size overflow"))?;
++        let mut storage = [0u32; ACL_BYTES.div_ceil(4)];
++        let acl = storage.as_mut_ptr().cast::<ACL>();
++        // SAFETY: `storage` is DWORD-aligned, sized for two maximum-sized ACEs
++        // and remains live through every call below.
++        checked(unsafe { InitializeAcl(acl, acl_len, ACL_REVISION) })?;
++        let inherit = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
++        // SAFETY: `acl` is initialized and `user` holds the current user's SID.
++        checked(unsafe {
++            AddAccessAllowedAceEx(
++                acl,
++                ACL_REVISION,
++                inherit,
++                FILE_ALL_ACCESS,
++                user.as_ptr().cast_mut().cast(),
++            )
++        })?;
++        // SAFETY: `acl` is initialized and `self.sid` is a valid AppContainer SID.
++        checked(unsafe {
++            AddAccessAllowedAceEx(acl, ACL_REVISION, inherit, CONTAINMENT_ACCESS, self.sid)
++        })?;
++        // SAFETY: `wide` is NUL-terminated and `acl` stays live through the call.
++        checked_win32(unsafe {
++            SetNamedSecurityInfoW(
++                wide.as_ptr(),
++                SE_FILE_OBJECT,
++                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
++                ptr::null_mut(),
++                ptr::null_mut(),
++                acl,
++                ptr::null_mut(),
++            )
++        })?;
++        set_low_integrity(&wide)
++    }
++}
++
++impl Drop for Containment {
++    fn drop(&mut self) {
++        // SAFETY: this struct exclusively owns the OS-allocated SID.
++        unsafe { FreeSid(self.sid) };
++    }
++}
++
++fn checked(success: i32) -> io::Result<()> {
++    if success == 0 {
++        Err(io::Error::last_os_error())
++    } else {
++        Ok(())
++    }
++}
++
++fn checked_win32(error: u32) -> io::Result<()> {
++    if error == 0 {
++        Ok(())
++    } else {
++        #[expect(
++            clippy::cast_possible_wrap,
++            reason = "WIN32_ERROR codes map to signed OS errors"
++        )]
++        let code = error as i32;
++        Err(io::Error::from_raw_os_error(code))
++    }
++}
++
++fn current_user_sid() -> io::Result<[u32; SECURITY_MAX_SID_SIZE as usize / 4]> {
++    #[repr(C)]
++    struct User {
++        token: TOKEN_USER,
++        sid: [u32; SECURITY_MAX_SID_SIZE as usize / 4],
++    }
++    let mut raw = ptr::null_mut();
++    // SAFETY: the pseudo-handle is valid and the out slot is writable.
++    checked(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut raw) })?;
++    // SAFETY: successful OpenProcessToken returned an owned token handle.
++    let token = unsafe { OwnedHandle::from_raw_handle(raw) };
++    let mut user = User {
++        token: TOKEN_USER::default(),
++        sid: [0; SECURITY_MAX_SID_SIZE as usize / 4],
++    };
++    let mut written = 0;
++    // SAFETY: the buffer holds TOKEN_USER plus a maximum-sized SID.
++    checked(unsafe {
++        GetTokenInformation(
++            token.as_raw_handle(),
++            TokenUser,
++            (&raw mut user).cast(),
++            size_of::<User>() as u32,
++            &raw mut written,
++        )
++    })?;
++    // SAFETY: GetTokenInformation populated a valid SID inside `user`.
++    let source = user.token.User.Sid;
++    let length = usize::try_from(unsafe { GetLengthSid(source) })
++        .map_err(|_| io::Error::other("user SID is too large"))?;
++    if length > size_of::<[u32; SECURITY_MAX_SID_SIZE as usize / 4]>() {
++        return Err(io::Error::other("user SID exceeds SECURITY_MAX_SID_SIZE"));
++    }
++    let mut owned = [0u32; SECURITY_MAX_SID_SIZE as usize / 4];
++    // SAFETY: `source` holds `length` initialized bytes and `owned` has room.
++    unsafe {
++        let bytes = slice::from_raw_parts(source.cast::<u8>(), length);
++        ptr::copy_nonoverlapping(bytes.as_ptr(), owned.as_mut_ptr().cast::<u8>(), length);
++    }
++    Ok(owned)
++}
++
++fn require_persistent_acls(path: &Path) -> io::Result<()> {
++    let wide = super::wide_nul(path.as_os_str())?;
++    // SAFETY: `wide` is NUL-terminated; backup semantics allow opening a
++    // directory for attribute-only access.
++    let raw = unsafe {
++        CreateFileW(
++            wide.as_ptr(),
++            FILE_READ_ATTRIBUTES,
++            FILE_SHARE_READ | FILE_SHARE_WRITE,
++            ptr::null(),
++            OPEN_EXISTING,
++            FILE_FLAG_BACKUP_SEMANTICS,
++            ptr::null_mut(),
++        )
++    };
++    if raw == INVALID_HANDLE_VALUE {
++        return Err(io::Error::last_os_error());
++    }
++    // SAFETY: successful CreateFileW returned an owned handle.
++    let file = unsafe { OwnedHandle::from_raw_handle(raw) };
++    let mut flags = 0;
++    // SAFETY: `file` is a live handle and only the flags output is requested.
++    checked(unsafe {
++        GetVolumeInformationByHandleW(
++            file.as_raw_handle(),
++            ptr::null_mut(),
++            0,
++            ptr::null_mut(),
++            ptr::null_mut(),
++            &raw mut flags,
++            ptr::null_mut(),
++            0,
++        )
++    })?;
++    if flags & FILE_PERSISTENT_ACLS == 0 {
++        return Err(io::Error::new(
++            io::ErrorKind::Unsupported,
++            "confined workspace volume does not support persistent ACLs",
++        ));
++    }
++    Ok(())
++}
++
++fn set_low_integrity(wide: &[u16]) -> io::Result<()> {
++    let mut label_sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
++    let mut label_len = SECURITY_MAX_SID_SIZE;
++    // SAFETY: the buffer has room for SECURITY_MAX_SID_SIZE bytes.
++    checked(unsafe {
++        CreateWellKnownSid(
++            WinLowLabelSid,
++            ptr::null_mut(),
++            label_sid.as_mut_ptr().cast(),
++            &raw mut label_len,
++        )
++    })?;
++    const LABEL_BYTES: usize = size_of::<ACL>()
++        + offset_of!(SYSTEM_MANDATORY_LABEL_ACE, SidStart)
++        + SECURITY_MAX_SID_SIZE as usize;
++    let acl_len = u32::try_from(LABEL_BYTES)
++        .map_err(|_| io::Error::other("mandatory label ACL size overflow"))?;
++    let mut storage = [0u32; LABEL_BYTES.div_ceil(4)];
++    let acl = storage.as_mut_ptr().cast::<ACL>();
++    // SAFETY: `storage` is DWORD-aligned and sized for one mandatory label ACE.
++    checked(unsafe { InitializeAcl(acl, acl_len, ACL_REVISION) })?;
++    // SAFETY: `acl` is initialized and `label_sid` is a valid low-label SID.
++    checked(unsafe {
++        AddMandatoryAce(
++            acl,
++            ACL_REVISION,
++            OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
++            SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
++            label_sid.as_ptr().cast_mut().cast(),
++        )
++    })?;
++    // SAFETY: `wide` is NUL-terminated and `acl` stays live through the call.
++    checked_win32(unsafe {
++        SetNamedSecurityInfoW(
++            wide.as_ptr(),
++            SE_FILE_OBJECT,
++            LABEL_SECURITY_INFORMATION,
++            ptr::null_mut(),
++            ptr::null_mut(),
++            ptr::null_mut(),
++            acl,
++        )
++    })
++}
+diff --git a/crates/sandbox-driver-host/src/win32/launch.rs b/crates/sandbox-driver-host/src/win32/launch.rs
+index c4f15ca..ef940ea 100644
+--- a/crates/sandbox-driver-host/src/win32/launch.rs
++++ b/crates/sandbox-driver-host/src/win32/launch.rs
+@@ -47,6 +47,7 @@ pub(crate) async fn spawn(
+     command_line: &mut [u16],
+     environment: &[u16],
+     pipe_stdin: bool,
++    container: Option<&super::containment::Containment>,
+ ) -> io::Result<Spawned> {
+     let (stdin, child_stdin) = if pipe_stdin {
+         let (parent, child) = pipe(true)?;
+@@ -61,7 +62,12 @@ pub(crate) async fn spawn(
+ 
+     let launch = Launch::new(job, &[&child_stdin, &child_stdout, &child_stderr])?;
+     drop((child_stdin, child_stdout, child_stderr));
+-    let child = launch.create_workload(program, directory, command_line, environment)?;
++    let child = match container {
++        Some(container) => launch.create_with_security(
++            program, directory, command_line, environment, Some(&container.security()),
++        )?,
++        None => launch.create_workload(program, directory, command_line, environment)?,
++    };
+     let process = launch.start_workload(child).await?;
+     Ok(Spawned { process, stdin, stdout, stderr })
+ }
+@@ -77,6 +83,35 @@ struct Launch<'a> {
+     started: bool,
+ }
+ 
++/// Verify the token before any user code is allowed to run.
++fn verify_container(process: &Process) -> io::Result<()> {
++    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TokenIsAppContainer};
++    use windows_sys::Win32::System::Threading::OpenProcessToken;
++
++    let mut raw = null_mut();
++    // SAFETY: The suspended process is owned and the out pointer is valid.
++    if unsafe { OpenProcessToken(process.0.as_raw_handle(), TOKEN_QUERY, &raw mut raw) } == 0 {
++        return Err(io::Error::last_os_error());
++    }
++    // SAFETY: OpenProcessToken returned a new owned handle.
++    let token = unsafe { OwnedHandle::from_raw_handle(raw) };
++    let mut flag = 0u32;
++    let mut size = 0;
++    // SAFETY: TokenIsAppContainer returns one DWORD into the supplied buffer.
++    if unsafe {
++        GetTokenInformation(
++            token.as_raw_handle(), TokenIsAppContainer, (&raw mut flag).cast(),
++            struct_size::<u32>(), &raw mut size,
++        )
++    } == 0 {
++        return Err(io::Error::last_os_error());
++    }
++    if size != struct_size::<u32>() || flag == 0 {
++        return Err(io::Error::other("workload token is not an AppContainer"));
++    }
++    Ok(())
++}
++
+ impl<'a> Launch<'a> {
+     fn new(job: &'a Job, stdio: &[&OwnedHandle; 3]) -> io::Result<Self> {
+         let executable = env::current_exe()?;
+@@ -144,7 +179,13 @@ impl<'a> Launch<'a> {
+             program, Some(directory), Some(command_line), environment, &mut attributes,
+             Some(inherited),
+         )?;
+-        if let Err(error) = self.check_membership(&child.process) {
++        let checked = self.check_membership(&child.process).and_then(|()| {
++            if security.is_some() {
++                verify_container(&child.process)?;
++            }
++            Ok(())
++        });
++        if let Err(error) = checked {
+             if let Err(cleanup_error) = child.process.terminate() {
+                 tracing::warn!(error = ?cleanup_error, "terminating an unverified host process failed");
+             }
+diff --git a/crates/sandbox-driver-host/src/win32/launch/tests.rs b/crates/sandbox-driver-host/src/win32/launch/tests.rs
+index 10f269c..8350f3a 100644
+--- a/crates/sandbox-driver-host/src/win32/launch/tests.rs
++++ b/crates/sandbox-driver-host/src/win32/launch/tests.rs
+@@ -94,7 +94,7 @@ async fn verify_owner(role: &str) {
+     let executable = env::current_exe().unwrap();
+     let mut line = fixture_line(&executable);
+     let environment = environment(&[(OUTER, &name), (ROLES, role), (ROOT, root.0.to_str().unwrap())]);
+-    let owner = spawn(&outer, &executable, &root.0, &mut line, &environment, false).await.unwrap();
++    let owner = spawn(&outer, &executable, &root.0, &mut line, &environment, false, None).await.unwrap();
+     if role == "roundtrip" {
+         let status = exited(&owner.process).await;
+         let mut stdout = owner.stdout;
+diff --git a/crates/sandbox-driver-host/tests/windows_ownership.rs b/crates/sandbox-driver-host/tests/windows_ownership.rs
+index 5f1f7aa..99c27ee 100644
+--- a/crates/sandbox-driver-host/tests/windows_ownership.rs
++++ b/crates/sandbox-driver-host/tests/windows_ownership.rs
+@@ -770,3 +770,67 @@ async fn retained_observer_refreshes_after_valid_owner_recreation() -> Result<()
+     assert_eq!(directory_sddl(root.path())?, parent_sddl);
+     Ok(())
+ }
++
++#[tokio::test]
++async fn appcontainer_commands_remain_confined_after_restart_and_recreation() -> Result<()> {
++    let root = TempRoot::new("confined")?;
++    let registry = root.path().join("registry");
++    let workspace = root.path().join("work");
++    let sibling = root.path().join("sibling");
++    std::fs::create_dir(&sibling)?;
++    std::fs::write(sibling.join("private.txt"), b"outside")?;
++    let acl = directory_sddl(&sibling)?;
++    let provider = HostProvider::with_registry(&registry)
++        .await?
++        .require_appcontainer();
++    let designated =
++        SandboxSpec::new(SandboxSource::HostDirectory).working_directory(sibling.to_string_lossy());
++    assert!(provider.create(&designated, None).await.is_err());
++    let sandbox = provider
++        .create(&managed_named_spec(&workspace), None)
++        .await?;
++    let id = sandbox.id().clone();
++    let cmd = PathBuf::from(env::var_os("SystemRoot").context("SystemRoot")?)
++        .join("System32")
++        .join("cmd.exe");
++    let check = async |sandbox: &dyn Sandbox| -> Result<()> {
++        // The launcher checks TokenIsAppContainer before resuming this command.
++        let spec = ExecSpec::new(cmd.to_string_lossy())
++            .args(["/d", "/c", r"echo inside>marker.txt && type marker.txt"])
++            .timeout(Duration::from_secs(15));
++        let result = sandbox.exec().run(&spec).await?;
++        assert!(result.success(), "{result:?}");
++        assert_eq!(result.stdout_lossy().trim(), "inside");
++        let denied = ExecSpec::new(cmd.to_string_lossy())
++            .args(["/d", "/c", r"type ..\sibling\private.txt"])
++            .timeout(Duration::from_secs(15));
++        let result = sandbox.exec().run(&denied).await?;
++        assert!(!result.success() && !result.stdout_lossy().contains("outside"));
++        let denied = ExecSpec::new(cmd.to_string_lossy())
++            .args(["/d", "/c", r"echo escaped>..\sibling\escaped.txt"])
++            .timeout(Duration::from_secs(15));
++        assert!(!sandbox.exec().run(&denied).await?.success());
++        assert!(!sibling.join("escaped.txt").exists());
++        Ok(())
++    };
++    check(sandbox.as_ref()).await?;
++    let observer = HostProvider::observe_registry(&registry);
++    let observed = observer.attach(&id, None).await?;
++    check(observed.as_ref()).await?;
++    drop(observed);
++    drop(observer);
++    drop(sandbox);
++    drop(provider);
++    // A default provider must honor the existing record's confinement.
++    let provider = HostProvider::with_registry(&registry).await?;
++    let sandbox = provider.attach(&id, None).await?;
++    check(sandbox.as_ref()).await?;
++    std::fs::remove_file(workspace.join("marker.txt"))?;
++    std::fs::remove_dir(&workspace)?;
++    check(sandbox.as_ref()).await?;
++    sandbox.delete().await?;
++    assert!(!workspace.exists());
++    assert_eq!(directory_sddl(&sibling)?, acl);
++    assert_eq!(std::fs::read(sibling.join("private.txt"))?, b"outside");
++    Ok(())
++}
+-- 
+2.56.1.windows.2
+

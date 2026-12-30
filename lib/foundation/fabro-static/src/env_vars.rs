@@ -53,6 +53,9 @@ impl EnvVars {
     /// outside tests.
     pub const FABRO_TEST_CONTROL_ACKS_MUTED: &'static str = "FABRO_TEST_CONTROL_ACKS_MUTED";
     pub const FABRO_VERBOSE: &'static str = "FABRO_VERBOSE";
+    /// Require network-disabled AppContainer processes in Windows managed Host workspaces.
+    #[cfg(windows)]
+    pub const FABRO_WINDOWS_APPCONTAINER: &'static str = "FABRO_WINDOWS_APPCONTAINER";
     pub const FABRO_WEB_URL: &'static str = "FABRO_WEB_URL";
     pub const FABRO_WORKER_TOKEN: &'static str = "FABRO_WORKER_TOKEN";
 

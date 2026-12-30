@@ -110,6 +110,8 @@ impl std::fmt::Debug for DaytonaCredentials {
 /// configuration never connects to a backend or requires a credential.
 #[derive(Clone, Debug, Default)]
 pub struct SandboxProviderConfig {
+    #[cfg(windows)]
+    appcontainer: Option<String>,
     docker_host:         Option<String>,
     docker_host_address: Option<String>,
     daytona:             Option<DaytonaCredentials>,
@@ -133,6 +135,8 @@ impl SandboxProviderConfig {
         )]
         let docker_host = std::env::var(EnvVars::DOCKER_HOST).ok();
         Self {
+            #[cfg(windows)]
+            appcontainer: lookup(EnvVars::FABRO_WINDOWS_APPCONTAINER),
             docker_host,
             docker_host_address: lookup(EnvVars::PETRI_SANDBOX_DOCKER_HOST_ADDRESS)
                 .filter(|value| !value.trim().is_empty()),
@@ -188,7 +192,10 @@ pub async fn connect_daytona(
 /// only when a Daytona scope is acquired, never for admission or a Host run.
 fn built_in_providers(config: &SandboxProviderConfig) -> InProcessProviders {
     InProcessProviders::new()
-        .with(Arc::new(HostFactory))
+        .with(Arc::new(HostFactory {
+            #[cfg(windows)]
+            appcontainer: config.appcontainer.clone(),
+        }))
         .with(Arc::new(DockerFactory {
             host:         config.docker_host.clone(),
             host_address: config.docker_host_address.clone(),
@@ -196,7 +203,10 @@ fn built_in_providers(config: &SandboxProviderConfig) -> InProcessProviders {
         .with(Arc::new(DaytonaFactory(config.daytona.clone())))
 }
 
-struct HostFactory;
+struct HostFactory {
+    #[cfg(windows)]
+    appcontainer: Option<String>,
+}
 
 #[async_trait]
 impl ProviderFactory for HostFactory {
@@ -207,10 +217,19 @@ impl ProviderFactory for HostFactory {
     /// An empty registry path when Petri supplies none, as the plugin
     /// recorded it.
     fn fingerprint_seed(&self, context: &ProviderContext) -> String {
-        fingerprint::host(context.host_registry().unwrap_or(Path::new("")))
+        let seed = fingerprint::host(context.host_registry().unwrap_or(Path::new("")));
+        #[cfg(windows)]
+        if self.appcontainer.as_deref() == Some("1") {
+            return format!("appcontainer:{seed}");
+        }
+        seed
     }
 
     fn network(&self) -> ProviderNetwork {
+        #[cfg(windows)]
+        if self.appcontainer.as_deref() == Some("1") {
+            return ProviderNetwork::none();
+        }
         ProviderNetwork::host()
     }
 
@@ -224,7 +243,17 @@ impl ProviderFactory for HostFactory {
                 "Petri supplied no Host registry for this run",
             )
         })?;
-        Ok(Arc::new(HostProvider::with_registry(registry).await?))
+        let provider = HostProvider::with_registry(registry).await?;
+        #[cfg(windows)]
+        let provider = match self.appcontainer.as_deref() {
+            None | Some("0") => provider,
+            Some("1") => provider.require_appcontainer(),
+            Some(_) => return Err(Error::invalid_spec(
+                EnvVars::FABRO_WINDOWS_APPCONTAINER,
+                "expected 0 or 1",
+            )),
+        };
+        Ok(Arc::new(provider))
     }
 }
 
