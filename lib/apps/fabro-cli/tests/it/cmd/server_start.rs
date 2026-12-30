@@ -16,7 +16,7 @@ use fabro_config::{Storage, envfile};
 use fabro_static::EnvVars;
 use fabro_test::{
     TestContext, apply_test_isolation, fabro_snapshot, isolated_storage_dir, server_log_files,
-    test_context, wait_for_log_line,
+    test_context, test_scratch_dir, wait_for_log_line,
 };
 use fabro_util::dev_token;
 
@@ -104,7 +104,8 @@ fn run_startup_failure(context: &TestContext, mode: ServerStartMode, case: &Star
     let socket_path = storage_root
         .path()
         .join(format!("{}-{}.sock", case.name, mode.name()));
-    let config_dir = tempfile::tempdir_in("/tmp").expect("creating startup failure config dir");
+    let config_dir =
+        tempfile::tempdir_in(test_scratch_dir()).expect("creating startup failure config dir");
     let config_path = config_dir.path().join("settings.toml");
     std::fs::write(&config_path, case.settings).expect("writing startup failure settings");
     if !case.server_env.is_empty() {
@@ -373,7 +374,7 @@ fn start_already_running_exits_with_error() {
     );
     provision_dev_token_auth(&context.home_dir, &storage_dir);
 
-    let sock_dir = tempfile::tempdir_in("/tmp").unwrap();
+    let sock_dir = tempfile::tempdir_in(test_scratch_dir()).unwrap();
     let bind_addr = sock_dir.path().join("test.sock");
     let bind_str = test_bind(&bind_addr);
 
@@ -415,7 +416,7 @@ fn start_already_running_exits_with_error() {
     reason = "This integration test needs the real foreground process to verify install-mode startup behavior."
 )]
 fn start_without_default_settings_reports_missing_web_assets_for_browser_install() {
-    let home_dir = tempfile::tempdir_in("/tmp").unwrap();
+    let home_dir = tempfile::tempdir_in(test_scratch_dir()).unwrap();
     let storage_root = isolated_storage_dir();
     let storage_dir = storage_root.path().join("storage");
 
@@ -450,18 +451,18 @@ fn start_without_default_settings_reports_missing_web_assets_for_browser_install
     reason = "This sync integration test spawns the real foreground server process to verify log ownership."
 )]
 fn foreground_start_writes_tracing_to_stdout_by_default() {
-    let home_dir = tempfile::tempdir_in("/tmp").unwrap();
+    let home_dir = tempfile::tempdir_in(test_scratch_dir()).unwrap();
     let storage_root = isolated_storage_dir();
     let storage_dir = storage_root.path().join("storage");
     let socket_path = storage_root.path().join("foreground.sock");
-    let config_dir = tempfile::tempdir_in("/tmp").unwrap();
+    let config_dir = tempfile::tempdir_in(test_scratch_dir()).unwrap();
     let config_path = config_dir.path().join("settings.toml");
     write_dev_token_server_settings(&config_path, "");
     provision_dev_token_auth(home_dir.path(), &storage_dir);
     let storage_log_path = storage_dir.join("logs").join("server.log");
     std::fs::create_dir_all(storage_log_path.parent().unwrap()).unwrap();
     std::fs::write(&storage_log_path, "stale pre-start log entry\n").unwrap();
-    let stdout_capture = tempfile::NamedTempFile::new_in("/tmp").unwrap();
+    let stdout_capture = tempfile::NamedTempFile::new_in(test_scratch_dir()).unwrap();
 
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_fabro"));
     apply_test_isolation(&mut cmd, home_dir.path());
@@ -556,11 +557,11 @@ fn foreground_start_writes_tracing_to_stdout_by_default() {
     reason = "This sync integration test spawns the real foreground server process to verify log ownership."
 )]
 fn foreground_start_with_file_destination_writes_tracing_to_storage_server_log() {
-    let home_dir = tempfile::tempdir_in("/tmp").unwrap();
+    let home_dir = tempfile::tempdir_in(test_scratch_dir()).unwrap();
     let storage_root = isolated_storage_dir();
     let storage_dir = storage_root.path().join("storage");
     let socket_path = storage_root.path().join("foreground-file.sock");
-    let config_dir = tempfile::tempdir_in("/tmp").unwrap();
+    let config_dir = tempfile::tempdir_in(test_scratch_dir()).unwrap();
     let config_path = config_dir.path().join("settings.toml");
     write_dev_token_server_settings(
         &config_path,
@@ -674,7 +675,7 @@ fn daemon_start_writes_tracing_to_storage_server_log() {
     let storage_root = isolated_storage_dir();
     let storage_dir = storage_root.path().join("storage");
     let socket_path = storage_root.path().join("daemon.sock");
-    let config_dir = tempfile::tempdir_in("/tmp").unwrap();
+    let config_dir = tempfile::tempdir_in(test_scratch_dir()).unwrap();
     let config_path = config_dir.path().join("settings.toml");
     write_dev_token_server_settings(&config_path, "");
     provision_dev_token_auth(&context.home_dir, &storage_dir);
@@ -745,10 +746,10 @@ fn daemon_start_writes_tracing_to_storage_server_log() {
     reason = "This sync integration test needs the real foreground process to verify install-mode startup warnings."
 )]
 fn start_with_no_web_and_missing_assets_starts_api_only() {
-    let home_dir = tempfile::tempdir_in("/tmp").unwrap();
+    let home_dir = tempfile::tempdir_in(test_scratch_dir()).unwrap();
     let storage_root = isolated_storage_dir();
     let storage_dir = storage_root.path().join("storage");
-    let config_dir = tempfile::tempdir_in("/tmp").unwrap();
+    let config_dir = tempfile::tempdir_in(test_scratch_dir()).unwrap();
     let config_path = config_dir.path().join("settings.toml");
     write_dev_token_server_settings(&config_path, "");
     provision_dev_token_auth(home_dir.path(), &storage_dir);
@@ -797,7 +798,7 @@ fn start_with_no_web_and_missing_assets_starts_api_only() {
 #[test]
 fn start_with_missing_explicit_flag_config_errors_without_entering_install_mode() {
     let context = test_context!();
-    let missing_config = tempfile::tempdir_in("/tmp")
+    let missing_config = tempfile::tempdir_in(test_scratch_dir())
         .unwrap()
         .path()
         .join("missing-settings.toml");
@@ -836,7 +837,7 @@ fn start_with_missing_explicit_flag_config_errors_without_entering_install_mode(
 #[test]
 fn start_with_missing_env_config_errors_without_entering_install_mode() {
     let context = test_context!();
-    let missing_config = tempfile::tempdir_in("/tmp")
+    let missing_config = tempfile::tempdir_in(test_scratch_dir())
         .unwrap()
         .path()
         .join("missing-settings.toml");
@@ -1016,7 +1017,7 @@ fn start_without_bind_uses_configured_tcp_listen_address() {
     let context = test_context!();
     let storage_root = isolated_storage_dir();
     let storage_dir = storage_root.path().join("storage");
-    let config_dir = tempfile::tempdir_in("/tmp").unwrap();
+    let config_dir = tempfile::tempdir_in(test_scratch_dir()).unwrap();
     let config_path = config_dir.path().join("settings.toml");
     write_dev_token_server_settings(
         &config_path,
@@ -1339,7 +1340,7 @@ fn concurrent_autostart_converges_on_one_shared_daemon_and_cleans_up() {
     let storage_dir = storage_root.path().join("storage");
     let socket_path = storage_root.path().join("shared.sock");
     let bind = test_bind(&socket_path);
-    let config_dir = tempfile::tempdir_in("/tmp").unwrap();
+    let config_dir = tempfile::tempdir_in(test_scratch_dir()).unwrap();
     let config_path = config_dir.path().join("settings.toml");
     // On Windows, the managed loopback target is derived from [server.listen],
     // which is the native counterpart to an explicit Unix socket path.
@@ -1359,12 +1360,12 @@ fn concurrent_autostart_converges_on_one_shared_daemon_and_cleans_up() {
         ),
     )
     .unwrap();
-    let home_a = tempfile::tempdir_in("/tmp").unwrap();
-    let home_b = tempfile::tempdir_in("/tmp").unwrap();
+    let home_a = tempfile::tempdir_in(test_scratch_dir()).unwrap();
+    let home_b = tempfile::tempdir_in(test_scratch_dir()).unwrap();
     provision_dev_token_auth(home_a.path(), &storage_dir);
     provision_dev_token_auth(home_b.path(), &storage_dir);
-    let temp_a = tempfile::tempdir_in("/tmp").unwrap();
-    let temp_b = tempfile::tempdir_in("/tmp").unwrap();
+    let temp_a = tempfile::tempdir_in(test_scratch_dir()).unwrap();
+    let temp_b = tempfile::tempdir_in(test_scratch_dir()).unwrap();
 
     let barrier = Arc::new(Barrier::new(3));
     let barrier_a = Arc::clone(&barrier);

@@ -1,6 +1,6 @@
 use fabro_client::ServerTarget;
 use fabro_config::{Storage, envfile};
-use fabro_test::{fabro_snapshot, test_context};
+use fabro_test::{fabro_snapshot, test_context, test_scratch_dir};
 use fabro_util::dev_token;
 use httpmock::MockServer;
 use serde_json::Value;
@@ -63,7 +63,7 @@ fn help() {
 #[test]
 fn ps_explicit_local_tcp_server_target_ignores_env_dev_token() {
     let context = test_context!();
-    let storage_root = tempfile::tempdir_in("/tmp").unwrap();
+    let storage_root = tempfile::tempdir_in(test_scratch_dir()).unwrap();
     let storage_dir = storage_root.path().join("storage");
     std::fs::create_dir_all(&storage_dir).unwrap();
     provision_local_server_auth(&context, &storage_dir);
@@ -117,7 +117,7 @@ fn ps_explicit_local_tcp_server_target_ignores_env_dev_token() {
 #[test]
 fn ps_explicit_local_tcp_server_target_accepts_explicit_dev_token() {
     let context = test_context!();
-    let storage_root = tempfile::tempdir_in("/tmp").unwrap();
+    let storage_root = tempfile::tempdir_in(test_scratch_dir()).unwrap();
     let storage_dir = storage_root.path().join("storage");
     std::fs::create_dir_all(&storage_dir).unwrap();
     provision_local_server_auth(&context, &storage_dir);

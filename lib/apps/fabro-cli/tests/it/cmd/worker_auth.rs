@@ -19,7 +19,9 @@ use std::time::{Duration, Instant};
 use chrono::{Duration as ChronoDuration, Utc};
 use fabro_client::{AuthEntry, AuthStore, OAuthEntry, ServerTarget, StoredSubject};
 use fabro_config::{Storage, envfile};
-use fabro_test::{apply_test_isolation, expect_reqwest_json, isolated_storage_dir, test_context};
+use fabro_test::{
+    apply_test_isolation, expect_reqwest_json, isolated_storage_dir, test_context, test_scratch_dir,
+};
 use fabro_types::RunStreamItem;
 use fabro_vault::{SecretType, Vault};
 
@@ -43,7 +45,7 @@ struct RunningGithubOnlyServer {
 
 impl RunningGithubOnlyServer {
     async fn start() -> Self {
-        let home_root = tempfile::tempdir_in("/tmp").unwrap();
+        let home_root = tempfile::tempdir_in(test_scratch_dir()).unwrap();
         let worker_home = home_root.path().join("worker-home");
         std::fs::create_dir_all(&worker_home).unwrap();
 
@@ -380,7 +382,7 @@ fn runner_rejects_bogus_worker_token_against_github_only_server() {
         let run_id = created_run_id(&create_output);
 
         let run_dir = wait_for_run_dir(&server.storage_dir, &run_id);
-        let worker_root = tempfile::tempdir_in("/tmp").unwrap();
+        let worker_root = tempfile::tempdir_in(test_scratch_dir()).unwrap();
         let worker_home = worker_root.path().join("fabro-home");
         std::fs::create_dir_all(&worker_home).unwrap();
         let auth_file = worker_root.path().join("missing").join("auth.json");
