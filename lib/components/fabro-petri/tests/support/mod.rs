@@ -39,7 +39,14 @@ pub(crate) fn bundle(files: &[(&str, &str)]) -> Bundle {
     Bundle {
         files:        files
             .iter()
-            .map(|(path, text)| ((*path).to_string(), (*text).to_string()))
+            .map(|(path, text)| {
+                let content = if *path == "workflow.fabro" {
+                    fabro_test::native_shell::native_dot(text)
+                } else {
+                    (*text).to_string()
+                };
+                ((*path).to_string(), content)
+            })
             .collect(),
         entrypoint:   "workflow.fabro".to_string(),
         project_toml: None,

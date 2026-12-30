@@ -23,6 +23,16 @@ const TOKEN: &str = "hunter2-hunter2-hunter2";
 
 /// A command that checks the secret reached its environment and then
 /// prints it, so the value would land in a log line if nothing masked it.
+#[cfg(windows)]
+const WORKFLOW: &str = r#"digraph Secret {
+    graph [goal="Use a secret"]
+    start [shape=Mdiamond]
+    exit [shape=Msquare]
+    say [shape=parallelogram, language="powershell", script="if ($env:TOKEN -cne 'hunter2-hunter2-hunter2') { exit 1 }; Write-Output ('token is ' + $env:TOKEN)"]
+    start -> say -> exit
+}"#;
+
+#[cfg(not(windows))]
 const WORKFLOW: &str = r#"digraph Secret {
     graph [goal="Use a secret"]
     start [shape=Mdiamond]

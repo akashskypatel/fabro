@@ -36,13 +36,16 @@ use fabro_api::types::{
 };
 use fabro_redact::SecretRedactor;
 use fabro_types::RunId;
+#[cfg(not(windows))]
 use fabro_util::shell;
 use fabro_workflow::sandbox_git::{
     DiffError, DiffNumstat, RawDiffEntry, SubmoduleChange, SymlinkChange, list_changed_files_raw,
     list_diff_numstat, stream_blob_metadata, stream_blobs,
 };
 use futures_util::FutureExt;
-use pebble_coding_agent::sandbox_driver::{SandboxExec, display_for_log};
+#[cfg(not(windows))]
+use pebble_coding_agent::sandbox_driver::SandboxExec;
+use pebble_coding_agent::sandbox_driver::display_for_log;
 use sandbox_driver::{
     Git as _, GitCommit, GitDiffOptions, GitFacet, GitLogOptions, GitRevisionRange, Sandbox,
     Termination,
@@ -101,6 +104,7 @@ impl SandboxCheckout {
     }
 
     /// Fabro's exec policy over the sandbox, in the checkout.
+    #[cfg(not(windows))]
     fn exec(&self) -> SandboxExec<'_> {
         SandboxExec::new(self.handle.exec()).with_working_dir(self.working_directory.clone())
     }
@@ -1276,17 +1280,31 @@ async fn resolve_ref_sha_and_time(
     sandbox: &SandboxCheckout,
     git_ref: &str,
 ) -> std::result::Result<(String, Option<chrono::DateTime<chrono::Utc>>), ApiError> {
-    let ref_q = shell::shell_quote(git_ref);
-    let res = sandbox
-        .exec()
-        .run(
-            &format!("git -c core.hooksPath=/dev/null show -s --format=%H\\ %cI {ref_q}"),
-            Some(SANDBOX_GIT_TIMEOUT),
-            None,
-            None,
-            None,
-        )
-        .await
+    #[cfg(windows)]
+    let result = {
+        use sandbox_driver::ExecSpec;
+
+        let spec = ExecSpec::new("git")
+            .args(["-c", "core.hooksPath=/dev/null", "show", "-s", "--format=%H %cI", "--end-of-options", git_ref])
+            .working_dir(sandbox.working_directory())
+            .timeout(SANDBOX_GIT_TIMEOUT);
+        sandbox.handle.exec().run(&spec).await
+    };
+    #[cfg(not(windows))]
+    let result = {
+        let ref_q = shell::shell_quote(git_ref);
+        sandbox
+            .exec()
+            .run(
+                &format!("git -c core.hooksPath=/dev/null show -s --format=%H\\ %cI {ref_q}"),
+                Some(SANDBOX_GIT_TIMEOUT),
+                None,
+                None,
+                None,
+            )
+            .await
+    };
+    let res = result
         .map_err(|err| {
             ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,

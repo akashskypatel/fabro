@@ -1,0 +1,42 @@
+From 24df1683dce584d9aeb217c3d1c7f5bb6b2104eb Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Tue, 29 Dec 2026 22:08:14 -0800
+Subject: [PATCH] Expose a native Host session over an active Windows sandbox
+
+---
+ crates/core/executor-sandbox/src/lib.rs | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/crates/core/executor-sandbox/src/lib.rs b/crates/core/executor-sandbox/src/lib.rs
+index 5342d2a1..ed59834c 100644
+--- a/crates/core/executor-sandbox/src/lib.rs
++++ b/crates/core/executor-sandbox/src/lib.rs
+@@ -67,6 +67,25 @@ pub use crate::backend::{
+ use crate::env::{OneShotRunner, SandboxEnv};
+ use crate::gate::RunGate;
+ pub use crate::host::HostExecutor;
++
++/// Adapt an already active Windows Host directory for an interactive session.
++/// The caller retains the provider and owns the sandbox lifecycle.
++#[cfg(windows)]
++pub async fn host_session(
++    sandbox: Arc<dyn Sandbox>,
++) -> sandbox_driver::Result<Arc<dyn executor::ExecEnv>> {
++    Ok(Arc::new(SandboxEnv {
++        host: true,
++        workspace: sandbox.working_directory().to_owned(),
++        ambient: sandbox.environment().await?,
++        sandbox,
++        env: Default::default(),
++        grace: Duration::from_secs(2),
++        host_address: None,
++        gate: RunGate::default(),
++    }))
++}
++
+ pub use crate::in_process::{
+     InProcessProviders, ProviderContext, ProviderFactory, ProviderNetwork,
+ };
+-- 
+2.56.1.windows.2
+

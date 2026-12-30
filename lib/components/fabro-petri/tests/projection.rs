@@ -90,7 +90,7 @@ fn gate_workflow(markers: &Path, gate_attrs: &str) -> String {
     yes -> exit
     no -> exit
 }}"#,
-        dir = markers.display()
+        dir = fabro_test::native_shell::escape_dot(&markers.display().to_string())
     )
 }
 
@@ -113,7 +113,7 @@ fn described_gate_workflow(markers: &Path) -> String {
     yes -> exit
     no -> exit
 }}"#,
-        dir = markers.display()
+        dir = fabro_test::native_shell::escape_dot(&markers.display().to_string())
     )
 }
 
@@ -156,7 +156,12 @@ async fn install_bundle(root: &Path, name: &str, files: &[(&str, &str)]) -> Path
         .await
         .expect("the bundle directory is creatable");
     for (file, text) in files {
-        fs::write(bundle.join(file), text)
+        let bytes = if *file == "workflow.fabro" {
+            fabro_test::native_shell::native_dot(text)
+        } else {
+            (*text).to_string()
+        };
+        fs::write(bundle.join(file), bytes)
             .await
             .expect("the bundle file is writable");
     }

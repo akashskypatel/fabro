@@ -102,7 +102,11 @@ async fn a_model_call_authenticates_through_the_vault_and_skills_read_the_home()
         .unwrap_or_else(|| panic!("the skills step recorded what it searched: {records:?}"));
     let configured = home.join("skills").display().to_string();
     assert!(
-        resolved.to_string().contains(&configured),
+        resolved["body"]["ev"]["custom"]["dirs"]
+            .as_array()
+            .expect("recorded skill directories")
+            .iter()
+            .any(|dir| dir["path"] == configured),
         "the configured home is searched: {resolved}"
     );
 }

@@ -80,7 +80,8 @@ async fn final_patch_survives_sandbox_removal_and_reports_unreadable_blobs() {
         exit [shape=Msquare]
         start -> edit -> exit
     }"#;
-    let mut intent = minimal_intent_json(&app, workflow, workspace.path()).await;
+    let workflow = fabro_test::native_shell::native_dot(workflow);
+    let mut intent = minimal_intent_json(&app, &workflow, workspace.path()).await;
     intent["title"] = serde_json::json!("Saved final patch");
     let run_id = create_and_start_run_from_intent(&app, intent).await;
     let status = wait_for_run_status(&app, &run_id, &["succeeded", "failed"]).await;

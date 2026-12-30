@@ -24,6 +24,7 @@ use toml::Value as TomlValue;
 use toml::map::Map as TomlMap;
 
 mod http_assert;
+pub mod native_shell;
 
 pub use http_assert::{
     assert_axum_status, assert_axum_status_in, assert_reqwest_status, assert_reqwest_status_in,

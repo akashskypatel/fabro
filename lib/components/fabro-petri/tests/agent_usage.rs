@@ -135,7 +135,8 @@ async fn a_fallback_mid_prompt_keeps_each_routes_usage_under_its_model() {
         ScriptedCall::response(tool_call_response(
             "shell",
             "work",
-            json!({"command": "true"}),
+            // UTF-16LE encoded "exit 0" on a Windows Host.
+            json!({"command": if cfg!(windows) { "powershell.exe -EncodedCommand ZQB4AGkAdAAgADAA" } else { "true" }}),
         )),
         ScriptedCall::Failure(ScriptedFailure::retryable(
             ErrorKind::Server,

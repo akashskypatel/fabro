@@ -113,7 +113,11 @@ pub(super) async fn register_version(app: &axum::Router, files: &[(&str, &str)])
         .map(|(path, text)| {
             (
                 WorkflowPath::new(*path).expect("fixture path is valid"),
-                (*text).to_string(),
+                if *path == "workflow.fabro" {
+                    fabro_test::native_shell::native_dot(text)
+                } else {
+                    (*text).to_string()
+                },
             )
         })
         .collect::<BTreeMap<_, _>>();
@@ -469,7 +473,7 @@ fn gate_dot(markers: &std::path::Path) -> String {
     yes -> exit
     no -> exit
 }}"#,
-        dir = markers.display()
+        dir = fabro_test::native_shell::escape_dot(&markers.display().to_string())
     )
 }
 

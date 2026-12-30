@@ -45,7 +45,7 @@ const FRAME_TIMEOUT: Duration = Duration::from_secs(20);
 /// Two command branches that announce they started and wait for a release
 /// marker, so a test can act between their events.
 fn gated_parallel_dot(markers: &std::path::Path) -> String {
-    let dir = markers.display();
+    let dir = fabro_test::native_shell::escape_dot(&markers.display().to_string());
     format!(
         r#"digraph Parallel {{
     graph [goal="Run two branches"]

@@ -1,0 +1,90 @@
+From df6d6e66ce4c8347ac870fdbcd09b320f8ad4993 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Tue, 29 Dec 2026 22:04:43 -0800
+Subject: [PATCH] Resolve native Windows skill roots and portable workflow
+ settings paths
+
+---
+ .../attractor/steps/src/pebble/environment.rs |  4 +++
+ crates/attractor/steps/src/skills.rs          | 26 ++++++++++++++++---
+ crates/core/runtime/src/runtime.rs            |  4 +++
+ 3 files changed, 30 insertions(+), 4 deletions(-)
+
+diff --git a/crates/attractor/steps/src/pebble/environment.rs b/crates/attractor/steps/src/pebble/environment.rs
+index f1088876..baf31fc0 100644
+--- a/crates/attractor/steps/src/pebble/environment.rs
++++ b/crates/attractor/steps/src/pebble/environment.rs
+@@ -120,6 +120,10 @@ impl PebbleEnvironment {
+ 
+     fn path(&self, path: &str) -> PathBuf {
+         // Path joining is lexical. It does not inspect Petri's host filesystem.
++        #[cfg(windows)]
++        let path = path.strip_prefix('/')
++            .filter(|value| self.env.shares_host_filesystem() && Path::new(value).is_absolute())
++            .unwrap_or(path);
+         Path::new(self.env.workspace_path()).join(path)
+     }
+ 
+diff --git a/crates/attractor/steps/src/skills.rs b/crates/attractor/steps/src/skills.rs
+index 3cbdd441..31187f15 100644
+--- a/crates/attractor/steps/src/skills.rs
++++ b/crates/attractor/steps/src/skills.rs
+@@ -191,9 +191,15 @@ pub fn labeled(event: &CodingAgentEvent, labels: &Labels) -> Option<Vec<SkillDir
+     Some(
+         source_dirs
+             .iter()
+-            .map(|path| SkillDir {
+-                path:   path.clone(),
+-                source: labels.source_of(path),
++            .map(|path| {
++                #[cfg(windows)]
++                let path = path.strip_prefix('/')
++                    .filter(|value| labels.configured.as_deref() == Some(*value))
++                    .unwrap_or(path);
++                SkillDir {
++                    path: path.to_string(),
++                    source: labels.source_of(path),
++                }
+             })
+             .collect(),
+     )
+@@ -325,8 +331,20 @@ pub fn home(ctx: &StepCtx) -> Option<FabroHome> {
+ #[must_use]
+ pub fn for_node(config: &AgentConfig, ctx: &StepCtx) -> (SkillDiscovery, Labels) {
+     let configured = home(ctx).map(|home| home.skills_dir());
++    // Pebble treats only leading slashes as absolute. Mark drive-qualified
++    // host paths for discovery, then restore them at the scope boundary.
++    #[cfg(windows)]
++    let search = configured.as_ref().map(|path| {
++        if ctx.env.shares_host_filesystem() && path.is_absolute() {
++            PathBuf::from(format!("/{}", path.display()))
++        } else {
++            path.clone()
++        }
++    });
++    #[cfg(not(windows))]
++    let search = &configured;
+     (
+-        discovery(configured.as_deref(), &config.skill_dirs),
++        discovery(search.as_deref(), &config.skill_dirs),
+         Labels::new(
+             configured.as_deref(),
+             &config.skill_dirs,
+diff --git a/crates/core/runtime/src/runtime.rs b/crates/core/runtime/src/runtime.rs
+index fc2c803a..ab450e96 100644
+--- a/crates/core/runtime/src/runtime.rs
++++ b/crates/core/runtime/src/runtime.rs
+@@ -579,6 +579,10 @@ impl Runtime {
+             .unwrap_or(file)
+             .to_string_lossy()
+             .into_owned();
++        // Frontends consume repository-relative names with slash separators,
++        // including when they look up a sibling workflow.toml.
++        #[cfg(windows)]
++        let name = name.replace('\\', "/");
+         // The repository root, absolute, for a format whose runs check it
+         // out. A caller that bound the variable itself keeps its value.
+         let mut inputs = inputs.clone();
+-- 
+2.56.1.windows.2
+

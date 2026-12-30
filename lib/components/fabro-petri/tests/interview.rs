@@ -100,7 +100,7 @@ fn one_gate(markers: &Path, gate_attrs: &str) -> String {
     yes -> exit
     no -> exit
 }}"#,
-        dir = markers.display()
+        dir = fabro_test::native_shell::escape_dot(&markers.display().to_string())
     )
 }
 
@@ -125,7 +125,7 @@ fn two_gates(markers: &Path) -> String {
     b -> join [label="[N] No"]
     join -> report -> exit
 }}"#,
-        dir = markers.display()
+        dir = fabro_test::native_shell::escape_dot(&markers.display().to_string())
     )
 }
 

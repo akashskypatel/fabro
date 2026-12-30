@@ -1228,6 +1228,12 @@ mod tests {
         let sandbox = attach_run_sandbox(&ProviderAccess::default(), &record, RunId::new())
             .await
             .expect("the directory is designated again");
+        #[cfg(windows)]
+        assert_eq!(
+            std::path::Path::new(sandbox.working_directory()).canonicalize().unwrap(),
+            directory.path().canonicalize().unwrap()
+        );
+        #[cfg(not(windows))]
         assert_eq!(sandbox.working_directory(), working_directory);
         activate(sandbox.as_ref())
             .await

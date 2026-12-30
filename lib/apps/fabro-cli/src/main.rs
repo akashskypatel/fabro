@@ -568,6 +568,27 @@ mod tests {
         Runtime::new().expect("runtime should build")
     }
 
+    /// `FABRO_LOG_DESTINATION` is process-wide; serialize tests that read or
+    /// override it so a concurrent `with_var` cannot leak into another test.
+    fn log_destination_env_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn bootstrap(command: &Commands) -> Result<PreTracingBootstrap> {
+        runtime().block_on(pre_tracing_bootstrap(command))
+    }
+
+    fn locked_bootstrap(command: &Commands) -> Result<PreTracingBootstrap> {
+        let _guard = log_destination_env_lock();
+        bootstrap(command)
+    }
+
+    fn with_log_destination_var<R>(value: Option<&str>, f: impl FnOnce() -> R) -> R {
+        let _guard = log_destination_env_lock();
+        with_var(EnvVars::FABRO_LOG_DESTINATION, value, f)
+    }
+
     fn write_test_settings(path: &std::path::Path) {
         write_test_settings_with_logging(path, "warn", "stdout");
     }
@@ -613,9 +634,7 @@ destination = "{destination}"
         let cli = Cli::try_parse_from(["fabro", "uninstall"]).expect("should parse");
         let command = cli.command.as_deref().unwrap();
 
-        let bootstrap = runtime()
-            .block_on(pre_tracing_bootstrap(command))
-            .expect("bootstrap should resolve");
+        let bootstrap = locked_bootstrap(command).expect("bootstrap should resolve");
 
         assert_eq!(bootstrap.sink, logging::InternalLogSink::Cli);
         assert!(bootstrap.config_log_level.is_none());
@@ -761,9 +780,7 @@ destination = "{destination}"
         .expect("should parse");
         let command = cli.command.as_deref().unwrap();
 
-        let bootstrap = runtime()
-            .block_on(pre_tracing_bootstrap(command))
-            .expect("bootstrap should resolve");
+        let bootstrap = locked_bootstrap(command).expect("bootstrap should resolve");
 
         assert_eq!(bootstrap.sink, logging::InternalLogSink::Server {
             log: logging::LogSink::Stdout,
@@ -792,9 +809,7 @@ destination = "{destination}"
         .expect("should parse");
         let command = cli.command.as_deref().unwrap();
 
-        let bootstrap = runtime()
-            .block_on(pre_tracing_bootstrap(command))
-            .expect("bootstrap should resolve");
+        let bootstrap = locked_bootstrap(command).expect("bootstrap should resolve");
 
         assert_eq!(bootstrap.sink, logging::InternalLogSink::Server {
             log: logging::LogSink::Stdout,
@@ -823,9 +838,7 @@ destination = "{destination}"
         .expect("should parse");
         let command = cli.command.as_deref().unwrap();
 
-        let bootstrap = runtime()
-            .block_on(pre_tracing_bootstrap(command))
-            .expect("bootstrap should resolve");
+        let bootstrap = locked_bootstrap(command).expect("bootstrap should resolve");
 
         assert_eq!(bootstrap.sink, logging::InternalLogSink::Server {
             log: logging::LogSink::Stdout,
@@ -854,9 +867,7 @@ destination = "{destination}"
         .expect("should parse");
         let command = cli.command.as_deref().unwrap();
 
-        let bootstrap = runtime()
-            .block_on(pre_tracing_bootstrap(command))
-            .expect("bootstrap should resolve");
+        let bootstrap = locked_bootstrap(command).expect("bootstrap should resolve");
 
         assert_eq!(bootstrap.sink, logging::InternalLogSink::Server {
             log: logging::LogSink::File(storage_dir.path().join("logs").join("server.log")),
@@ -883,9 +894,7 @@ destination = "{destination}"
         .expect("should parse");
         let command = cli.command.as_deref().unwrap();
 
-        let bootstrap = runtime()
-            .block_on(pre_tracing_bootstrap(command))
-            .expect("bootstrap should resolve");
+        let bootstrap = locked_bootstrap(command).expect("bootstrap should resolve");
 
         assert_eq!(bootstrap.sink, logging::InternalLogSink::Server {
             log: logging::LogSink::Stdout,
@@ -912,9 +921,7 @@ destination = "{destination}"
         .expect("should parse");
         let command = cli.command.as_deref().unwrap();
 
-        let bootstrap = runtime()
-            .block_on(pre_tracing_bootstrap(command))
-            .expect("bootstrap should resolve");
+        let bootstrap = locked_bootstrap(command).expect("bootstrap should resolve");
 
         assert_eq!(bootstrap.sink, logging::InternalLogSink::Server {
             log: logging::LogSink::File(storage_dir.path().join("logs").join("server.log")),
@@ -943,10 +950,8 @@ destination = "{destination}"
         .expect("should parse");
         let command = cli.command.as_deref().unwrap();
 
-        with_var(EnvVars::FABRO_LOG_DESTINATION, Some("stdout"), || {
-            let bootstrap = runtime()
-                .block_on(pre_tracing_bootstrap(command))
-                .expect("bootstrap should resolve");
+        with_log_destination_var(Some("stdout"), || {
+            let bootstrap = bootstrap(command).expect("bootstrap should resolve");
 
             assert_eq!(bootstrap.sink, logging::InternalLogSink::Server {
                 log: logging::LogSink::Stdout,
@@ -974,8 +979,8 @@ destination = "{destination}"
         .expect("should parse");
         let command = cli.command.as_deref().unwrap();
 
-        with_var(EnvVars::FABRO_LOG_DESTINATION, Some("stdot"), || {
-            let err = expect_bootstrap_err(runtime().block_on(pre_tracing_bootstrap(command)));
+        with_log_destination_var(Some("stdot"), || {
+            let err = expect_bootstrap_err(bootstrap(command));
             let message = err.to_string();
             assert!(message.contains(EnvVars::FABRO_LOG_DESTINATION));
             assert!(message.contains("stdot"));
@@ -1002,7 +1007,7 @@ destination = "{destination}"
         .expect("should parse");
         let command = cli.command.as_deref().unwrap();
 
-        let err = expect_bootstrap_err(runtime().block_on(pre_tracing_bootstrap(command)));
+        let err = expect_bootstrap_err(locked_bootstrap(command));
         assert!(
             err.to_string().contains("server.logging.level"),
             "unexpected error: {err}"
@@ -1029,7 +1034,7 @@ destination = "{destination}"
         .expect("should parse");
         let command = cli.command.as_deref().unwrap();
 
-        let err = expect_bootstrap_err(runtime().block_on(pre_tracing_bootstrap(command)));
+        let err = expect_bootstrap_err(locked_bootstrap(command));
         assert!(
             err.to_string().contains("server.logging.destination"),
             "unexpected error: {err}"
@@ -1057,9 +1062,7 @@ destination = "{destination}"
         .expect("should parse");
         let command = cli.command.as_deref().unwrap();
 
-        let bootstrap = runtime()
-            .block_on(pre_tracing_bootstrap(command))
-            .expect("bootstrap should resolve");
+        let bootstrap = locked_bootstrap(command).expect("bootstrap should resolve");
 
         assert_eq!(bootstrap.sink, logging::InternalLogSink::Worker {
             server_log:       logging::LogSink::File(
@@ -1092,10 +1095,8 @@ destination = "{destination}"
         .expect("should parse");
         let command = cli.command.as_deref().unwrap();
 
-        with_var(EnvVars::FABRO_LOG_DESTINATION, Some("stdout"), || {
-            let bootstrap = runtime()
-                .block_on(pre_tracing_bootstrap(command))
-                .expect("bootstrap should resolve");
+        with_log_destination_var(Some("stdout"), || {
+            let bootstrap = bootstrap(command).expect("bootstrap should resolve");
 
             assert_eq!(bootstrap.sink, logging::InternalLogSink::Worker {
                 server_log:       logging::LogSink::Stdout,
@@ -1123,9 +1124,7 @@ destination = "{destination}"
         .expect("should parse");
         let command = cli.command.as_deref().unwrap();
 
-        let bootstrap = runtime()
-            .block_on(pre_tracing_bootstrap(command))
-            .expect("bootstrap should resolve");
+        let bootstrap = locked_bootstrap(command).expect("bootstrap should resolve");
 
         assert_eq!(bootstrap.sink, logging::InternalLogSink::Cli);
         assert!(bootstrap.config_log_level.is_none());
@@ -1151,9 +1150,7 @@ destination = "{destination}"
         .expect("should parse");
         let command = cli.command.as_deref().unwrap();
 
-        let bootstrap = runtime()
-            .block_on(pre_tracing_bootstrap(command))
-            .expect("bootstrap should resolve");
+        let bootstrap = locked_bootstrap(command).expect("bootstrap should resolve");
 
         assert_eq!(bootstrap.sink, logging::InternalLogSink::Cli);
         assert!(bootstrap.config_log_level.is_none());

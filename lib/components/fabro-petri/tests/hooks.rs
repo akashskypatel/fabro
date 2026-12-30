@@ -67,7 +67,7 @@ fn admit(workflow: &str, settings: &str) -> AdmittedGraphs {
     let request = CheckRequest {
         bundle:             Bundle {
             files:        BTreeMap::from([
-                ("workflow.fabro".to_string(), workflow.to_string()),
+                ("workflow.fabro".to_string(), fabro_test::native_shell::native_dot(workflow)),
                 ("workflow.toml".to_string(), settings.to_string()),
             ]),
             entrypoint:   "workflow.fabro".to_string(),
@@ -403,6 +403,18 @@ async fn every_finish_is_committed_and_recorded() {
          [shape=parallelogram, script=\"test \\\"$(cat out.txt)\\\" = one\"]",
         "  start -> write -> check -> exit",
     );
+    #[cfg(windows)]
+    let settings = format!(
+        r#"{SETTINGS}
+[[run.hooks]]
+event = "run_complete"
+command = ["powershell.exe", "-Command", "[IO.File]::AppendAllText('run-end.log', 'run_complete' + [char]10)"]
+[[run.hooks]]
+event = "sandbox_cleanup"
+command = ["powershell.exe", "-Command", "[IO.File]::AppendAllText('run-end.log', 'sandbox_cleanup' + [char]10)"]
+"#
+    );
+    #[cfg(not(windows))]
     let settings = format!(
         "{SETTINGS}\n[[run.hooks]]\nevent = \"run_complete\"\nscript = \"echo run_complete >> \
          run-end.log\"\n\n[[run.hooks]]\nevent = \"sandbox_cleanup\"\nscript = \"echo \
@@ -884,6 +896,17 @@ async fn a_run_hook_blocks_a_tool_effect_through_the_forwarded_service() {
          fidelity=\"full\"]\n  check [shape=parallelogram, script=\"test \\\"$(cat scratch.txt)\\\" \
          = keep\"]\n  start -> seed -> agent -> check -> exit\n}}\n"
     );
+    #[cfg(windows)]
+    let settings = format!(
+        r#"{SETTINGS}
+[[run.hooks]]
+name = "no-destruction"
+event = "pre_tool_use"
+matcher = "shell"
+command = ["powershell.exe", "-Command", """if (Select-String -LiteralPath $env:FABRO_HOOK_CONTEXT -SimpleMatch 'rm ' -Quiet) {{ Write-Output '{{"decision":"block","reason":"destructive commands are not allowed"}}'; exit 2 }}"""]
+"#
+    );
+    #[cfg(not(windows))]
     let settings = format!(
         "{SETTINGS}\n[[run.hooks]]\nname = \"no-destruction\"\nevent = \"pre_tool_use\"\nmatcher \
          = \"shell\"\nscript = \"if grep -q 'rm ' \\\"$FABRO_HOOK_CONTEXT\\\"; then echo \
@@ -1119,6 +1142,12 @@ async fn upstream(root: &Path, commits: usize) -> (PathBuf, String) {
         .await
         .expect("the work tree creates");
     git(&work, &["init", "-q", "-b", "main"]).await;
+    #[cfg(windows)]
+    {
+        // A global text=auto must not change the byte-for-byte fork fixture.
+        fs::write(work.join(".gitattributes"), "result.txt -text\n").await.unwrap();
+        git(&work, &["add", ".gitattributes"]).await;
+    }
     for index in 1..=commits {
         fs::write(work.join("README.md"), format!("revision {index}\n"))
             .await
@@ -1161,6 +1190,12 @@ async fn a_git_source_is_checked_out_shallow_and_checkpoints_build_on_its_commit
         let (origin, head) = upstream(&harness.run_dir.with_file_name("upstream"), 3).await;
         harness.sandboxed = sandboxed;
         harness.source = Some(file_source(&origin, "main", Some(1)));
+        #[cfg(windows)]
+        let workflow = workflow(
+            r#"  edit [shape=parallelogram, language="powershell", script="if ((Get-Content README.md -Raw).TrimEnd() -cne 'revision 3') { exit 1 }; if ((git rev-parse --is-shallow-repository) -ne 'true') { exit 1 }; git rev-parse origin/main; if ($LASTEXITCODE) { exit 1 }; [IO.File]::AppendAllText('README.md', 'edited' + [char]10); git -c user.name=Agent -c user.email=agent@example.com commit -q -am 'agent edit'; if ($LASTEXITCODE) { exit 1 }; [IO.File]::WriteAllText('notes.txt', 'uncommitted' + [char]10)"]"#,
+            "  start -> edit -> exit",
+        );
+        #[cfg(not(windows))]
         let workflow = workflow(
             "  edit [shape=parallelogram, script=\"test \\\"$(cat README.md)\\\" = 'revision 3'              && test \\\"$(git rev-parse --is-shallow-repository)\\\" = true && git rev-parse              origin/main && echo edited >> README.md && git -c user.name=Agent -c \
              user.email=agent@example.com commit -q -am 'agent edit' && echo uncommitted > \
@@ -1489,6 +1524,13 @@ async fn assert_shallow_fork(checkpoint_index: usize) {
         pushed: std::sync::Mutex::default(),
     });
     original.publisher = Some(publisher.clone());
+    #[cfg(windows)]
+    let graph = workflow(
+        r#"  write [shape=parallelogram, language="powershell", script="[IO.File]::WriteAllText('result.txt', 'durable bytes' + [char]10 + 'second line' + [char]10)"]
+  verify [shape=parallelogram, language="powershell", script="if (-not (Test-Path result.txt -PathType Leaf) -or -not (Test-Path README.md -PathType Leaf)) { exit 1 }; Get-Content result.txt"]"#,
+        "  start -> write -> verify -> exit",
+    );
+    #[cfg(not(windows))]
     let graph = workflow(
         r#"  write [shape=parallelogram, script="printf 'durable bytes\nsecond line\n' > result.txt"]
   verify [shape=parallelogram, script="test -f result.txt && test -f README.md && cat result.txt"]"#,

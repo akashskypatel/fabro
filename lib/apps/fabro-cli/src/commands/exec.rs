@@ -35,6 +35,8 @@ use pebble_cli_core::approval::TerminalApproval;
 use pebble_cli_core::render::{self, JsonStream, RenderOptions, Style};
 use pebble_cli_core::session::{SessionOptions, run_prompt_with};
 use pebble_coding_agent::environment::Environment;
+use pebble_coding_agent::mcp::PortRoutes;
+#[cfg(not(windows))]
 use pebble_coding_agent::sandbox_driver::SandboxEnvironment;
 use pebble_coding_agent::subagents::SubagentOptions;
 use pebble_coding_agent::tools::{PermissionLevelPolicy, PermissionMiddleware};
@@ -433,7 +435,7 @@ async fn run_session(
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     // The provider stays alive beside the sandbox: the session's processes
     // are its process groups.
-    let (_provider, sandbox) = host_sandbox(cwd)
+    let (_provider, environment, routes) = host_sandbox(cwd)
         .await
         .context("failed to create the local sandbox")?;
 
@@ -462,7 +464,6 @@ async fn run_session(
         ),
     };
 
-    let environment: Arc<dyn Environment> = Arc::clone(&sandbox) as Arc<dyn Environment>;
     let mut builder = CodingAgent::builder(client, environment)
         .model(format!("{provider_id}/{model}"))
         .options(options)
@@ -471,7 +472,7 @@ async fn run_session(
         .web_fetch_summarizer(summarizer_model(&catalog, &provider_id, &model))
         .mcp_servers(pebble_servers(&mcp_servers))
         .subagents(SubagentOptions::enabled());
-    if let Some(routes) = sandbox.port_routes() {
+    if let Some(routes) = routes {
         builder = builder.port_routes(routes);
     }
     if let Some(search) = web_search::search_provider(&cli_search_secrets()) {
@@ -525,7 +526,7 @@ async fn run_session(
 /// provider's process groups; it must outlive the session.
 async fn host_sandbox(
     working_directory: PathBuf,
-) -> AnyResult<(HostProvider, Arc<SandboxEnvironment>)> {
+) -> AnyResult<(HostProvider, Arc<dyn Environment>, Option<Arc<dyn PortRoutes>>)> {
     let provider = HostProvider::new();
     let handle = provider
         .create(
@@ -538,11 +539,19 @@ async fn host_sandbox(
     sandbox_driver::activate(handle.as_ref(), &WaitOptions::default())
         .await
         .context("failed to start the local sandbox")?;
-    let working_directory = handle.working_directory().to_string();
-    let sandbox = SandboxEnvironment::attach(handle, working_directory)
+    let routes = pebble_coding_agent::sandbox_driver::port_routes(&handle);
+    #[cfg(windows)]
+    let sandbox = fabro_petri::providers::host_session(handle)
         .await
-        .context("failed to read the local sandbox's platform")?;
-    Ok((provider, Arc::new(sandbox)))
+        .context("failed to prepare the Windows Host session")?;
+    #[cfg(not(windows))]
+    let sandbox = {
+        let working_directory = handle.working_directory().to_string();
+        Arc::new(SandboxEnvironment::attach(handle, working_directory)
+            .await
+            .context("failed to read the local sandbox's platform")?)
+    };
+    Ok((provider, sandbox, routes))
 }
 
 #[cfg(test)]
@@ -637,17 +646,22 @@ mod tests {
     #[tokio::test]
     async fn the_session_sandbox_designates_the_directory_on_the_host_provider() {
         let directory = tempfile::tempdir().expect("a temporary directory");
-        let (_provider, sandbox) = super::host_sandbox(directory.path().to_path_buf())
+        let (_provider, sandbox, _routes) = super::host_sandbox(directory.path().to_path_buf())
             .await
             .expect("a host sandbox over the directory");
 
         assert_eq!(
-            std::path::Path::new(Environment::working_directory(&*sandbox)),
+            std::path::Path::new(Environment::working_directory(&*sandbox)).canonicalize().unwrap(),
             directory.path().canonicalize().expect("canonical path")
         );
         assert_ne!(Environment::platform(&*sandbox), "unknown");
         let outcome = Environment::exec(&*sandbox, ExecRequest {
-            command:          "pwd",
+            // Explicit UTF-16LE (Get-Location).Path on Windows.
+            command: if cfg!(windows) {
+                "powershell.exe -EncodedCommand KABHAGUAdAAtAEwAbwBjAGEAdABpAG8AbgApAC4AUABhAHQAaAA="
+            } else {
+                "pwd"
+            },
             timeout_ms:       Some(10_000),
             working_dir:      None,
             env_vars:         None,

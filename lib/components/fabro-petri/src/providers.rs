@@ -22,6 +22,20 @@ use sandbox_driver_daytona::{DaytonaConfig, DaytonaProvider};
 use sandbox_driver_docker::DockerProvider;
 use sandbox_driver_host::HostProvider;
 
+/// Use the same native tools for an interactive Host session as for a workflow.
+#[cfg(windows)]
+pub async fn host_session(
+    handle: Arc<dyn sandbox_driver::Sandbox>,
+) -> anyhow::Result<Arc<dyn pebble_coding_agent::environment::Environment>> {
+    use petri_attractor_steps::pebble::environment::PebbleEnvironment;
+    use petri_runtime::executor::sandbox;
+    use tokio_util::sync::CancellationToken;
+
+    let env = sandbox::host_session(handle).await?;
+    let session = PebbleEnvironment::prepare(env, CancellationToken::new(), CancellationToken::new()).await?;
+    Ok(Arc::new(session))
+}
+
 const USER_AGENT: &str = concat!("fabro-server/", env!("CARGO_PKG_VERSION"));
 
 /// Explicit Daytona credentials: the SDK's configuration with the API key

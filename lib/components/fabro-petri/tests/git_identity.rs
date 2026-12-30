@@ -96,15 +96,26 @@ GIT_CONFIG_NOSYSTEM = "1"
          ! git config --get user.name; ! git config --get user.email; \
          ! git -C extra config --get user.name; ! git -C extra config --get user.email"
     );
+    #[cfg(windows)]
+    let (command, agent, verify) = if provider == SandboxProviderKind::LOCAL {
+        native_scripts(&identity).await
+    } else {
+        (command, agent, verify)
+    };
+    let language = if cfg!(windows) && provider == SandboxProviderKind::LOCAL {
+        "language=\"powershell\", "
+    } else {
+        ""
+    };
     // JSON quoting is also valid DOT string quoting for these shell scripts.
     let workflow = format!(
         r#"digraph Identity {{
     graph [goal="Verify commit identities", backend="api", default_max_retries=0]
     start [shape=Mdiamond]
     exit [shape=Msquare]
-    command [shape=parallelogram, goal_gate=true, script={}]
+    command [shape=parallelogram, goal_gate=true, {language}script={}]
     agent [shape=box, prompt="Create commits", model="test/model"]
-    verify [shape=parallelogram, goal_gate=true, script={}]
+    verify [shape=parallelogram, goal_gate=true, {language}script={}]
     start -> command -> agent -> verify -> exit
 }}"#,
         serde_json::to_string(&command).expect("command quoting"),
@@ -209,4 +220,39 @@ async fn clean_docker_commands_agents_and_checkpoints_share_identity() {
         Some("run@example.com"),
     )
     .await;
+}
+
+#[cfg(windows)]
+async fn native_scripts(identity: &str) -> (String, String, String) {
+    let expected = identity.replace('\'', "''");
+    let check = format!(
+        r#"$expected = '{expected}'; if ((@($env:GIT_AUTHOR_NAME, $env:GIT_AUTHOR_EMAIL, $env:GIT_COMMITTER_NAME, $env:GIT_COMMITTER_EMAIL) -join '|') -cne $expected) {{ exit 1 }}"#
+    );
+    let clean = "foreach ($key in 'user.name','user.email') { git config --get $key; if ($LASTEXITCODE -ne 1) { exit 1 } }";
+    let commit = "git -c core.hooksPath=/dev/null -c commit.gpgsign=false commit -q --allow-empty -m";
+    let command = format!("{check}; {clean}; {commit} command-commit; exit $LASTEXITCODE");
+    let agent = format!(
+        "{check}; {commit} agent-commit; if ($LASTEXITCODE) {{ exit 1 }}; \
+         git init -q extra; if ($LASTEXITCODE) {{ exit 1 }}; Set-Location extra; \
+         {commit} extra-commit; exit $LASTEXITCODE"
+    );
+    let verify = format!(
+        r#"{check}; {clean}
+$subjects = git log --format=%s
+if ($subjects -cnotcontains 'command-commit' -or $subjects -cnotcontains 'agent-commit' -or -not ($subjects -cmatch 'fabro\(')) {{ exit 1 }}
+$authors = @(git log '--format=%an|%ae|%cn|%ce' --extended-regexp '--grep=^(fabro\(|command-commit$|agent-commit$)' | Sort-Object -Unique)
+if ($authors.Count -ne 1 -or $authors[0] -cne $expected) {{ exit 1 }}
+Set-Location extra
+if ((git log -1 '--format=%an|%ae|%cn|%ce') -cne $expected) {{ exit 1 }}
+{clean}; exit 0"#
+    ).replace('\n', "; ");
+    // Encode the literal script as data. Only the agent executes it.
+    let encoded = tokio::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command",
+            "[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($env:FIXTURE_SCRIPT))"])
+        .env("FIXTURE_SCRIPT", agent)
+        .output().await.expect("encode the agent fixture");
+    assert!(encoded.status.success());
+    let payload = String::from_utf8(encoded.stdout).unwrap();
+    (command, format!("powershell.exe -EncodedCommand {}", payload.trim()), verify)
 }
