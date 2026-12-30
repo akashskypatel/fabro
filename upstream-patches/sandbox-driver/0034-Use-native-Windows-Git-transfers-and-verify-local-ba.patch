@@ -1,0 +1,679 @@
+From 693254b00044f19bec529672f37559c43f945cc5 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Wed, 30 Dec 2026 02:25:37 -0800
+Subject: [PATCH 34/35] Use native Windows Git transfers and verify local bare
+ repository workflows
+
+---
+ crates/sandbox-driver-conformance/src/git.rs  | 189 ++++++++++++++++--
+ .../sandbox-driver/src/derived/git/clone.rs   |  54 +++--
+ .../sandbox-driver/src/derived/git/command.rs |  23 +++
+ .../src/derived/git/credentials.rs            |  12 +-
+ crates/sandbox-driver/src/derived/git/mod.rs  |  35 +++-
+ 5 files changed, 261 insertions(+), 52 deletions(-)
+
+diff --git a/crates/sandbox-driver-conformance/src/git.rs b/crates/sandbox-driver-conformance/src/git.rs
+index 60a513a..1b7aaac 100644
+--- a/crates/sandbox-driver-conformance/src/git.rs
++++ b/crates/sandbox-driver-conformance/src/git.rs
+@@ -37,6 +37,85 @@ fn seed_repository(dir: &str, steps: &str) -> String {
+     )
+ }
+ 
++/// PowerShell preamble for native Windows Host fixtures: normalize a
++/// verbatim `\\?\` working directory so PowerShell's provider and .NET's
++/// current directory agree, stop on script errors, keep LF working-tree
++/// files and unsigned commits/tags, disable hooks, and fail the fixture
++/// when any native git command exits nonzero.
++const WINDOWS_GIT_PREAMBLE: &str = "$ErrorActionPreference = 'Stop'\n\
++$cwd = [Environment]::CurrentDirectory\n\
++if ($cwd.StartsWith('\\\\?\\UNC\\')) { $cwd = '\\\\' + $cwd.Substring(8) }\n\
++elseif ($cwd.StartsWith('\\\\?\\')) { $cwd = $cwd.Substring(4) }\n\
++Set-Location -LiteralPath $cwd\n\
++[Environment]::CurrentDirectory = (Get-Location).Path\n\
++$env:GIT_CONFIG_COUNT = '4'\n\
++$env:GIT_CONFIG_KEY_0 = 'core.autocrlf'\n\
++$env:GIT_CONFIG_VALUE_0 = 'false'\n\
++$env:GIT_CONFIG_KEY_1 = 'commit.gpgsign'\n\
++$env:GIT_CONFIG_VALUE_1 = 'false'\n\
++$env:GIT_CONFIG_KEY_2 = 'tag.gpgsign'\n\
++$env:GIT_CONFIG_VALUE_2 = 'false'\n\
++$env:GIT_CONFIG_KEY_3 = 'core.hooksPath'\n\
++$env:GIT_CONFIG_VALUE_3 = '/dev/null'\n\
++function Check { if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }\n";
++
++/// The Windows counterpart of [`seed_repository`], building the same bare
++/// `remote.git` and `seed` checkout with native PowerShell commands. The
++/// sandbox is fresh, so an existing fixture directory is a failure, not a
++/// reason to delete caller-visible state recursively.
++fn windows_seed_repository(dir: &str, steps: &str) -> String {
++    format!(
++        "{WINDOWS_GIT_PREAMBLE}\
++         if (Test-Path -LiteralPath '{dir}') {{ throw 'fixture directory already exists: {dir}' }}\n\
++         New-Item -ItemType Directory -Path '{dir}' | Out-Null\n\
++         Set-Location -LiteralPath '{dir}'\n\
++         [Environment]::CurrentDirectory = (Get-Location).Path\n\
++         & git init -q --bare remote.git; Check\n\
++         & git --git-dir=remote.git symbolic-ref HEAD refs/heads/main; Check\n\
++         & git init -q -b main seed; Check\n\
++         Set-Location -LiteralPath 'seed'\n\
++         [Environment]::CurrentDirectory = (Get-Location).Path\n\
++         & git remote add origin ../remote.git; Check\n\
++         {steps}"
++    )
++}
++
++fn fixture_command(ctx: &Conformance, posix: &str, windows: &str) -> ExecSpec {
++    ctx.specs
++        .command(ExecSpec::bash(posix), windows)
++        .timeout(FIXTURE_TIMEOUT)
++}
++
++/// The filesystem path and `file://` URL of a sandbox-local bare remote.
++/// On native Windows Hosts, canonical paths may carry a `\\?\` verbatim
++/// prefix and backslashes; strip the prefix and use forward slashes before
++/// building the URL. Remote Linux sandboxes keep POSIX spelling even when
++/// the client runs on Windows.
++fn remote_base(ctx: &Conformance, working_directory: &str, suffix: &str) -> (String, String) {
++    if !ctx.specs.windows_commands {
++        let root = working_directory.trim_end_matches('/');
++        return (
++            format!("{root}/{suffix}"),
++            format!("file://{root}/{suffix}"),
++        );
++    }
++    let trimmed = working_directory.trim_end_matches(['/', '\\']);
++    let root = if let Some(unc) = trimmed.strip_prefix(r"\\?\UNC\") {
++        format!("//{}", unc.replace('\\', "/"))
++    } else {
++        trimmed
++            .strip_prefix(r"\\?\")
++            .unwrap_or(trimmed)
++            .replace('\\', "/")
++    };
++    let url = if root.starts_with("//") {
++        format!("file:{root}/{suffix}")
++    } else {
++        format!("file:///{root}/{suffix}")
++    };
++    (format!("{root}/{suffix}"), url)
++}
++
+ /// `git rev-parse <revision>` in `repo`, demanding success.
+ async fn rev_parse_via_exec(
+     sandbox: &dyn Sandbox,
+@@ -75,10 +154,22 @@ pub(super) async fn git_clone_pins_a_tag(ctx: &Conformance) -> CheckOutcome {
+              git branch v1.0.0 HEAD && \
+              git push -q origin refs/heads/main refs/heads/v1.0.0 refs/tags/v1.0.0"
+         );
++        let windows_steps = format!(
++            "& git {GIT_IDENTITY} commit -q --allow-empty -m tagged; Check\n\
++             & git {GIT_IDENTITY} tag -a -m release v1.0.0; Check\n\
++             & git rev-parse 'HEAD^{{commit}}'; Check\n\
++             & git {GIT_IDENTITY} commit -q --allow-empty -m later; Check\n\
++             & git branch v1.0.0 HEAD; Check\n\
++             & git push -q origin refs/heads/main refs/heads/v1.0.0 refs/tags/v1.0.0; Check\n"
++        );
+         let setup = run_ok(
+             sandbox.as_ref(),
+             "tag fixture setup",
+-            &ExecSpec::bash(seed_repository("conformance-tag", &steps)).timeout(FIXTURE_TIMEOUT),
++            &fixture_command(
++                ctx,
++                &seed_repository("conformance-tag", &steps),
++                &windows_seed_repository("conformance-tag", &windows_steps),
++            ),
+         )
+         .await?;
+         let tagged = setup.stdout_lossy().trim().to_owned();
+@@ -86,8 +177,11 @@ pub(super) async fn git_clone_pins_a_tag(ctx: &Conformance) -> CheckOutcome {
+             return fail(format!("tag fixture printed no commit SHA: {tagged:?}"));
+         }
+ 
+-        let root = sandbox.working_directory().trim_end_matches('/');
+-        let remote_url = format!("file://{root}/conformance-tag/remote.git");
++        let (_, remote_url) = remote_base(
++            ctx,
++            sandbox.working_directory(),
++            "conformance-tag/remote.git",
++        );
+         let mut options = GitCloneOptions::default();
+         options.branch = Some("main".to_owned());
+         options.tag = Some("v1.0.0".to_owned());
+@@ -325,10 +419,29 @@ pub(super) async fn git_verbs_report_typed_results(ctx: &Conformance) -> CheckOu
+              cd .. && \
+              git clone -q -b main remote.git clone"
+         );
++        let windows_steps = format!(
++            "[IO.File]::WriteAllText('seed.txt', 'seed' + [char]10, [Text.UTF8Encoding]::new($false))\n\
++& git add -- seed.txt; Check\n\
++& git {GIT_IDENTITY} commit -q -m first; Check\n\
++& git rev-parse HEAD; Check\n\
++[IO.File]::WriteAllText('seed.txt', 'seed' + [char]10 + 'more' + [char]10, [Text.UTF8Encoding]::new($false))\n\
++[IO.File]::WriteAllText('added.txt', 'added' + [char]10, [Text.UTF8Encoding]::new($false))\n\
++& git add -- seed.txt added.txt; Check\n\
++& git {GIT_IDENTITY} commit -q -m ('second' + [char]10 + [char]10 + 'body'); Check\n\
++& git rev-parse HEAD; Check\n\
++& git push -q origin refs/heads/main; Check\n\
++Set-Location -LiteralPath '..'\n\
++[Environment]::CurrentDirectory = (Get-Location).Path\n\
++& git clone -q -b main remote.git clone; Check\n"
++        );
+         let setup = run_ok(
+             sandbox.as_ref(),
+             "verbs fixture setup",
+-            &ExecSpec::bash(seed_repository("conformance-verbs", &steps)).timeout(FIXTURE_TIMEOUT),
++            &fixture_command(
++                ctx,
++                &seed_repository("conformance-verbs", &steps),
++                &windows_seed_repository("conformance-verbs", &windows_steps),
++            ),
+         )
+         .await?;
+         let stdout = setup.stdout_lossy();
+@@ -625,10 +738,20 @@ pub(super) async fn git_round_trip(ctx: &Conformance) -> CheckOutcome {
+              git {GIT_IDENTITY} commit -q -m seed && \
+              git push -q origin main"
+         );
++        let windows_steps = format!(
++            "[IO.File]::WriteAllText('seed.txt', 'seed' + [char]10, [Text.UTF8Encoding]::new($false))\n\
++& git add -- seed.txt; Check\n\
++& git {GIT_IDENTITY} commit -q -m seed; Check\n\
++& git push -q origin main; Check\n"
++        );
+         run_ok(
+             sandbox.as_ref(),
+             "git fixture setup",
+-            &ExecSpec::bash(seed_repository("conformance-git", &steps)).timeout(FIXTURE_TIMEOUT),
++            &fixture_command(
++                ctx,
++                &seed_repository("conformance-git", &steps),
++                &windows_seed_repository("conformance-git", &windows_steps),
++            ),
+         )
+         .await?;
+         let repo = "conformance-git/clone";
+@@ -648,7 +771,7 @@ pub(super) async fn git_round_trip(ctx: &Conformance) -> CheckOutcome {
+             refspec_and_reset(sandbox.as_ref(), &git, repo, &sha),
+         )
+         .await?;
+-        phase("pull", pull_upstream(sandbox.as_ref(), &git, repo)).await
++        phase("pull", pull_upstream(ctx, sandbox.as_ref(), &git, repo)).await
+     })
+     .await
+ }
+@@ -661,9 +784,11 @@ async fn clone_and_normalize(
+     git: &GitFacet<'_>,
+     repo: &str,
+ ) -> CheckOutcome {
+-    let root = sandbox.working_directory().trim_end_matches('/');
+-    let local_remote_path = format!("{root}/conformance-git/remote.git");
+-    let local_remote_url = format!("file://{local_remote_path}");
++    let (local_remote_path, local_remote_url) = remote_base(
++        ctx,
++        sandbox.working_directory(),
++        "conformance-git/remote.git",
++    );
+     let clone_url = ctx.specs.git_clone_url().unwrap_or(&local_remote_url);
+     git.clone_repo(clone_url, repo, &GitCloneOptions::default())
+         .await
+@@ -672,18 +797,29 @@ async fn clone_and_normalize(
+     // A provider-specific clone fixture can have arbitrary content and a
+     // different default branch. Normalize it onto the sandbox-local bare
+     // remote before testing the rest of the Git contract.
++    let windows_setup = format!(
++        "{WINDOWS_GIT_PREAMBLE}\
++         & git config --local core.autocrlf false; Check\n\
++         & git remote set-url origin $env:CONFORMANCE_REMOTE; Check\n\
++         & git fetch -q origin +refs/heads/main:refs/remotes/origin/main; Check\n\
++         & git checkout -q -B main origin/main; Check\n"
++    );
+     run_ok(
+         sandbox,
+         "local origin setup",
+-        &ExecSpec::bash(
+-            "git remote set-url origin \"$CONFORMANCE_REMOTE\" && \
+-             git fetch -q origin \
+-                 +refs/heads/main:refs/remotes/origin/main && \
+-             git checkout -q -B main origin/main",
+-        )
+-        .env_var("CONFORMANCE_REMOTE", local_remote_path)
+-        .working_dir(repo)
+-        .timeout(COMMAND_TIMEOUT),
++        &ctx.specs
++            .command(
++                ExecSpec::bash(
++                    "git remote set-url origin \"$CONFORMANCE_REMOTE\" && \
++                     git fetch -q origin \
++                         +refs/heads/main:refs/remotes/origin/main && \
++                     git checkout -q -B main origin/main",
++                ),
++                &windows_setup,
++            )
++            .env_var("CONFORMANCE_REMOTE", local_remote_path)
++            .working_dir(repo)
++            .timeout(COMMAND_TIMEOUT),
+     )
+     .await?;
+ 
+@@ -817,7 +953,12 @@ async fn refspec_and_reset(
+ 
+ /// The seed repository advances the remote's main; `pull` on the clone's
+ /// main brings the new file down and leaves the tree clean.
+-async fn pull_upstream(sandbox: &dyn Sandbox, git: &GitFacet<'_>, repo: &str) -> CheckOutcome {
++async fn pull_upstream(
++    ctx: &Conformance,
++    sandbox: &dyn Sandbox,
++    git: &GitFacet<'_>,
++    repo: &str,
++) -> CheckOutcome {
+     git.checkout(repo, &GitCheckoutOptions::new("main"))
+         .await
+         .map_err(|error| format!("checkout main failed: {error}"))?;
+@@ -827,10 +968,18 @@ async fn pull_upstream(sandbox: &dyn Sandbox, git: &GitFacet<'_>, repo: &str) ->
+          git {GIT_IDENTITY} commit -q -m upstream && \
+          git push -q origin main"
+     );
++    let windows_steps = format!(
++        "{WINDOWS_GIT_PREAMBLE}\
++         [IO.File]::WriteAllText('upstream.txt', 'upstream' + [char]10, [Text.UTF8Encoding]::new($false))\n\
++         & git add -- upstream.txt; Check\n\
++         & git {GIT_IDENTITY} commit -q -m upstream; Check\n\
++         & git push -q origin main; Check\n"
++    );
+     run_ok(
+         sandbox,
+         "upstream update",
+-        &ExecSpec::bash(steps)
++        &ctx.specs
++            .command(ExecSpec::bash(steps), &windows_steps)
+             .working_dir("conformance-git/seed")
+             .timeout(FIXTURE_TIMEOUT),
+     )
+diff --git a/crates/sandbox-driver/src/derived/git/clone.rs b/crates/sandbox-driver/src/derived/git/clone.rs
+index f8ba8bb..b8c9a33 100644
+--- a/crates/sandbox-driver/src/derived/git/clone.rs
++++ b/crates/sandbox-driver/src/derived/git/clone.rs
+@@ -76,7 +76,7 @@ impl DerivedGit<'_> {
+             // be read as a flag.
+             .args(["--", url, target_path])
+             .timeout(CLONE_TIMEOUT);
+-        self.run(None, clone).await?;
++        self.transfer(None, clone).await?;
+         Ok(())
+     }
+ 
+@@ -97,12 +97,12 @@ impl DerivedGit<'_> {
+         pin: Pin<'_>,
+         rewrite: Option<&str>,
+     ) -> Result<()> {
+-        self.run(
++        self.transfer(
+             None,
+             GitCommand::new("git init", "init").args(["--", target_path]),
+         )
+         .await?;
+-        self.run(
++        self.transfer(
+             Some(target_path),
+             GitCommand::new("git remote add", "remote").args(["add", "--", "origin", url]),
+         )
+@@ -114,7 +114,7 @@ impl DerivedGit<'_> {
+             .args(["--no-tags", "origin", "--"])
+             .arg(pin.fetch_refspec())
+             .timeout(CLONE_TIMEOUT);
+-        self.run(Some(target_path), fetch).await?;
++        self.transfer(Some(target_path), fetch).await?;
+ 
+         let revision = pin.revision();
+         if let Some(branch) = &options.branch {
+@@ -128,7 +128,7 @@ impl DerivedGit<'_> {
+             // Forces revision interpretation: a bare name that also
+             // matches a path would otherwise be ambiguous.
+             .arg("--");
+-        self.run(Some(target_path), checkout).await?;
++        self.transfer(Some(target_path), checkout).await?;
+         Ok(())
+     }
+ 
+@@ -150,7 +150,7 @@ impl DerivedGit<'_> {
+             .arg(branch)
+             .arg(revision)
+             .arg("--");
+-        self.run(Some(repo_path), checkout).await?;
++        self.transfer(Some(repo_path), checkout).await?;
+         Ok(())
+     }
+ }
+@@ -178,7 +178,7 @@ mod tests {
+         // --single-branch; --no-tags and the -- separator complete the
+         // pinned shape.
+         assert!(
+-            command.contains("'--branch' 'main' '--single-branch' '--no-tags' '--'"),
++            command.contains(if cfg!(windows) { "--branch main --single-branch --no-tags --" } else { "'--branch' 'main' '--single-branch' '--no-tags' '--'" }),
+             "clone: {command}"
+         );
+     }
+@@ -201,18 +201,27 @@ mod tests {
+ 
+         let commands = exec.commands();
+         assert!(
+-            commands[0].contains("'init' '--' '/dst'"),
++            commands[0].contains(if cfg!(windows) { "init -- /dst" } else { "'init' '--' '/dst'" }),
+             "{}",
+             commands[0]
+         );
+         assert!(
+-            commands[1].contains("'remote' 'add' '--' 'origin' 'https://github.com/org/repo.git'"),
++            commands[1].contains(if cfg!(windows) { "remote add -- origin https://github.com/org/repo.git" } else { "'remote' 'add' '--' 'origin' 'https://github.com/org/repo.git'" }),
+             "{}",
+             commands[1]
+         );
+         // The SHA is fetched directly — a branch or depth never
+         // constrains which revision arrives — with credentials in the
+         // per-call rewrite only.
++        #[cfg(windows)]
++        {
++            let env = &exec.envs()[2];
++            assert_eq!(env["GIT_CONFIG_COUNT"], "1");
++            assert_eq!(env["GIT_CONFIG_KEY_0"], "url.https://user:pass@github.com/org/repo.git.insteadOf");
++            assert_eq!(env["GIT_CONFIG_VALUE_0"], "https://github.com/org/repo.git");
++            assert!(!commands[2].contains("user:pass"));
++        }
++        #[cfg(not(windows))]
+         assert!(
+             commands[2].contains(
+                 "'-c' 'url.https://user:pass@github.com/org/repo.git.insteadOf=https://github.com/org/repo.git'"
+@@ -221,16 +230,14 @@ mod tests {
+             commands[2]
+         );
+         assert!(
+-            commands[2].contains(&format!(
+-                "'fetch' '--depth' '1' '--no-tags' 'origin' '--' '{sha}'"
+-            )),
++            commands[2].contains(&if cfg!(windows) { format!("fetch --depth 1 --no-tags origin -- {sha}") } else { format!("'fetch' '--depth' '1' '--no-tags' 'origin' '--' '{sha}'") }),
+             "{}",
+             commands[2]
+         );
+         // With a branch given, the checkout attaches the admitted
+         // branch at the pinned commit instead of detaching.
+         assert!(
+-            commands[3].contains(&format!("'checkout' '-B' 'main' '{sha}' '--'")),
++            commands[3].contains(&if cfg!(windows) { format!("checkout -B main {sha} --") } else { format!("'checkout' '-B' 'main' '{sha}' '--'") }),
+             "{}",
+             commands[3]
+         );
+@@ -250,7 +257,7 @@ mod tests {
+             .expect("pinned clone succeeds");
+         let commands = exec.commands();
+         assert!(
+-            commands[3].contains(&format!("'checkout' '--detach' '{sha}' '--'")),
++            commands[3].contains(&if cfg!(windows) { format!("checkout --detach {sha} --") } else { format!("'checkout' '--detach' '{sha}' '--'") }),
+             "{}",
+             commands[3]
+         );
+@@ -272,7 +279,7 @@ mod tests {
+ 
+         let commands = exec.commands();
+         assert!(
+-            commands[0].contains("'init' '--' '/dst'"),
++            commands[0].contains(if cfg!(windows) { "init -- /dst" } else { "'init' '--' '/dst'" }),
+             "{}",
+             commands[0]
+         );
+@@ -281,13 +288,13 @@ mod tests {
+         // the tag stays resolvable in the checkout.
+         assert!(
+             commands[2].contains(
+-                "'fetch' '--depth' '1' '--no-tags' 'origin' '--' '+refs/tags/v1.2.0:refs/tags/v1.2.0'"
++                if cfg!(windows) { "fetch --depth 1 --no-tags origin -- +refs/tags/v1.2.0:refs/tags/v1.2.0" } else { "'fetch' '--depth' '1' '--no-tags' 'origin' '--' '+refs/tags/v1.2.0:refs/tags/v1.2.0'" }
+             ),
+             "{}",
+             commands[2]
+         );
+         assert!(
+-            commands[3].contains("'checkout' '-B' 'main' 'refs/tags/v1.2.0' '--'"),
++            commands[3].contains(if cfg!(windows) { "checkout -B main refs/tags/v1.2.0 --" } else { "'checkout' '-B' 'main' 'refs/tags/v1.2.0' '--'" }),
+             "{}",
+             commands[3]
+         );
+@@ -306,7 +313,7 @@ mod tests {
+             .expect("tag clone succeeds");
+         let commands = exec.commands();
+         assert!(
+-            commands[3].contains("'checkout' '--detach' 'refs/tags/v1' '--'"),
++            commands[3].contains(if cfg!(windows) { "checkout --detach refs/tags/v1 --" } else { "'checkout' '--detach' 'refs/tags/v1' '--'" }),
+             "{}",
+             commands[3]
+         );
+@@ -447,6 +454,15 @@ mod tests {
+             .await
+             .expect("clone succeeds");
+         let command = &exec.commands()[0];
++        #[cfg(windows)]
++        {
++            let env = &exec.envs()[0];
++            assert_eq!(env["GIT_CONFIG_COUNT"], "1");
++            assert_eq!(env["GIT_CONFIG_KEY_0"], "url.https://user:pass@github.com/org/repo.git.insteadOf");
++            assert_eq!(env["GIT_CONFIG_VALUE_0"], "https://github.com/org/repo.git");
++            assert!(!command.contains("user:pass"));
++        }
++        #[cfg(not(windows))]
+         assert!(
+             command.contains(
+                 "'-c' 'url.https://user:pass@github.com/org/repo.git.insteadOf=https://github.com/org/repo.git'"
+@@ -457,7 +473,7 @@ mod tests {
+         // `remote.origin.url` and the credentials never reach
+         // .git/config.
+         assert!(
+-            command.contains("'--' 'https://github.com/org/repo.git' '/dst'"),
++            command.contains(if cfg!(windows) { "-- https://github.com/org/repo.git /dst" } else { "'--' 'https://github.com/org/repo.git' '/dst'" }),
+             "clone: {command}"
+         );
+     }
+diff --git a/crates/sandbox-driver/src/derived/git/command.rs b/crates/sandbox-driver/src/derived/git/command.rs
+index 1670cd4..6db9a7f 100644
+--- a/crates/sandbox-driver/src/derived/git/command.rs
++++ b/crates/sandbox-driver/src/derived/git/command.rs
+@@ -5,6 +5,7 @@ use std::fmt::Display;
+ use std::time::Duration;
+ use std::{fmt, io};
+ 
++#[cfg(any(not(windows), test))]
+ use crate::derived::shell_quote;
+ use crate::error::{Error, ExecFailure, GitFailure};
+ use crate::exec::{ExecResult, ExecSpec};
+@@ -109,6 +110,7 @@ impl GitCommand {
+ 
+     /// The shell command: the prefix, then every `-c` value, the verb,
+     /// and the arguments, each shell-quoted.
++    #[cfg(any(not(windows), test))]
+     pub(super) fn script(&self) -> String {
+         let mut command = String::from(if self.read_only { GIT_READ } else { GIT });
+         for config in &self.configs {
+@@ -123,6 +125,7 @@ impl GitCommand {
+     }
+ }
+ 
++#[cfg(any(not(windows), test))]
+ fn push_quoted(command: &mut String, word: &str) {
+     command.push(' ');
+     command.push_str(&shell_quote(word));
+@@ -145,6 +148,26 @@ pub(super) fn git_native_spec(command: &GitCommand, repo: &str) -> ExecSpec {
+     )
+ }
+ 
++/// Keep per-call URL rewrites off the Windows process command line.
++/// The configs supplied by clone, fetch, push and pull are insteadOf entries.
++#[cfg(windows)]
++pub(super) fn transport_spec(command: &GitCommand, repo: Option<&str>) -> ExecSpec {
++    let mut spec = configure_git_spec(
++        ExecSpec::new("git").args(GIT.split_ascii_whitespace().skip(1))
++            .arg(command.verb).args(&command.args),
++        repo, None, command.timeout,
++    );
++    if !command.configs.is_empty() {
++        spec = spec.env_var("GIT_CONFIG_COUNT", command.configs.len().to_string());
++        for (index, config) in command.configs.iter().enumerate() {
++            let (url, value) = config.split_once(".insteadOf=").expect("transfer URL rewrite");
++            spec = spec.env_var(format!("GIT_CONFIG_KEY_{index}"), format!("{url}.insteadOf"))
++                .env_var(format!("GIT_CONFIG_VALUE_{index}"), value);
++        }
++    }
++    spec
++}
++
+ /// Build a native read invocation with the read-only hardening prefix.
+ pub(super) fn git_read_spec(command: &GitCommand, repo: &str) -> ExecSpec {
+     debug_assert!(command.read_only);
+diff --git a/crates/sandbox-driver/src/derived/git/credentials.rs b/crates/sandbox-driver/src/derived/git/credentials.rs
+index e9780dd..939a4e8 100644
+--- a/crates/sandbox-driver/src/derived/git/credentials.rs
++++ b/crates/sandbox-driver/src/derived/git/credentials.rs
+@@ -31,8 +31,8 @@ impl DerivedGit<'_> {
+ 
+     async fn remote_url(&self, repo: &str, remote: &str) -> Result<String> {
+         let url = self
+-            .run(
+-                Some(repo),
++            .run_read(
++                repo,
+                 GitCommand::new("git remote get-url", "remote")
+                     .arg("get-url")
+                     .arg(remote),
+@@ -55,8 +55,8 @@ impl DerivedGit<'_> {
+             ));
+         }
+         let git_dir = self
+-            .run(
+-                Some(repo),
++            .run_read(
++                repo,
+                 GitCommand::new("git rev-parse", "rev-parse").arg("--absolute-git-dir"),
+             )
+             .await?
+@@ -293,7 +293,7 @@ mod tests {
+         let commands = exec.commands();
+         assert_eq!(commands.len(), 3, "{commands:#?}");
+         assert!(
+-            commands[0].contains("'remote' 'get-url' 'origin'"),
++            commands[0].contains(if cfg!(windows) { "remote get-url origin" } else { "'remote' 'get-url' 'origin'" }),
+             "{}",
+             commands[0]
+         );
+@@ -358,7 +358,7 @@ mod tests {
+         let commands = exec.commands();
+         assert_eq!(commands.len(), 4, "{commands:#?}");
+         assert!(
+-            commands[1].contains("'rev-parse' '--absolute-git-dir'"),
++            commands[1].contains(if cfg!(windows) { "rev-parse --absolute-git-dir" } else { "'rev-parse' '--absolute-git-dir'" }),
+             "{}",
+             commands[1]
+         );
+diff --git a/crates/sandbox-driver/src/derived/git/mod.rs b/crates/sandbox-driver/src/derived/git/mod.rs
+index 2ce185a..2252316 100644
+--- a/crates/sandbox-driver/src/derived/git/mod.rs
++++ b/crates/sandbox-driver/src/derived/git/mod.rs
+@@ -55,11 +55,23 @@ impl<'e> DerivedGit<'e> {
+ 
+     /// Runs one git command in `repo` and reports a failed one as a
+     /// classified git failure under the command's label.
++    #[cfg(not(windows))]
+     async fn run(&self, repo: Option<&str>, command: GitCommand) -> Result<ExecResult> {
+         self.run_script(command.label, repo, command.script(), None, command.timeout)
+             .await
+     }
+ 
++    /// Clone and transfer operations use the provider's working directory
++    /// when no repository has been created yet.
++    async fn transfer(&self, repo: Option<&str>, command: GitCommand) -> Result<ExecResult> {
++        #[cfg(windows)]
++        {
++            self.run_spec(command.label, command::transport_spec(&command, repo)).await
++        }
++        #[cfg(not(windows))]
++        self.run(repo, command).await
++    }
++
+     /// Keep read arguments literal on Windows without changing the Unix
+     /// script or its per-command configuration.
+     async fn run_read(&self, repo: &str, command: GitCommand) -> Result<ExecResult> {
+@@ -193,7 +205,7 @@ impl Git for DerivedGit<'_> {
+             .arg(remote)
+             .args(options.refspec.as_ref().or(options.branch.as_ref()))
+             .timeout(options.timeout.unwrap_or(NETWORK_TIMEOUT));
+-        self.run(Some(repo_path), push).await?;
++        self.transfer(Some(repo_path), push).await?;
+         Ok(())
+     }
+ 
+@@ -205,7 +217,7 @@ impl Git for DerivedGit<'_> {
+             .configs(rewrite)
+             .arg("origin")
+             .timeout(NETWORK_TIMEOUT);
+-        self.run(Some(repo_path), pull).await?;
++        self.transfer(Some(repo_path), pull).await?;
+         Ok(())
+     }
+ 
+@@ -245,7 +257,7 @@ impl Git for DerivedGit<'_> {
+             .arg(remote)
+             .args(&options.refspecs)
+             .timeout(options.timeout.unwrap_or(NETWORK_TIMEOUT));
+-        self.run(Some(repo_path), fetch).await?;
++        self.transfer(Some(repo_path), fetch).await?;
+         Ok(())
+     }
+ 
+@@ -504,11 +516,20 @@ mod tests {
+         git.push("/repo", &options).await.expect("push succeeds");
+ 
+         let commands = exec.commands();
+-        assert!(commands[0].contains("'remote' 'get-url' 'origin'"));
++        assert!(commands[0].contains(if cfg!(windows) { "remote get-url origin" } else { "'remote' 'get-url' 'origin'" }));
+         // Credentials travel only in the per-call insteadOf rewrite; the
+         // push target stays the remote name, so --set-upstream can never
+         // write a credentialed URL into .git/config.
+         let push = &commands[1];
++        #[cfg(windows)]
++        {
++            let env = &exec.envs()[1];
++            assert_eq!(env["GIT_CONFIG_COUNT"], "1");
++            assert_eq!(env["GIT_CONFIG_KEY_0"], "url.https://user:pass@github.com/org/repo.git.insteadOf");
++            assert_eq!(env["GIT_CONFIG_VALUE_0"], "https://github.com/org/repo.git");
++            assert!(!push.contains("user:pass"));
++        }
++        #[cfg(not(windows))]
+         assert!(
+             push.contains(
+                 "'-c' 'url.https://user:pass@github.com/org/repo.git.insteadOf=https://github.com/org/repo.git'"
+@@ -516,7 +537,7 @@ mod tests {
+             "push: {push}"
+         );
+         assert!(
+-            push.contains("'push' '--set-upstream' 'origin' 'main'"),
++            push.contains(if cfg!(windows) { "push --set-upstream origin main" } else { "'push' '--set-upstream' 'origin' 'main'" }),
+             "push: {push}"
+         );
+     }
+@@ -532,7 +553,7 @@ mod tests {
+         };
+         git.push("/repo", &options).await.expect("push succeeds");
+         assert!(
+-            exec.commands()[0].contains("'push' 'origin' '+HEAD:refs/heads/run/42'"),
++            exec.commands()[0].contains(if cfg!(windows) { "push origin +HEAD:refs/heads/run/42" } else { "'push' 'origin' '+HEAD:refs/heads/run/42'" }),
+             "push: {}",
+             exec.commands()[0]
+         );
+@@ -736,7 +757,7 @@ mod tests {
+             commands[0]
+         );
+         assert!(
+-            commands[0].contains("'fetch' 'origin' '+refs/heads/main:refs/remotes/origin/main'"),
++            commands[0].contains(if cfg!(windows) { "fetch origin +refs/heads/main:refs/remotes/origin/main" } else { "'fetch' 'origin' '+refs/heads/main:refs/remotes/origin/main'" }),
+             "{}",
+             commands[0]
+         );
+-- 
+2.56.1.windows.2
+
