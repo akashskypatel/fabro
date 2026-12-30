@@ -243,3 +243,85 @@ async fn table_exists(pool: &SqlitePool, table: &str) -> anyhow::Result<bool> {
             .await?;
     Ok(count == 1)
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_private_database_tree_covers_sidecars_and_snapshot() -> anyhow::Result<()> {
+    use fabro_util::private_file;
+
+    let root = tempfile::tempdir()?;
+    let directory = root.path().join("db");
+    let path = directory.join("fabro.sqlite3");
+    let database = fabro_db::Database::connect(&path).await?;
+    database.migrate().await?;
+    assert!(private_file::is_private_tree(&directory)?);
+    assert!(private_file::is_private(&path)?);
+    for suffix in ["-wal", "-shm"] {
+        let file = fabro_db::append_to_path(&path, suffix);
+        assert!(private_file::is_private_child(&file)?, "{}", file.display());
+    }
+    let snapshot = fabro_db::pre_migration_snapshot_path(&path);
+    fabro_db::write_snapshot_to_staging(database.pool(), &snapshot).await?;
+    assert!(private_file::is_private(&snapshot)?);
+    assert!(snapshot.metadata()?.len() > 0);
+    let reopened = SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(&snapshot).read_only(true),
+    )
+    .await?;
+    assert_eq!(ledger(&reopened).await?, ledger(database.pool()).await?);
+    reopened.close().await;
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn reopening_a_database_preserves_contents_and_restricts_its_file() -> anyhow::Result<()> {
+    use fabro_util::private_file;
+
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("existing.sqlite3");
+    let db = fabro_db::Database::connect(&path).await?;
+    sqlx::query("CREATE TABLE retained AS SELECT 42 AS value").execute(db.pool()).await?;
+    db.pool().close().await;
+    drop(db);
+    let broaden = std::process::Command::new("icacls")
+        .arg(&path).args(["/grant", "*S-1-1-0:(R)"]).output()?;
+    assert!(broaden.status.success());
+    assert!(!private_file::is_private(&path)?);
+    let db = fabro_db::Database::connect(&path).await?;
+    assert!(private_file::is_private(&path)?);
+    let value: i64 = sqlx::query_scalar("SELECT value FROM retained").fetch_one(db.pool()).await?;
+    assert_eq!(value, 42);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn managed_storage_protects_existing_directory_and_recreated_sidecars() -> anyhow::Result<()> {
+    use fabro_util::private_file;
+
+    let root = tempfile::tempdir()?;
+    let storage = fabro_config::Storage::new(root.path());
+    let path = storage.sqlite_path();
+    let directory = path.parent().unwrap();
+    std::fs::create_dir(directory)?;
+    let backup = fabro_db::pre_migration_snapshot_path(&path);
+    std::fs::write(&backup, b"old snapshot")?;
+    let grant = std::process::Command::new("icacls")
+        .arg(&backup).args(["/grant", "*S-1-1-0:(R)"]).output()?;
+    assert!(grant.status.success());
+    for _ in 0..2 {
+        let db = fabro_db::Database::open(&storage).await?;
+        db.health_check().await?;
+        assert!(private_file::is_private_tree(directory)?);
+        assert!(private_file::is_private(&path)?);
+        assert!(private_file::is_private(&backup)?);
+        assert_eq!(std::fs::read(&backup)?, b"old snapshot");
+        for suffix in ["-wal", "-shm"] {
+            let child = fabro_db::append_to_path(&path, suffix);
+            assert!(private_file::is_private_child(&child)? || private_file::is_private(&child)?);
+        }
+        db.pool().close().await;
+    }
+    Ok(())
+}

@@ -2239,6 +2239,7 @@ dependencies = [
  "fabro-config",
  "fabro-db",
  "fabro-static",
+ "fabro-util",
  "sqlx",
  "sqly",
  "tempfile",

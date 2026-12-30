@@ -25,7 +25,8 @@ use windows_sys::Win32::Security::Authorization::{
     GetSecurityInfo, SE_FILE_OBJECT, SetSecurityInfo,
 };
 use windows_sys::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, AddAccessAllowedAce, CreateWellKnownSid,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, AddAccessAllowedAceEx, CreateWellKnownSid,
+    CONTAINER_INHERIT_ACE, OBJECT_INHERIT_ACE, INHERITED_ACE,
     DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetSecurityDescriptorControl, GetTokenInformation,
     InitializeAcl, InitializeSecurityDescriptor, IsValidSid, IsWellKnownSid,
     OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED,
@@ -82,14 +83,16 @@ fn with_user_sid<T>(f: impl FnOnce(PSID) -> io::Result<T>) -> io::Result<T> {
     f(user.user.User.Sid)
 }
 
-fn private_acl(user: PSID) -> io::Result<AclBuffer> {
+const CHILD_FLAGS: u32 = CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE;
+
+fn private_acl(user: PSID, flags: u32) -> io::Result<AclBuffer> {
     let mut system = [0u32; SID_WORDS];
     let mut system_len = SECURITY_MAX_SID_SIZE;
     let system_sid = system.as_mut_ptr().cast();
     let mut buffer = [0; size_of::<AclBuffer>() / size_of::<u32>()];
     let acl = buffer.as_mut_ptr().cast();
     // SAFETY: both output buffers are aligned and sized for the structures being written.
-    // AddAccessAllowedAce copies the valid SIDs into the initialized ACL.
+    // AddAccessAllowedAceEx copies the valid SIDs into the initialized ACL.
     unsafe {
         check(CreateWellKnownSid(
             WinLocalSystemSid,
@@ -102,16 +105,18 @@ fn private_acl(user: PSID) -> io::Result<AclBuffer> {
             structure_size::<AclBuffer>(),
             ACL_REVISION,
         ))?;
-        check(AddAccessAllowedAce(
+        check(AddAccessAllowedAceEx(
             acl,
             ACL_REVISION,
+            flags,
             FILE_ALL_ACCESS,
             user,
         ))?;
         if EqualSid(user, system_sid) == 0 {
-            check(AddAccessAllowedAce(
+            check(AddAccessAllowedAceEx(
                 acl,
                 ACL_REVISION,
+                flags,
                 FILE_ALL_ACCESS,
                 system_sid,
             ))?;
@@ -166,6 +171,10 @@ impl SecurityDescriptor {
 }
 
 fn private_handle(file: &File, user: PSID) -> io::Result<bool> {
+    check_handle_acl(file, user, 0, true)
+}
+
+fn check_handle_acl(file: &File, user: PSID, flags: u32, protected: bool) -> io::Result<bool> {
     let descriptor = security_descriptor(file)?;
     let mut control = 0;
     let mut revision = 0;
@@ -174,7 +183,7 @@ fn private_handle(file: &File, user: PSID) -> io::Result<bool> {
         GetSecurityDescriptorControl(descriptor.raw, &raw mut control, &raw mut revision)
     })?;
     let acl = descriptor.acl;
-    if control & SE_DACL_PROTECTED == 0 || acl.is_null() || !descriptor.owned_by(user) {
+    if (protected && control & SE_DACL_PROTECTED == 0) || acl.is_null() || !descriptor.owned_by(user) {
         return Ok(false);
     }
 
@@ -188,7 +197,7 @@ fn private_handle(file: &File, user: PSID) -> io::Result<bool> {
             let header = &*entry.cast::<ACE_HEADER>();
             // Fail closed on inherited, conditional, or otherwise unexpected ACE forms.
             if u32::from(header.AceType) != ACCESS_ALLOWED_ACE_TYPE
-                || header.AceFlags != 0
+                || u32::from(header.AceFlags) != flags
                 || usize::from(header.AceSize) < ACE_PREFIX + 8
             {
                 return Ok(false);
@@ -232,14 +241,32 @@ pub fn read(path: &Path) -> io::Result<Vec<u8>> {
 /// Use `write_atomic` for new secrets.
 pub fn make_private(path: &Path) -> io::Result<()> {
     let file = open_security_handle(path, READ_CONTROL | WRITE_DAC)?;
+    restrict_owned_handle(&file, 0)
+}
+
+/// Apply inheritable protection only to a dedicated application-owned directory.
+/// Never use this for an arbitrary parent of a caller-supplied file.
+pub fn protect_private_tree(path: &Path) -> io::Result<()> {
+    let dir = OpenOptions::new()
+        .access_mode(READ_CONTROL | WRITE_DAC)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let metadata = dir.metadata()?;
+    if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected a plain directory"));
+    }
+    restrict_owned_handle(&dir, CHILD_FLAGS)
+}
+
+fn restrict_owned_handle(file: &File, flags: u32) -> io::Result<()> {
     with_user_sid(|user| {
-        if !security_descriptor(&file)?.owned_by(user) {
+        if !security_descriptor(file)?.owned_by(user) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "file is not owned by the current user",
             ));
         }
-        let acl = private_acl(user)?;
+        let acl = private_acl(user, flags)?;
         // SAFETY: file is live and the new ACL buffer stays alive throughout the call.
         check_error(unsafe {
             SetSecurityInfo(
@@ -252,7 +279,10 @@ pub fn make_private(path: &Path) -> io::Result<()> {
                 ptr::null(),
             )
         })?;
-        require_private(&file, user)
+        if !check_handle_acl(file, user, flags, true)? {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "private ACL verification failed"));
+        }
+        Ok(())
     })
 }
 
@@ -334,9 +364,10 @@ fn require_private(file: &File, user: PSID) -> io::Result<()> {
 
 fn with_private_attributes<T>(
     user: PSID,
+    flags: u32,
     create: impl FnOnce(&SECURITY_ATTRIBUTES) -> io::Result<T>,
 ) -> io::Result<T> {
-    let mut acl = private_acl(user)?;
+    let mut acl = private_acl(user, flags)?;
     let mut descriptor = SECURITY_DESCRIPTOR::default();
     let sd = (&raw mut descriptor).cast();
     let attributes = SECURITY_ATTRIBUTES {
@@ -363,18 +394,28 @@ fn with_private_attributes<T>(
 
 /// Create a new credential directory with a protected DACL from its first instant.
 pub fn create_private_dir(path: &Path) -> io::Result<()> {
+    create_dir_with_acl(path, 0)
+}
+
+/// Create a directory whose children inherit access only for this user and SYSTEM.
+/// SQLite creates journal and shared-memory files without a caller-supplied DACL.
+pub fn create_private_tree(path: &Path) -> io::Result<()> {
+    create_dir_with_acl(path, CHILD_FLAGS)
+}
+
+fn create_dir_with_acl(path: &Path, flags: u32) -> io::Result<()> {
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     if wide.contains(&0) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "NUL in directory path"));
     }
     wide.push(0);
     with_user_sid(|user| {
-        with_private_attributes(user, |attributes| {
+        with_private_attributes(user, flags, |attributes| {
             // SAFETY: the path is NUL-terminated and the descriptor is live.
             check(unsafe { CreateDirectoryW(wide.as_ptr(), attributes) })
         })
     })?;
-    if !is_private_dir(path)? {
+    if !directory_has_acl(path, flags)? {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "directory is not private"));
     }
     Ok(())
@@ -382,6 +423,22 @@ pub fn create_private_dir(path: &Path) -> io::Result<()> {
 
 /// Verify the owner and protected DACL without following a directory reparse point.
 pub fn is_private_dir(path: &Path) -> io::Result<bool> {
+    directory_has_acl(path, 0)
+}
+
+/// Check a protected directory with inheritable owner and SYSTEM entries.
+pub fn is_private_tree(path: &Path) -> io::Result<bool> {
+    directory_has_acl(path, CHILD_FLAGS)
+}
+
+/// Check a regular file created by SQLite inside a private tree. This is
+/// deliberately separate from the protected-file check for credentials.
+pub fn is_private_child(path: &Path) -> io::Result<bool> {
+    let file = open_security_handle(path, READ_CONTROL)?;
+    with_user_sid(|user| check_handle_acl(&file, user, INHERITED_ACE, false))
+}
+
+fn directory_has_acl(path: &Path, flags: u32) -> io::Result<bool> {
     let dir = OpenOptions::new()
         .access_mode(READ_CONTROL)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
@@ -390,14 +447,25 @@ pub fn is_private_dir(path: &Path) -> io::Result<bool> {
     if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Ok(false);
     }
-    with_user_sid(|user| private_handle(&dir, user))
+    with_user_sid(|user| check_handle_acl(&dir, user, flags, true))
+}
+
+/// Create an empty protected file without replacing an existing database.
+pub fn create_private_file(path: &Path) -> io::Result<()> {
+    if path.as_os_str().encode_wide().any(|c| c == 0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "NUL in file path"));
+    }
+    with_user_sid(|user| {
+        let file = create_private(path, user)?;
+        require_private(&file, user)
+    })
 }
 
 fn create_private(path: &Path, user: PSID) -> io::Result<File> {
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     // SAFETY: the path is NUL-terminated and the descriptor stays live. On
     // success the newly created handle is transferred to File exactly once.
-    with_private_attributes(user, |attributes| unsafe {
+    with_private_attributes(user, 0, |attributes| unsafe {
         let handle = CreateFileW(
             wide.as_ptr(),
             GENERIC_WRITE | READ_CONTROL | DELETE,

@@ -4,7 +4,10 @@
 mod win32;
 
 #[cfg(windows)]
-pub use win32::{create_private_dir, is_private, is_private_dir, make_private, read, write_atomic};
+pub use win32::{
+    create_private_dir, create_private_file, create_private_tree, is_private, is_private_child, is_private_dir,
+    is_private_tree, make_private, protect_private_tree, read, write_atomic,
+};
 
 #[cfg(unix)]
 pub use unix::{is_private, make_private, write_atomic};

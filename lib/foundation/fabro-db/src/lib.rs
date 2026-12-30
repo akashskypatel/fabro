@@ -8,7 +8,7 @@ use fabro_config::Storage;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqly::migrate::Migration;
 use tokio::fs;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use tokio::task::spawn_blocking;
 use tracing::info;
 
@@ -53,13 +53,43 @@ impl Database {
     /// schema up to date. The server, the CLI and every worker open the
     /// database through here, so they all reach the same one.
     pub async fn open(storage: &Storage) -> anyhow::Result<Self> {
-        let database = Self::connect(storage.sqlite_path()).await?;
+        let path = storage.sqlite_path();
+        #[cfg(windows)]
+        {
+            let managed_path = path.clone();
+            fs::create_dir_all(storage.root()).await?;
+            spawn_blocking(move || secure_storage_database(&managed_path))
+                .await
+                .context("joining database directory protection task")?
+                .context("securing the managed SQLite directory")?;
+        }
+        let database = Self::connect(path).await?;
         database.migrate().await?;
         Ok(database)
     }
 
     pub async fn connect(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let path = path.as_ref();
+        #[cfg(windows)]
+        if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            // Only create the final component with a protected, inheritable ACL.
+            // Never rewrite permissions on an arbitrary caller-supplied directory.
+            if !fs::try_exists(parent).await? {
+                fs::create_dir_all(nonempty_parent(parent)).await?;
+                let directory = parent.to_owned();
+                let result = spawn_blocking(move || {
+                    fabro_util::private_file::create_private_tree(&directory)
+                })
+                .await?;
+                if let Err(error) = result
+                    && (error.kind() != std::io::ErrorKind::AlreadyExists
+                        || !fabro_util::private_file::is_private_tree(parent)?)
+                {
+                    return Err(error).context("creating private SQLite directory");
+                }
+            }
+        }
+        #[cfg(not(windows))]
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).await.with_context(|| {
                 format!("creating SQLite database directory {}", parent.display())
@@ -344,6 +374,14 @@ where
         }
     })?;
     let private_staging_path = private_staging_area.path().join("snapshot.sqlite3");
+    // SQLite accepts an empty VACUUM INTO destination. Create it with a
+    // protected DACL before SQLite can write any sensitive data.
+    #[cfg(windows)]
+    fabro_util::private_file::create_private_file(&private_staging_path)
+        .map_err(|source| SnapshotStagingError::SetPermissions {
+            path: staging_path.to_path_buf(),
+            source,
+        })?;
     let staging_target =
         private_staging_path
             .to_str()
@@ -367,7 +405,11 @@ where
         })?;
     // The staging file must be durable before the caller renames it into a
     // path that later recovery logic treats as a complete snapshot.
-    let sync_result = match fs::File::open(&private_staging_path).await {
+    #[cfg(windows)]
+    let opened = fs::OpenOptions::new().write(true).open(&private_staging_path).await;
+    #[cfg(not(windows))]
+    let opened = fs::File::open(&private_staging_path).await;
+    let sync_result = match opened {
         Ok(file) => file.sync_all().await,
         Err(source) => Err(source),
     };
@@ -393,7 +435,10 @@ fn create_private_staging_area(parent: &Path) -> std::io::Result<tempfile::TempD
 
         builder.permissions(std::fs::Permissions::from_mode(0o700));
     }
-    builder.tempdir_in(parent)
+    let staging = builder.tempdir_in(parent)?;
+    #[cfg(windows)]
+    fabro_util::private_file::protect_private_tree(staging.path())?;
+    Ok(staging)
 }
 
 fn nonempty_parent(path: &Path) -> &Path {
@@ -431,7 +476,7 @@ async fn remove_file_if_exists(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Restricts `path` to owner-only access (0o600). No-op off Unix.
+/// Restrict a snapshot to its owner on Unix.
 #[cfg(unix)]
 async fn set_private_permissions(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -439,8 +484,13 @@ async fn set_private_permissions(path: &Path) -> std::io::Result<()> {
     fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await
 }
 
-/// Restricts `path` to owner-only access (0o600). No-op off Unix.
-#[cfg(not(unix))]
+/// Restrict the snapshot before publishing it outside its staging directory.
+#[cfg(windows)]
+async fn set_private_permissions(path: &Path) -> std::io::Result<()> {
+    fabro_util::private_file::make_private(path)
+}
+
+#[cfg(not(any(unix, windows)))]
 async fn set_private_permissions(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
@@ -469,7 +519,62 @@ async fn prepare_private_database_file(path: &Path) -> anyhow::Result<()> {
     .context("joining SQLite permission setup task")?
 }
 
-#[cfg(not(unix))]
+/// Only Database::open owns the dedicated storage/db tree. Database::connect
+/// also accepts arbitrary paths whose parents may contain unrelated data.
+#[cfg(windows)]
+fn secure_storage_database(path: &Path) -> std::io::Result<()> {
+    use fabro_util::private_file;
+    use std::io::ErrorKind;
+
+    let directory = nonempty_parent(path);
+    match private_file::create_private_tree(directory) {
+        Ok(()) => return Ok(()),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    if !private_file::is_private_tree(directory)? {
+        private_file::protect_private_tree(directory)?;
+    }
+    // Explicit ACLs on old sidecars can survive a change to parent inheritance.
+    for suffix in ["-wal", "-shm", "-journal", ".pre-migration.bak"] {
+        let file = append_to_path(path, suffix);
+        match private_file::is_private_child(&file) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
+        if let Err(error) = private_file::make_private(&file)
+            && error.kind() != ErrorKind::NotFound
+        {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+async fn prepare_private_database_file(path: &Path) -> anyhow::Result<()> {
+    use fabro_util::private_file;
+
+    let file = path.to_owned();
+    spawn_blocking(move || {
+        if let Err(error) = private_file::create_private_file(&file) {
+            if error.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(error);
+            }
+            if !private_file::is_private(&file)? {
+                private_file::make_private(&file)?;
+            }
+        }
+        Ok(())
+    })
+    .await
+    .context("joining SQLite permission setup task")?
+    .with_context(|| format!("securing SQLite database {}", path.display()))
+}
+
+#[cfg(not(any(unix, windows)))]
 async fn prepare_private_database_file(path: &Path) -> anyhow::Result<()> {
     fs::OpenOptions::new()
         .create(true)
