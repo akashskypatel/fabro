@@ -1,0 +1,124 @@
+From 8a329a805518339f61db3ccceab58ae006af2460 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Wed, 30 Dec 2026 06:50:07 -0800
+Subject: [PATCH] Verify PowerShell workspace operations and local Git commits
+ under AppContainer
+
+---
+ .../src/win32/launch/tests/appcontainer.rs    | 100 ++++++++++++++++++
+ 1 file changed, 100 insertions(+)
+
+diff --git a/crates/sandbox-driver-host/src/win32/launch/tests/appcontainer.rs b/crates/sandbox-driver-host/src/win32/launch/tests/appcontainer.rs
+index f41bfde..f956fa1 100644
+--- a/crates/sandbox-driver-host/src/win32/launch/tests/appcontainer.rs
++++ b/crates/sandbox-driver-host/src/win32/launch/tests/appcontainer.rs
+@@ -164,6 +164,106 @@ async fn appcontainer_workspace_grant_is_scoped_and_revocable() {
+             fs::remove_file(proof).unwrap();
+         }
+     }
++    // A real command stage must be able to write its workspace and run
++    // a native Git subprocess under the same restricted token.
++    // The empty capability set can prevent default drive enumeration.
++    // Register a process-local PowerShell drive only for the granted root.
++    let powershell = system.join(r"WindowsPowerShell\v1.0\powershell.exe");
++    let git = env::split_paths(&env::var_os("PATH").unwrap())
++        .filter(|dir| dir.is_absolute())
++        .map(|dir| dir.join("git.exe"))
++        .find(|path| path.is_file())
++        .expect("Git on the Windows test PATH");
++    let search = env::join_paths([git.parent().unwrap(), &system]).unwrap();
++    let block = environment(&[
++        ("APPDATA", work.to_str().unwrap()),
++        ("ComSpec", system.join("cmd.exe").to_str().unwrap()),
++        ("GIT_CONFIG_GLOBAL", "NUL"),
++        ("GIT_CONFIG_NOSYSTEM", "1"),
++        ("GIT_TERMINAL_PROMPT", "0"),
++        ("HOME", work.to_str().unwrap()),
++        ("LOCALAPPDATA", work.to_str().unwrap()),
++        ("PATH", search.to_str().unwrap()),
++        ("PATHEXT", ".COM;.EXE;.BAT;.CMD"),
++        ("SystemRoot", system.parent().unwrap().to_str().unwrap()),
++        ("TEMP", work.to_str().unwrap()),
++        ("TMP", work.to_str().unwrap()),
++        ("USERPROFILE", work.to_str().unwrap()),
++    ]);
++    for confined in [false, true] {
++        let job = Job::create(&random_name().unwrap()).unwrap();
++        let (_input, child_in) = pipe(true).unwrap();
++        let (output, child_out) = pipe(false).unwrap();
++        let (error, child_err) = pipe(false).unwrap();
++        let launch = Launch::new(&job, &[&child_in, &child_out, &child_err]).unwrap();
++        drop((_input, child_in, child_out, child_err));
++        let repo = if confined { "restricted" } else { "control" };
++        // Mirror provider provisioning: the broker creates the repository.
++        // A confined git init could not create HEAD on the test machine.
++        let init = std::process::Command::new(&git)
++            .current_dir(&work)
++            .env_clear()
++            .env("SystemRoot", system.parent().unwrap())
++            .env("PATH", &search)
++            .env("GIT_CONFIG_NOSYSTEM", "1")
++            .env("GIT_CONFIG_GLOBAL", "NUL")
++            .args(["init", "-q", "-b", "main", repo])
++            .output()
++            .unwrap();
++        assert!(init.status.success(), "{init:?}");
++        let script = format!(
++            r#"powershell.exe -NoLogo -NonInteractive -NoProfile -Command "$ErrorActionPreference='Stop'
++New-PSDrive -Name Work -PSProvider FileSystem -Root $env:HOME | Out-Null
++Set-Location Work:\
++function Invoke-Git {{ & git.exe -c core.hooksPath=/dev/null -c commit.gpgsign=false -c user.name=Fixture -c user.email=fixture@example.invalid @args; if ($LASTEXITCODE) {{ exit $LASTEXITCODE }} }}
++[IO.File]::WriteAllText('{repo}\native.txt','PowerShell')
++if (-not (Test-Path -LiteralPath 'Work:\{repo}\native.txt' -PathType Leaf)) {{ exit 2 }}
++if ((Get-Content -Raw -LiteralPath 'Work:\{repo}\native.txt') -cne 'PowerShell') {{ exit 3 }}
++Invoke-Git -C {repo} add -- native.txt
++Invoke-Git -C {repo} commit -q -m saved
++$text = Invoke-Git -C {repo} show HEAD:native.txt
++[Console]::WriteLine($text)""#
++        );
++        let mut line = super::super::wide_nul(OsStr::new(&script)).unwrap();
++        let child = launch
++            .create_with_security(
++                &powershell,
++                &work,
++                &mut line,
++                &block,
++                confined.then_some(&security),
++            )
++            .unwrap();
++        assert_eq!(is_confined(&child.process), confined);
++        let process = launch.start_workload(child).await.unwrap();
++        let mut stdout = tokio::process::ChildStdout::from_std(output.into()).unwrap();
++        let mut stderr = tokio::process::ChildStderr::from_std(error.into()).unwrap();
++        let mut out = Vec::new();
++        let mut err = Vec::new();
++        let (status, out_result, err_result) = time::timeout(EXPIRY, async {
++            tokio::join!(
++                exited(&process),
++                stdout.read_to_end(&mut out),
++                stderr.read_to_end(&mut err)
++            )
++        })
++        .await
++        .unwrap();
++        out_result.unwrap();
++        err_result.unwrap();
++        assert!(
++            status.success(),
++            "confined={confined} {status:?} stdout={} stderr={}",
++            String::from_utf8_lossy(&out),
++            String::from_utf8_lossy(&err)
++        );
++        assert_eq!(String::from_utf8_lossy(&out).trim(), "PowerShell");
++        assert_eq!(
++            fs::read(work.join(repo).join("native.txt")).unwrap(),
++            b"PowerShell"
++        );
++        assert!(work.join(repo).join(".git/refs/heads/main").is_file());
++    }
+     // The control must reach the same live endpoint before checking denial.
+     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+     let addr = listener.local_addr().unwrap();
+-- 
+2.56.1.windows.2
+
