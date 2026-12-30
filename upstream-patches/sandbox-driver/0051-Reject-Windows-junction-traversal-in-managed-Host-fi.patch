@@ -1,0 +1,806 @@
+From 49ede7b742a8e5e9e45a814af592d2b18a3073d8 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Wed, 30 Dec 2026 11:43:54 -0800
+Subject: [PATCH] Reject Windows junction traversal in managed Host files and
+ refuse unsupported preview expiry
+
+---
+ crates/sandbox-driver-host/src/fs.rs          |  78 ++++--
+ crates/sandbox-driver-host/src/runtime.rs     |  21 +-
+ crates/sandbox-driver-host/src/search.rs      |  10 +-
+ crates/sandbox-driver-host/tests/contract.rs  |  97 +++++++
+ crates/sandbox-driver-host/tests/fs.rs        | 255 ++++++++++++------
+ .../tests/support/windows_junction.rs         |  85 ++++++
+ 6 files changed, 438 insertions(+), 108 deletions(-)
+ create mode 100644 crates/sandbox-driver-host/tests/support/windows_junction.rs
+
+diff --git a/crates/sandbox-driver-host/src/fs.rs b/crates/sandbox-driver-host/src/fs.rs
+index b3e1615..34456e6 100644
+--- a/crates/sandbox-driver-host/src/fs.rs
++++ b/crates/sandbox-driver-host/src/fs.rs
+@@ -38,9 +38,17 @@ impl HostFs {
+     }
+ 
+     #[cfg(windows)]
+-    async fn pin(&self) -> Result<Vec<std::fs::File>> {
++    async fn pin(&self, paths: &[&str]) -> Result<Vec<std::fs::File>> {
+         match &self.executor {
+-            Some(exec) => exec.pin_existing().await,
++            Some(exec) => {
++                let mut pins = exec.pin_existing().await?;
++                if !pins.is_empty() {
++                    for path in paths {
++                        pin_file_path(&self.resolve(path), &mut pins).await?;
++                    }
++                }
++                Ok(pins)
++            }
+             None => Ok(Vec::new()),
+         }
+     }
+@@ -106,6 +114,11 @@ pub(crate) async fn check_managed_root(path: &Path) -> Result<()> {
+ /// The deletion target itself must remain removable.
+ #[cfg(windows)]
+ fn pin_directories(path: &Path) -> io::Result<Vec<std::fs::File>> {
++    pin_prefixes(path, false)
++}
++
++#[cfg(windows)]
++fn pin_prefixes(path: &Path, allow_missing: bool) -> io::Result<Vec<std::fs::File>> {
+     use std::os::windows::fs::OpenOptionsExt as _;
+     use windows_sys::Win32::Storage::FileSystem::{
+         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+@@ -121,7 +134,11 @@ fn pin_directories(path: &Path) -> io::Result<Vec<std::fs::File>> {
+             .access_mode(FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY)
+             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+-            .open(prefix)?;
++            .open(prefix);
++        let file = match file {
++            Err(e) if allow_missing && e.kind() == io::ErrorKind::NotFound => break,
++            other => other?,
++        };
+         if is_reparse_point(&file.metadata()?) {
+             return Err(io::Error::new(
+                 io::ErrorKind::InvalidInput,
+@@ -133,6 +150,31 @@ fn pin_directories(path: &Path) -> io::Result<Vec<std::fs::File>> {
+     Ok(pins)
+ }
+ 
++/// Hold existing parents through the operation. A missing suffix is valid
++/// for writes. Check the final entry separately so a file link is refused too.
++#[cfg(windows)]
++pub(crate) async fn pin_file_path(path: &Path, pins: &mut Vec<std::fs::File>) -> Result<()> {
++    let path = std::path::absolute(path).map_err(io_error("resolving file path"))?;
++    let parents = tokio::task::spawn_blocking(move || {
++        let parents = match path.parent() {
++            Some(parent) => pin_prefixes(parent, true)?,
++            None => Vec::new(),
++        };
++        match std::fs::symlink_metadata(&path) {
++            Ok(meta) if is_reparse_point(&meta) => {
++                Err(io::Error::new(io::ErrorKind::InvalidInput, "file path ends in a reparse point"))
++            }
++            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
++            _ => Ok(parents),
++        }
++    })
++    .await
++    .map_err(|e| Error::io("joining file path check", io::Error::other(e)))?
++    .map_err(io_error("checking managed file path"))?;
++    pins.extend(parents);
++    Ok(())
++}
++
+ #[cfg(windows)]
+ pub(crate) async fn reject_redirects(path: &Path) -> io::Result<()> {
+     let absolute = std::path::absolute(path)?;
+@@ -322,7 +364,7 @@ impl Filesystem for HostFs {
+     #[tracing::instrument(skip_all, fields(provider_kind = "host"), err(level = "debug"))]
+     async fn read(&self, path: &str) -> Result<Vec<u8>> {
+         #[cfg(windows)]
+-        let _workspace = self.pin().await?;
++        let _workspace = self.pin(&[path]).await?;
+         let full = self.resolve(path);
+         let mut file = fs::File::open(&full)
+             .await
+@@ -342,7 +384,7 @@ impl Filesystem for HostFs {
+         output: &mut (dyn AsyncWrite + Unpin + Send),
+     ) -> Result<()> {
+         #[cfg(windows)]
+-        let _workspace = self.pin().await?;
++        let _workspace = self.pin(&[path]).await?;
+         let full = self.resolve(path);
+         let mut file = fs::File::open(&full)
+             .await
+@@ -360,7 +402,7 @@ impl Filesystem for HostFs {
+     async fn read_range(&self, path: &str, offset: u64, length: Option<u64>) -> Result<Vec<u8>> {
+         use tokio::io::{AsyncReadExt, AsyncSeekExt};
+         #[cfg(windows)]
+-        let _workspace = self.pin().await?;
++        let _workspace = self.pin(&[path]).await?;
+         let full = self.resolve(path);
+         let mut file = fs::File::open(&full)
+             .await
+@@ -383,7 +425,7 @@ impl Filesystem for HostFs {
+     )]
+     async fn write(&self, path: &str, content: &[u8]) -> Result<()> {
+         #[cfg(windows)]
+-        let _workspace = self.pin().await?;
++        let _workspace = self.pin(&[path]).await?;
+         let full = self.resolve(path);
+         if let Some(parent) = full.parent() {
+             fs::create_dir_all(parent)
+@@ -403,7 +445,7 @@ impl Filesystem for HostFs {
+         length: u64,
+     ) -> Result<()> {
+         #[cfg(windows)]
+-        let _workspace = self.pin().await?;
++        let _workspace = self.pin(&[path]).await?;
+         let full = self.resolve(path);
+         if let Some(parent) = full.parent() {
+             fs::create_dir_all(parent)
+@@ -434,7 +476,7 @@ impl Filesystem for HostFs {
+     async fn write_append(&self, path: &str, content: &[u8]) -> Result<()> {
+         use tokio::io::AsyncWriteExt;
+         #[cfg(windows)]
+-        let _workspace = self.pin().await?;
++        let _workspace = self.pin(&[path]).await?;
+         let full = self.resolve(path);
+         if let Some(parent) = full.parent() {
+             fs::create_dir_all(parent)
+@@ -463,7 +505,7 @@ impl Filesystem for HostFs {
+     )]
+     async fn delete(&self, path: &str, recursive: bool) -> Result<()> {
+         #[cfg(windows)]
+-        let _workspace = self.pin().await?;
++        let _workspace = self.pin(&[]).await?;
+         let full = self.resolve(path);
+         #[cfg(windows)]
+         let outcome = delete_windows(&full, recursive, false, None, _workspace).await;
+@@ -490,14 +532,14 @@ impl Filesystem for HostFs {
+     #[tracing::instrument(skip_all, fields(provider_kind = "host"), err(level = "debug"))]
+     async fn exists(&self, path: &str) -> Result<bool> {
+         #[cfg(windows)]
+-        let _workspace = self.pin().await?;
++        let _workspace = self.pin(&[path]).await?;
+         Ok(fs::try_exists(self.resolve(path)).await.unwrap_or(false))
+     }
+ 
+     #[tracing::instrument(skip_all, fields(provider_kind = "host"), err(level = "debug"))]
+     async fn metadata(&self, path: &str) -> Result<FileMetadata> {
+         #[cfg(windows)]
+-        let _workspace = self.pin().await?;
++        let _workspace = self.pin(&[path]).await?;
+         let full = self.resolve(path);
+         let metadata = fs::metadata(&full)
+             .await
+@@ -515,7 +557,7 @@ impl Filesystem for HostFs {
+     #[tracing::instrument(skip_all, fields(provider_kind = "host", depth), err(level = "debug"))]
+     async fn list_dir(&self, path: &str, depth: usize) -> Result<Vec<DirEntry>> {
+         #[cfg(windows)]
+-        let _workspace = self.pin().await?;
++        let _workspace = self.pin(&[]).await?;
+         let root = self.resolve(path);
+         #[cfg(windows)]
+         reject_redirects(&root).await.map_err(io_error("checking listing path"))?;
+@@ -564,7 +606,7 @@ impl Filesystem for HostFs {
+     #[tracing::instrument(skip_all, fields(provider_kind = "host"), err(level = "debug"))]
+     async fn create_dir(&self, path: &str) -> Result<()> {
+         #[cfg(windows)]
+-        let _workspace = self.pin().await?;
++        let _workspace = self.pin(&[path]).await?;
+         let full = self.resolve(path);
+         fs::create_dir_all(&full)
+             .await
+@@ -574,7 +616,7 @@ impl Filesystem for HostFs {
+     #[tracing::instrument(skip_all, fields(provider_kind = "host"), err(level = "debug"))]
+     async fn rename(&self, from: &str, to: &str) -> Result<()> {
+         #[cfg(windows)]
+-        let _workspace = self.pin().await?;
++        let _workspace = self.pin(&[from, to]).await?;
+         let from_full = self.resolve(from);
+         let to_full = self.resolve(to);
+         fs::rename(&from_full, &to_full)
+@@ -589,7 +631,7 @@ impl Filesystem for HostFs {
+     #[tracing::instrument(skip_all, fields(provider_kind = "host", mode), err(level = "debug"))]
+     async fn set_permissions(&self, path: &str, mode: u32) -> Result<()> {
+         #[cfg(windows)]
+-        let _workspace = self.pin().await?;
++        let _workspace = self.pin(&[]).await?;
+         let full = self.resolve(path);
+         #[cfg(unix)]
+         {
+@@ -614,7 +656,7 @@ impl Filesystem for HostFs {
+     #[tracing::instrument(skip_all, fields(provider_kind = "host"), err(level = "debug"))]
+     async fn upload(&self, local: &Path, remote: &str) -> Result<()> {
+         #[cfg(windows)]
+-        let _workspace = self.pin().await?;
++        let _workspace = self.pin(&[remote]).await?;
+         let full = self.resolve(remote);
+         if let Some(parent) = full.parent() {
+             fs::create_dir_all(parent)
+@@ -630,7 +672,7 @@ impl Filesystem for HostFs {
+     #[tracing::instrument(skip_all, fields(provider_kind = "host"), err(level = "debug"))]
+     async fn download(&self, remote: &str, local: &Path) -> Result<()> {
+         #[cfg(windows)]
+-        let _workspace = self.pin().await?;
++        let _workspace = self.pin(&[remote]).await?;
+         let full = self.resolve(remote);
+         if let Some(parent) = local.parent() {
+             fs::create_dir_all(parent)
+diff --git a/crates/sandbox-driver-host/src/runtime.rs b/crates/sandbox-driver-host/src/runtime.rs
+index 0c1181e..fb085d4 100644
+--- a/crates/sandbox-driver-host/src/runtime.rs
++++ b/crates/sandbox-driver-host/src/runtime.rs
+@@ -384,6 +384,15 @@ struct HostSandbox {
+ }
+ 
+ impl HostSandbox {
++    #[cfg(windows)]
++    async fn pin_file(&self, path: &Path) -> Result<Vec<std::fs::File>, Error> {
++        let mut pins = self.owned.exec.pin_existing().await.map_err(contract_error)?;
++        if !pins.is_empty() {
++            crate::fs::pin_file_path(path, &mut pins).await.map_err(contract_error)?;
++        }
++        Ok(pins)
++    }
++
+     /// Relative paths address the workspace; Host has no isolation, so an
+     /// absolute path is the host path it names.
+     fn resolve(&self, path: &str) -> Result<PathBuf, Error> {
+@@ -513,9 +522,9 @@ impl Sandbox for HostSandbox {
+ #[async_trait]
+ impl Files for HostSandbox {
+     async fn get(&self, path: &str, range: Option<FileRange>) -> Result<ByteStream, Error> {
+-        #[cfg(windows)]
+-        let _workspace = self.owned.exec.pin_existing().await.map_err(contract_error)?;
+         let resolved = self.resolve(path)?;
++        #[cfg(windows)]
++        let _workspace = self.pin_file(&resolved).await?;
+         let mut file = tokio_fs::File::open(&resolved)
+             .await
+             .map_err(|error| file_error(path, &error))?;
+@@ -541,9 +550,9 @@ impl Files for HostSandbox {
+     /// Writes beside the destination and renames, so a failed or partial
+     /// upload never replaces the file.
+     async fn put(&self, path: &str, mut bytes: ByteStream) -> Result<(), Error> {
+-        #[cfg(windows)]
+-        let _workspace = self.owned.exec.pin_existing().await.map_err(contract_error)?;
+         let destination = self.resolve(path)?;
++        #[cfg(windows)]
++        let _workspace = self.pin_file(&destination).await?;
+         let (Some(parent), Some(name)) = (destination.parent(), destination.file_name()) else {
+             return Err(Error::InvalidSpec {
+                 path:    "path".into(),
+@@ -623,6 +632,10 @@ impl Ports for HostPorts {
+         if options.signed {
+             return Err(unsupported("ports.signed"));
+         }
++        #[cfg(windows)]
++        if options.ttl_ms.is_some() {
++            return Err(unsupported("ports.ttl"));
++        }
+         Ok(Exposure {
+             url:           format!("http://{LOOPBACK}:{port}"),
+             headers:       BTreeMap::new(),
+diff --git a/crates/sandbox-driver-host/src/search.rs b/crates/sandbox-driver-host/src/search.rs
+index dd9fcc0..c367481 100644
+--- a/crates/sandbox-driver-host/src/search.rs
++++ b/crates/sandbox-driver-host/src/search.rs
+@@ -40,7 +40,15 @@ fn metadata(path: &Path) -> io::Result<Option<Metadata>> {
+ 
+ fn resolve(workspace: &Path, base: &Path) -> io::Result<Option<PathBuf>> {
+     if base.is_absolute() {
+-        return Ok(Some(base.to_owned()));
++        // A regular file can still be reached through an intermediate junction.
++        let absolute = std::path::absolute(base)?;
++        let ancestors: Vec<_> = absolute.ancestors().filter(|p| p.parent().is_some()).collect();
++        for path in ancestors.into_iter().rev() {
++            if metadata(path)?.is_none() {
++                return Ok(None);
++            }
++        }
++        return Ok(Some(absolute));
+     }
+     let mut root = workspace.to_owned();
+     for component in base.components() {
+diff --git a/crates/sandbox-driver-host/tests/contract.rs b/crates/sandbox-driver-host/tests/contract.rs
+index e0b38ac..b8a16c6 100644
+--- a/crates/sandbox-driver-host/tests/contract.rs
++++ b/crates/sandbox-driver-host/tests/contract.rs
+@@ -193,6 +193,20 @@ async fn host_advertises_an_owner_process_provider_and_refuses_what_it_cannot_do
+             .await,
+         "ports.signed",
+     );
++    #[cfg(windows)]
++    refused(
++        sandbox
++            .ports()
++            .expose(
++                8081.try_into().expect("port"),
++                Expose {
++                    signed: false,
++                    ttl_ms: Some(60_000),
++                },
++            )
++            .await,
++        "ports.ttl",
++    );
+     assert!(sandbox.lifecycle().is_none() && sandbox.endpoints().is_none());
+     assert!(sandbox.containers().is_none());
+     catalog
+@@ -417,3 +431,86 @@ async fn managed_runtime_does_not_issue_two_ids_for_one_process_fence() {
+     owner.shutdown().await.expect("cleanup");
+     assert!(!workspace.exists());
+ }
++
++#[cfg(windows)]
++#[path = "support/windows_junction.rs"]
++mod windows_junction;
++
++#[cfg(windows)]
++mod windows_nested_junctions {
++    use std::fs;
++    use std::io::{self, Cursor};
++
++    use sandbox_driver::WorkspaceOwnership;
++    use sandbox_driver::contract::{Error, SandboxSpec, Source};
++    use tokio::io::AsyncReadExt;
++
++    use super::catalog;
++    use super::windows_junction::{TempRoot, create_junction};
++
++    fn assert_refused(result: Result<(), Error>, operation: &str) {
++        assert!(
++            matches!(result, Err(Error::Unavailable { .. })),
++            "{operation} must refuse a path through a nested junction, got {result:?}"
++        );
++    }
++
++    #[tokio::test]
++    async fn managed_file_operations_refuse_nested_junctions() -> io::Result<()> {
++        let outside = TempRoot::new("outside")?;
++        let sentinel = outside.path().join("sentinel.txt");
++        fs::write(&sentinel, b"keep-me")?;
++        let root = TempRoot::new("managed")?;
++        let workspace = root.path().join("ws");
++        let mut spec = SandboxSpec::new(Source::HostDirectory);
++        spec.working_directory = Some(workspace.to_string_lossy().into_owned());
++        spec.workspace_ownership = Some(WorkspaceOwnership::Managed);
++        let catalog = catalog(vec![("named", spec)]);
++        let sandbox = catalog
++            .builder("named")
++            .await
++            .expect("builder")
++            .create()
++            .await
++            .expect("managed sandbox");
++        let workspace = sandbox.working_directory().to_owned();
++        let outer = workspace.join("outer");
++        fs::create_dir(&outer)?;
++        let link = outer.join("link-to-outside");
++        create_junction(&link, outside.path())?;
++        assert!(link.join("sentinel.txt").is_file(), "junction resolves");
++
++        let relative = "outer/link-to-outside/sentinel.txt";
++        let absolute = link.join("sentinel.txt").to_string_lossy().into_owned();
++        let files = sandbox.files();
++        for target in [relative, absolute.as_str()] {
++            assert_refused(files.get(target, None).await.map(|_| ()), "get");
++            assert_refused(
++                files
++                    .put(target, Box::pin(Cursor::new(b"overwrite".to_vec())))
++                    .await,
++                "put",
++            );
++        }
++        assert_eq!(fs::read(&sentinel)?, b"keep-me");
++        assert_eq!(fs::read_dir(outside.path())?.count(), 1);
++
++        // Normal managed file access still works.
++        files
++            .put("ok.txt", Box::pin(Cursor::new(b"owner".to_vec())))
++            .await
++            .expect("put normal file");
++        let mut bytes = Vec::new();
++        files
++            .get("ok.txt", None)
++            .await
++            .expect("get normal file")
++            .read_to_end(&mut bytes)
++            .await
++            .expect("read");
++        assert_eq!(bytes, b"owner");
++
++        catalog.shutdown().await.expect("cleanup");
++        Ok(())
++    }
++}
+diff --git a/crates/sandbox-driver-host/tests/fs.rs b/crates/sandbox-driver-host/tests/fs.rs
+index 41e2f92..56d7c6e 100644
+--- a/crates/sandbox-driver-host/tests/fs.rs
++++ b/crates/sandbox-driver-host/tests/fs.rs
+@@ -138,97 +138,21 @@ impl AsyncWrite for FailingIo {
+     }
+ }
+ 
++#[cfg(windows)]
++#[path = "support/windows_junction.rs"]
++mod windows_junction;
++
+ #[cfg(windows)]
+ mod windows_junctions {
+-    use std::env;
+     use std::io;
+-    use std::path::{Path, PathBuf};
+-    use std::process;
+-    use std::time::{SystemTime, UNIX_EPOCH};
+ 
+     use sandbox_driver::{
+-        FileKind, Filesystem, SandboxProvider, SandboxSource, SandboxSpec, Search, WalkOptions,
++        Error, FileKind, Filesystem, GrepOptions, SandboxProvider, SandboxSource, SandboxSpec,
++        Search, WalkOptions, WorkspaceOwnership,
+     };
+     use sandbox_driver_host::{HostFs, HostProvider};
+-    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+-    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+-
+-    struct TempRoot(PathBuf);
+-
+-    impl TempRoot {
+-        fn new(label: &str) -> io::Result<Self> {
+-            let nanos = SystemTime::now()
+-                .duration_since(UNIX_EPOCH)
+-                .map_err(io::Error::other)?
+-                .as_nanos();
+-            let path = env::temp_dir().join(format!(
+-                "host-fs-junction-{label}-{}-{nanos}",
+-                process::id()
+-            ));
+-            std::fs::create_dir(&path)?;
+-            Ok(Self(path))
+-        }
+-
+-        fn path(&self) -> &Path {
+-            &self.0
+-        }
+-    }
+-
+-    /// Removes a tree without ever following a symlink or directory junction.
+-    fn remove_tree(path: &Path) {
+-        let Ok(entries) = std::fs::read_dir(path) else {
+-            return;
+-        };
+-        for entry in entries.flatten() {
+-            let child = entry.path();
+-            // symlink_metadata inspects the entry itself, never its target.
+-            let Ok(metadata) = std::fs::symlink_metadata(&child) else {
+-                continue;
+-            };
+-            use std::os::windows::fs::MetadataExt as _;
+-            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+-                let _ = std::fs::remove_dir(&child).or_else(|_| std::fs::remove_file(&child));
+-            } else if metadata.is_dir() {
+-                remove_tree(&child);
+-                let _ = std::fs::remove_dir(&child);
+-            } else {
+-                let mut permissions = metadata.permissions();
+-                permissions.set_readonly(false);
+-                let _ = std::fs::set_permissions(&child, permissions);
+-                let _ = std::fs::remove_file(&child);
+-            }
+-        }
+-    }
+-
+-    impl Drop for TempRoot {
+-        fn drop(&mut self) {
+-            remove_tree(&self.0);
+-            let _ = std::fs::remove_dir(&self.0);
+-        }
+-    }
+ 
+-    fn create_junction(link: &Path, target: &Path) -> io::Result<()> {
+-        let system_root =
+-            env::var_os("SystemRoot").ok_or_else(|| io::Error::other("missing SystemRoot"))?;
+-        let cmd = PathBuf::from(system_root).join("System32").join("cmd.exe");
+-        let script = format!(
+-            "/d /c mklink /J \"{}\" \"{}\"",
+-            link.display(),
+-            target.display()
+-        );
+-        use std::os::windows::process::CommandExt as _;
+-        let output = process::Command::new(cmd)
+-            .raw_arg(script)
+-            .creation_flags(CREATE_NO_WINDOW)
+-            .output()?;
+-        if !output.status.success() {
+-            return Err(io::Error::other(format!(
+-                "mklink /J failed: {}",
+-                String::from_utf8_lossy(&output.stderr)
+-            )));
+-        }
+-        Ok(())
+-    }
++    use super::windows_junction::{TempRoot, create_junction};
+ 
+     fn portable(path: &str) -> String {
+         path.replace('\\', "/")
+@@ -236,8 +160,6 @@ mod windows_junctions {
+ 
+     #[tokio::test]
+     async fn managed_workspace_never_adopts_a_junction_target() -> io::Result<()> {
+-        use sandbox_driver::{Error, WorkspaceOwnership};
+-
+         let outside = TempRoot::new("caller")?;
+         let marker = outside.path().join("sentinel");
+         std::fs::write(&marker, b"caller")?;
+@@ -374,6 +296,21 @@ mod windows_junctions {
+             "junction as an absolute traversal base must not surface the sentinel: {from_abs_link:?}"
+         );
+ 
++        // An absolute path naming a regular file *through* a junction must
++        // also yield zero hits: checking only the leaf is not enough.
++        let grep_abs_sentinel = search
++            .grep(
++                "keep-me",
++                &outside_link.join("sentinel.txt").to_string_lossy(),
++                &GrepOptions::default(),
++            )
++            .await
++            .map_err(|error| io::Error::other(error.to_string()))?;
++        assert!(
++            grep_abs_sentinel.is_empty(),
++            "grep followed an intermediate junction: {grep_abs_sentinel:?}"
++        );
++
+         let files = sandbox.fs();
+         let link = "outer/mid/link-to-outside";
+         assert!(files.list_dir(link, 3).await.is_err());
+@@ -387,4 +324,152 @@ mod windows_junctions {
+         assert!(outside.path().is_dir());
+         Ok(())
+     }
++
++    fn assert_reparse_refusal<T: std::fmt::Debug>(result: Result<T, Error>, operation: &str) {
++        assert!(
++            matches!(&result, Err(Error::Io { source, .. }) if source.kind() == io::ErrorKind::InvalidInput),
++            "{operation} must refuse a path through a nested junction, got {result:?}"
++        );
++    }
++
++    #[tokio::test]
++    async fn managed_workspace_file_operations_never_traverse_nested_junctions() -> io::Result<()> {
++        let outside = TempRoot::new("outside-managed")?;
++        let sentinel = outside.path().join("sentinel.txt");
++        std::fs::write(&sentinel, b"keep-me")?;
++        let sources = TempRoot::new("sources")?;
++        let upload_source = sources.path().join("upload.txt");
++        std::fs::write(&upload_source, b"upload")?;
++        let download_target = sources.path().join("download.txt");
++
++        let root = TempRoot::new("managed-nested")?;
++        let workspace = root.path().join("ws");
++        let provider = HostProvider::with_registry(root.path().join("registry"))
++            .await
++            .map_err(|error| io::Error::other(error.to_string()))?;
++        let mut spec = SandboxSpec::new(SandboxSource::HostDirectory)
++            .working_directory(workspace.to_string_lossy().into_owned());
++        spec.workspace_ownership = Some(WorkspaceOwnership::Managed);
++        let sandbox = provider
++            .create(&spec, None)
++            .await
++            .map_err(|error| io::Error::other(error.to_string()))?;
++
++        let outer = workspace.join("outer");
++        std::fs::create_dir(&outer)?;
++        std::fs::write(outer.join("real.txt"), b"inside")?;
++        let link = outer.join("link-to-outside");
++        create_junction(&link, outside.path())?;
++        assert!(link.join("sentinel.txt").is_file(), "junction resolves");
++
++        let relative = "outer/link-to-outside/sentinel.txt";
++        let absolute = link.join("sentinel.txt").to_string_lossy().into_owned();
++        let files = sandbox.fs();
++        for target in [relative, absolute.as_str()] {
++            let label = if target == relative {
++                "relative"
++            } else {
++                "absolute"
++            };
++            assert_reparse_refusal(files.read(target).await, &format!("{label} read"));
++            assert_reparse_refusal(
++                files.read_to(target, &mut Vec::new()).await,
++                &format!("{label} read_to"),
++            );
++            assert_reparse_refusal(
++                files.read_range(target, 0, None).await,
++                &format!("{label} read_range"),
++            );
++            assert_reparse_refusal(
++                files.write(target, b"overwrite").await,
++                &format!("{label} write"),
++            );
++            assert_reparse_refusal(
++                files
++                    .write_from(target, &mut b"overwrite".as_slice(), 9)
++                    .await,
++                &format!("{label} write_from"),
++            );
++            assert_reparse_refusal(
++                files.write_append(target, b"overwrite").await,
++                &format!("{label} write_append"),
++            );
++            assert_reparse_refusal(files.exists(target).await, &format!("{label} exists"));
++            assert_reparse_refusal(files.metadata(target).await, &format!("{label} metadata"));
++            assert_reparse_refusal(
++                files.delete(target, false).await,
++                &format!("{label} delete"),
++            );
++            assert_reparse_refusal(
++                files.create_dir(target).await,
++                &format!("{label} create_dir"),
++            );
++            assert_reparse_refusal(
++                files.upload(&upload_source, target).await,
++                &format!("{label} upload"),
++            );
++            assert_reparse_refusal(
++                files.download(target, &download_target).await,
++                &format!("{label} download"),
++            );
++            assert_reparse_refusal(
++                files.rename(target, "outer/moved.txt").await,
++                &format!("{label} rename from"),
++            );
++            assert_reparse_refusal(
++                files.rename("outer/real.txt", target).await,
++                &format!("{label} rename to"),
++            );
++        }
++
++        assert_eq!(std::fs::read(&sentinel)?, b"keep-me");
++        assert_eq!(std::fs::read(outer.join("real.txt"))?, b"inside");
++        assert!(!outside.path().join("upload.txt").exists());
++        assert!(!outside.path().join("moved.txt").exists());
++        assert!(!download_target.exists());
++        // Standalone HostFs has no managed identity and keeps its semantics.
++        assert_eq!(
++            HostFs::new(workspace.clone())
++                .read(relative)
++                .await
++                .map_err(|error| io::Error::other(error.to_string()))?,
++            b"keep-me"
++        );
++
++        files
++            .delete(link.to_str().expect("junction path"), true)
++            .await
++            .map_err(|error| io::Error::other(error.to_string()))?;
++        assert!(!link.exists());
++
++        // Designated workspaces are caller-owned, not identity-pinned.
++        let designated_root = root.path().join("designated");
++        std::fs::create_dir(&designated_root)?;
++        create_junction(&designated_root.join("link-to-outside"), outside.path())?;
++        let designated = provider
++            .create(
++                &SandboxSpec::new(SandboxSource::HostDirectory)
++                    .working_directory(designated_root.to_string_lossy().into_owned()),
++                None,
++            )
++            .await
++            .map_err(|error| io::Error::other(error.to_string()))?;
++        assert_eq!(
++            designated
++                .fs()
++                .read("link-to-outside/sentinel.txt")
++                .await
++                .map_err(|error| io::Error::other(error.to_string()))?,
++            b"keep-me"
++        );
++        designated
++            .delete()
++            .await
++            .map_err(|error| io::Error::other(error.to_string()))?;
++        sandbox
++            .delete()
++            .await
++            .map_err(|error| io::Error::other(error.to_string()))?;
++        Ok(())
++    }
+ }
+diff --git a/crates/sandbox-driver-host/tests/support/windows_junction.rs b/crates/sandbox-driver-host/tests/support/windows_junction.rs
+new file mode 100644
+index 0000000..9dcb6ce
+--- /dev/null
++++ b/crates/sandbox-driver-host/tests/support/windows_junction.rs
+@@ -0,0 +1,85 @@
++use std::env;
++use std::io;
++use std::path::{Path, PathBuf};
++use std::process;
++use std::time::{SystemTime, UNIX_EPOCH};
++
++use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
++use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
++
++pub(crate) struct TempRoot(PathBuf);
++
++impl TempRoot {
++    pub(crate) fn new(label: &str) -> io::Result<Self> {
++        let nanos = SystemTime::now()
++            .duration_since(UNIX_EPOCH)
++            .map_err(io::Error::other)?
++            .as_nanos();
++        let path = env::temp_dir().join(format!(
++            "host-fs-junction-{label}-{}-{nanos}",
++            process::id()
++        ));
++        std::fs::create_dir(&path)?;
++        Ok(Self(path))
++    }
++
++    pub(crate) fn path(&self) -> &Path {
++        &self.0
++    }
++}
++
++/// Removes a tree without ever following a symlink or directory junction.
++fn remove_tree(path: &Path) {
++    let Ok(entries) = std::fs::read_dir(path) else {
++        return;
++    };
++    for entry in entries.flatten() {
++        let child = entry.path();
++        // symlink_metadata inspects the entry itself, never its target.
++        let Ok(metadata) = std::fs::symlink_metadata(&child) else {
++            continue;
++        };
++        use std::os::windows::fs::MetadataExt as _;
++        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
++            let _ = std::fs::remove_dir(&child).or_else(|_| std::fs::remove_file(&child));
++        } else if metadata.is_dir() {
++            remove_tree(&child);
++            let _ = std::fs::remove_dir(&child);
++        } else {
++            let mut permissions = metadata.permissions();
++            permissions.set_readonly(false);
++            let _ = std::fs::set_permissions(&child, permissions);
++            let _ = std::fs::remove_file(&child);
++        }
++    }
++}
++
++impl Drop for TempRoot {
++    fn drop(&mut self) {
++        remove_tree(&self.0);
++        let _ = std::fs::remove_dir(&self.0);
++    }
++}
++
++pub(crate) fn create_junction(link: &Path, target: &Path) -> io::Result<()> {
++    let system_root =
++        env::var_os("SystemRoot").ok_or_else(|| io::Error::other("missing SystemRoot"))?;
++    let cmd = PathBuf::from(system_root).join("System32").join("cmd.exe");
++    let script = format!(
++        "/d /c mklink /J \"{}\" \"{}\"",
++        link.display(),
++        target.display()
++    );
++    use std::os::windows::process::CommandExt as _;
++    let output = process::Command::new(cmd)
++        .raw_arg(script)
++        .creation_flags(CREATE_NO_WINDOW)
++        .output()?;
++    if !output.status.success() {
++        return Err(io::Error::other(format!(
++            "mklink /J failed: {}",
++            String::from_utf8_lossy(&output.stderr)
++        )));
++    }
++    Ok(())
++}
+-- 
+2.56.1.windows.2
+
