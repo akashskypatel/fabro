@@ -1,0 +1,726 @@
+From 04079239779645ce9d96c6cecaebb5b0f0c1d093 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Wed, 30 Dec 2026 05:57:40 -0800
+Subject: [PATCH 41/41] Reap Windows schema probes on output errors and release
+ descendants before pipe EOF
+
+---
+ .../sandbox-driver-protocol/src/metadata.rs   |  26 +-
+ .../tests/metadata_windows.rs                 | 446 ++++++++++++++++++
+ .../tests/support/metadata_probe.rs           | 204 ++++++++
+ 3 files changed, 668 insertions(+), 8 deletions(-)
+ create mode 100644 crates/sandbox-driver-protocol/tests/metadata_windows.rs
+ create mode 100644 crates/sandbox-driver-protocol/tests/support/metadata_probe.rs
+
+diff --git a/crates/sandbox-driver-protocol/src/metadata.rs b/crates/sandbox-driver-protocol/src/metadata.rs
+index 2588257..b952cdb 100644
+--- a/crates/sandbox-driver-protocol/src/metadata.rs
++++ b/crates/sandbox-driver-protocol/src/metadata.rs
+@@ -313,7 +313,7 @@ async fn probe(
+     // Descendants may hold the pipes after the probe itself exits. Dropping
+     // the guard (on return, timeout or cancellation) kills the whole group.
+     #[cfg(windows)]
+-    let _job = windows::contain_and_resume(&child)
++    let job = windows::contain_and_resume(&child)
+         .map_err(|_| unavailable(entry, "cannot contain plugin metadata probe"))?;
+     #[cfg(unix)]
+     let _group = child.id().map(ProcessGroup);
+@@ -321,16 +321,26 @@ async fn probe(
+     let stderr = child.stderr.take().expect("stderr was piped");
+     // Poll pipes concurrently with wait: neither a noisy stderr nor a child
+     // retaining stdout can deadlock discovery.
+-    let (stdout, stderr, status) = tokio::try_join!(
++    let child_ref = &mut child;
++    let result = tokio::try_join!(
+         read_bounded(entry, stdout, limits.stdout_bytes),
+         read_bounded(entry, stderr, limits.stderr_bytes),
+-        async {
+-            child
+-                .wait()
+-                .await
+-                .map_err(|_| unavailable(entry, "cannot reap metadata probe"))
++        async move {
++            let status = child_ref.wait().await;
++            // Descendants can retain pipe handles after the leader exits.
++            // Close the job before awaiting EOF on either stream.
++            #[cfg(windows)]
++            drop(job);
++            status.map_err(|_| unavailable(entry, "cannot reap metadata probe"))
+         },
+-    )?;
++    );
++    #[cfg(windows)]
++    if result.is_err() {
++        // The wait future dropped its job on a read or size error. Reap the
++        // image before the caller retries with a replacement executable.
++        let _ = child.wait().await;
++    }
++    let (stdout, stderr, status) = result?;
+     if !status.success() {
+         // The probe holds no credentials, so its diagnostics may be logged;
+         // they never enter the error, which callers may show or persist.
+diff --git a/crates/sandbox-driver-protocol/tests/metadata_windows.rs b/crates/sandbox-driver-protocol/tests/metadata_windows.rs
+new file mode 100644
+index 0000000..72f4e4c
+--- /dev/null
++++ b/crates/sandbox-driver-protocol/tests/metadata_windows.rs
+@@ -0,0 +1,446 @@
++//! Windows counterparts to `metadata.rs`: discovery through real compiled
++//! native executables, with verified process handles for liveness.
++#![cfg(windows)]
++#![allow(unsafe_code, reason = "Win32 process handle verification in tests")]
++
++use std::fmt::Debug;
++use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
++use std::path::{Path, PathBuf};
++use std::process::Command as StdCommand;
++use std::sync::OnceLock;
++use std::time::{Duration, Instant};
++use std::{env, fs, io, process};
++
++use sandbox_driver::contract::{Error, PluginLocation, PluginTrust, ProviderName, ProviderSchemas};
++use sandbox_driver_protocol::file_sha256;
++use sandbox_driver_protocol::metadata::{DiscoveryLimits, SchemaDiscovery, write_schema};
++use serde_json::json;
++use tokio::time;
++use windows_sys::Win32::Foundation::{FILETIME, WAIT_OBJECT_0, WAIT_TIMEOUT};
++use windows_sys::Win32::System::Threading::{
++    GetProcessId, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
++    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
++};
++
++const PROBE_SOURCE: &str = include_str!("support/metadata_probe.rs");
++const ACCESS: u32 = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE;
++
++/// Compiles the tiny fixture once per test process into temporary storage.
++/// Each fixture copies the template and appends its body so distinct bodies
++/// have distinct executable bytes (and therefore distinct cache digests).
++fn probe_template() -> &'static [u8] {
++    static TEMPLATE: OnceLock<Vec<u8>> = OnceLock::new();
++    TEMPLATE.get_or_init(|| {
++        let root = env::temp_dir().join(format!(
++            "sd-metadata-probe-template-{}-{:016x}",
++            process::id(),
++            rand::random::<u64>()
++        ));
++        fs::create_dir_all(&root).expect("template directory");
++        let source = root.join("probe.rs");
++        let binary = root.join("probe.exe");
++        fs::write(&source, PROBE_SOURCE).expect("probe source");
++        let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
++        let output = StdCommand::new(rustc)
++            .args(["--edition", "2024", "-O", "-o"])
++            .arg(&binary)
++            .arg(&source)
++            .output()
++            .expect("compile metadata probe fixture");
++        assert!(
++            output.status.success(),
++            "rustc failed: {}",
++            String::from_utf8_lossy(&output.stderr)
++        );
++        let bytes = fs::read(binary).expect("read compiled probe");
++        fs::remove_dir_all(root).expect("remove template directory");
++        bytes
++    })
++}
++
++/// A child identified by an owned Win32 process handle whose PID and kernel
++/// creation time both match the identity the fixture reported.
++struct VerifiedProcess(OwnedHandle);
++
++impl VerifiedProcess {
++    fn from_file(path: &Path) -> Self {
++        let text = fs::read_to_string(path).expect("process identity file");
++        let mut parts = text.split_whitespace();
++        let pid: u32 = parts.next().expect("pid").parse().expect("pid number");
++        let created: u64 = parts
++            .next()
++            .expect("creation filetime")
++            .parse()
++            .expect("creation filetime number");
++        // SAFETY: query, wait and terminate rights on a child of this test.
++        let raw = unsafe { OpenProcess(ACCESS, 0, pid) };
++        assert!(
++            !raw.is_null(),
++            "OpenProcess({pid}): {}",
++            io::Error::last_os_error()
++        );
++        // SAFETY: OpenProcess returned one owned handle.
++        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
++        // SAFETY: the handle is owned and valid.
++        assert_eq!(
++            unsafe { GetProcessId(handle.as_raw_handle()) },
++            pid,
++            "process identity"
++        );
++        let mut creation = FILETIME::default();
++        let mut exit = FILETIME::default();
++        let mut kernel = FILETIME::default();
++        let mut user = FILETIME::default();
++        // SAFETY: the handle is verified and all four outputs are valid.
++        assert_ne!(
++            unsafe {
++                GetProcessTimes(
++                    handle.as_raw_handle(),
++                    &raw mut creation,
++                    &raw mut exit,
++                    &raw mut kernel,
++                    &raw mut user,
++                )
++            },
++            0,
++            "GetProcessTimes"
++        );
++        let actual = u64::from(creation.dwLowDateTime) | (u64::from(creation.dwHighDateTime) << 32);
++        assert_eq!(actual, created, "creation time rules out PID reuse");
++        Self(handle)
++    }
++
++    fn is_alive(&self) -> bool {
++        // SAFETY: the handle is verified and owned.
++        match unsafe { WaitForSingleObject(self.0.as_raw_handle(), 0) } {
++            WAIT_OBJECT_0 => false,
++            WAIT_TIMEOUT => true,
++            result => panic!("unexpected process wait result {result:#x}"),
++        }
++    }
++
++    async fn assert_dead(&self) {
++        let started = Instant::now();
++        while self.is_alive() {
++            if started.elapsed() >= Duration::from_secs(5) {
++                // Clean up only this verified handle before failing.
++                let _ = unsafe { TerminateProcess(self.0.as_raw_handle(), 1) };
++                panic!("probe descendant survived containment");
++            }
++            time::sleep(Duration::from_millis(10)).await;
++        }
++    }
++}
++
++struct Fixture {
++    root: PathBuf,
++    binary: PathBuf,
++}
++
++impl Fixture {
++    fn new(body: &str) -> Self {
++        let root = env::temp_dir().join(format!("sd-schema-probe-{:016x}", rand::random::<u64>()));
++        fs::create_dir(&root).expect("fixture directory");
++        let fixture = Self {
++            binary: root.join("plugin.exe"),
++            root,
++        };
++        fixture.write(body);
++        fixture
++    }
++
++    fn write(&self, body: &str) {
++        fs::write(self.root.join("body.txt"), body).expect("probe body");
++        let mut bytes = probe_template().to_vec();
++        bytes.extend_from_slice(body.as_bytes());
++        fs::write(&self.binary, bytes).expect("fixture executable");
++    }
++
++    fn calls(&self) -> String {
++        fs::read_to_string(self.root.join("calls")).expect("calls")
++    }
++
++    fn pid(&self) -> VerifiedProcess {
++        VerifiedProcess::from_file(&self.root.join("pid"))
++    }
++
++    fn entry(&self) -> PluginLocation {
++        PluginLocation {
++            entry: name(),
++            kind: "fixture".to_string().try_into().expect("kind"),
++            path: Some(self.binary.to_string_lossy().into()),
++            trust: Some(PluginTrust::Development),
++        }
++    }
++}
++
++impl Drop for Fixture {
++    fn drop(&mut self) {
++        let _ = fs::remove_dir_all(&self.root);
++    }
++}
++
++fn name() -> ProviderName {
++    ProviderName::try_new("test-entry").expect("name")
++}
++
++fn schemas() -> ProviderSchemas {
++    serde_json::from_value(json!({
++        "kind": "fixture",
++        "version": "1.0",
++        "config_schema": {
++            "$schema": "https://json-schema.org/draft/2020-12/schema",
++            "type": "object",
++        },
++        "secrets": ["PRIVATE_TOKEN"],
++    }))
++    .expect("schemas")
++}
++
++fn emit() -> String {
++    "emit".to_owned()
++}
++
++#[tokio::test]
++async fn probe_is_credential_free_and_cache_is_shared_by_digest() {
++    let fixture = Fixture::new(&format!("arg-check\nclean-env\ncall:probe\n{}", emit()));
++    let cache = SchemaDiscovery::default();
++    assert!(!fixture.root.join("calls").exists(), "construction is cold");
++    let first = cache
++        .discover(&fixture.entry())
++        .await
++        .expect("credential-free probe");
++    assert_eq!(first.schemas(), &schemas());
++    assert!(!first.verified());
++    let mut renamed = fixture.entry();
++    let copy = fixture.root.join("renamed.exe");
++    fs::copy(&fixture.binary, &copy).expect("same bytes at another path");
++    renamed.path = Some(copy.to_string_lossy().into());
++    let second = cache.discover(&renamed).await.expect("cached schema");
++    assert_eq!(second.digest(), first.digest());
++    assert_eq!(fixture.calls(), "probe\n");
++}
++
++#[tokio::test]
++async fn every_cache_hit_enforces_trust_and_changed_bytes_invalidate_metadata() {
++    let fixture = Fixture::new(&format!("call:probe\n{}", emit()));
++    let cache = SchemaDiscovery::default();
++    let original = cache.discover(&fixture.entry()).await.expect("first");
++    let mut entry = fixture.entry();
++    entry.trust = None;
++    assert!(matches!(
++        cache.discover(&entry).await,
++        Err(Error::InvalidConfig { .. })
++    ));
++    let pin = file_sha256(&fixture.binary).await.expect("checksum");
++    entry.trust = Some(PluginTrust::Sha256 {
++        digest: pin.try_into().expect("digest"),
++    });
++    assert!(
++        cache
++            .discover(&entry)
++            .await
++            .expect("pinned cache hit")
++            .verified()
++    );
++    fixture.write("call:changed\nemit-v:2.0");
++    assert!(matches!(
++        cache.discover(&entry).await,
++        Err(Error::InvalidConfig { .. })
++    ));
++    original
++        .verify_unchanged(&name())
++        .await
++        .expect_err("cannot launch changed binary");
++    assert_eq!(fixture.calls(), "probe\n", "bad pin never executes");
++    let changed = cache
++        .discover(&fixture.entry())
++        .await
++        .expect("dev re-probes new bytes");
++    assert_eq!(changed.schemas().version, "2.0");
++    assert_ne!(changed.digest(), original.digest());
++}
++
++#[tokio::test]
++async fn setup_errors_name_the_entry_and_do_not_poison_other_entries() {
++    let fixture = Fixture::new(&emit());
++    let cache = SchemaDiscovery::default();
++    let absent = fixture.root.join("absent.exe");
++    let mut bad = fixture.entry();
++    bad.path = Some(absent.to_string_lossy().into());
++    let message = config_error(cache.discover(&bad).await, "path");
++    assert!(message.contains(&absent.display().to_string()), "{message}");
++    bad.path = Some("plugins/fixture.exe".into());
++    config_error(cache.discover(&bad).await, "path");
++    bad.path = None;
++    config_error(cache.discover(&bad).await, "path");
++    bad = fixture.entry();
++    bad.trust = Some(PluginTrust::Sha256 {
++        digest: "0".repeat(64).try_into().expect("digest"),
++    });
++    let message = config_error(cache.discover(&bad).await, "sha256");
++    let actual = file_sha256(&fixture.binary).await.expect("checksum");
++    assert!(message.contains(&actual), "re-pinnable: {message}");
++    bad = fixture.entry();
++    bad.kind = "other".to_string().try_into().expect("kind");
++    config_error(cache.discover(&bad).await, "plugin");
++    cache
++        .discover(&fixture.entry())
++        .await
++        .expect("unrelated entry still usable");
++}
++
++fn config_error(result: Result<impl Debug, Error>, field: &str) -> String {
++    match result {
++        Err(Error::InvalidConfig {
++            entry,
++            path,
++            message,
++        }) if entry == name() && path == field => message,
++        other => panic!("expected an invalid {field} for the entry, got {other:?}"),
++    }
++}
++
++#[tokio::test]
++async fn invalid_failed_and_oversize_probes_are_never_cached_or_echoed() {
++    for body in [
++        "err:secret-value\necho:secret-value\nexit:1".to_owned(),
++        "echo:secret-value".to_owned(),
++        format!("{}\n{}", emit(), emit()),
++        format!("{}\nexit:2", emit()),
++        "flood-out:100000".to_owned(),
++        "flood-err:100000".to_owned(),
++    ] {
++        let fixture = Fixture::new(&body);
++        let cache = SchemaDiscovery::try_new(DiscoveryLimits {
++            stdout_bytes: 512,
++            stderr_bytes: 64,
++            ..DiscoveryLimits::default()
++        })
++        .expect("limits");
++        let error = cache
++            .discover(&fixture.entry())
++            .await
++            .expect_err("bad probe");
++        assert!(!format!("{error:?}").contains("secret-value"));
++        fixture.write(&emit());
++        cache
++            .discover(&fixture.entry())
++            .await
++            .expect("successful retry");
++    }
++}
++
++async fn wait_for_file(path: &Path) {
++    time::timeout(Duration::from_secs(5), async {
++        while !path.exists() {
++            time::sleep(Duration::from_millis(5)).await;
++        }
++    })
++    .await
++    .expect("probe started");
++}
++
++#[tokio::test]
++async fn timeout_and_caller_cancellation_kill_the_metadata_child() {
++    let fixture = Fixture::new(&format!("{}\npid\nsleep:30000", emit()));
++    let cache = SchemaDiscovery::try_new(DiscoveryLimits {
++        timeout: Duration::from_secs(1),
++        ..DiscoveryLimits::default()
++    })
++    .expect("limits");
++    let entry = fixture.entry();
++    let task = tokio::spawn(async move { cache.discover(&entry).await });
++    wait_for_file(&fixture.root.join("pid")).await;
++    let probe = fixture.pid();
++    task.await.expect("join").expect_err("timeout");
++    probe.assert_dead().await;
++    fs::remove_file(fixture.root.join("pid")).expect("remove pid");
++    let entry = fixture.entry();
++    let task = tokio::spawn(async move { SchemaDiscovery::default().discover(&entry).await });
++    wait_for_file(&fixture.root.join("pid")).await;
++    let probe = fixture.pid();
++    task.abort();
++    assert!(task.await.expect_err("cancelled").is_cancelled());
++    probe.assert_dead().await;
++}
++
++#[tokio::test]
++async fn concurrent_discoveries_wait_and_share_one_probe() {
++    let fixture = Fixture::new(&format!("call:probe\nsleep:200\n{}", emit()));
++    let other = Fixture::new(&format!("sleep:200\n{}", emit()));
++    let cache = SchemaDiscovery::try_new(DiscoveryLimits {
++        concurrent_probes: 1,
++        ..DiscoveryLimits::default()
++    })
++    .expect("limits");
++    let (entry, other_entry) = (fixture.entry(), other.entry());
++    let results = tokio::join!(
++        cache.discover(&entry),
++        cache.discover(&entry),
++        cache.discover(&entry),
++        cache.discover(&other_entry),
++        cache.discover(&other_entry),
++    );
++    for result in [results.0, results.1, results.2, results.3, results.4] {
++        result.expect("capacity waits instead of refusing");
++    }
++    assert_eq!(fixture.calls(), "probe\n", "one probe per binary");
++}
++
++#[tokio::test]
++async fn cache_storage_is_bounded() {
++    let cache = SchemaDiscovery::try_new(DiscoveryLimits {
++        cached_binaries: 1,
++        ..DiscoveryLimits::default()
++    })
++    .expect("limits");
++    let first = Fixture::new(&format!("call:probe\n{}", emit()));
++    let second = Fixture::new(&emit());
++    cache.discover(&first.entry()).await.expect("first");
++    cache.discover(&second.entry()).await.expect("evicts first");
++    cache.discover(&first.entry()).await.expect("probes again");
++    assert_eq!(first.calls(), "probe\nprobe\n");
++}
++
++#[tokio::test]
++async fn descendants_of_a_probe_are_killed_with_it() {
++    for success in [false, true] {
++        let body = if success {
++            "spawn-detached:30000\nemit"
++        } else {
++            "spawn:30000\nsleep:30000"
++        };
++        let fixture = Fixture::new(body);
++        let cache = SchemaDiscovery::try_new(DiscoveryLimits {
++            timeout: Duration::from_secs(3),
++            ..DiscoveryLimits::default()
++        })
++        .expect("limits");
++        let entry = fixture.entry();
++        let task = tokio::spawn(async move { cache.discover(&entry).await });
++        wait_for_file(&fixture.root.join("pid")).await;
++        let child = fixture.pid();
++        assert!(child.is_alive());
++        fs::write(fixture.root.join("observed"), b"").expect("release parent");
++        let result = task.await.expect("join probe");
++        assert_eq!(result.is_ok(), success, "{result:?}");
++        child.assert_dead().await;
++    }
++}
++
++#[tokio::test]
++async fn sdk_output_round_trips_through_discovery() {
++    let fixture = Fixture::new(&emit());
++    let discovered = SchemaDiscovery::default()
++        .discover(&fixture.entry())
++        .await
++        .expect("discovery");
++    let mut bytes = Vec::new();
++    write_schema(&mut bytes, &schemas()).expect("SDK output");
++    assert_eq!(
++        serde_json::from_slice::<ProviderSchemas>(&bytes).expect("one object"),
++        schemas()
++    );
++    assert_eq!(discovered.schemas(), &schemas());
++}
+diff --git a/crates/sandbox-driver-protocol/tests/support/metadata_probe.rs b/crates/sandbox-driver-protocol/tests/support/metadata_probe.rs
+new file mode 100644
+index 0000000..b106b79
+--- /dev/null
++++ b/crates/sandbox-driver-protocol/tests/support/metadata_probe.rs
+@@ -0,0 +1,204 @@
++//! Tiny native Windows metadata probe fixture. `tests/metadata_windows.rs`
++//! compiles this file once with `rustc` into temporary storage; it is not a
++//! Cargo target and needs no crates outside the standard library.
++//!
++//! Behavior is read from `body.txt` beside the executable. The test appends
++//! that body to the compiled executable so distinct bodies have distinct
++//! bytes and therefore distinct discovery digests.
++//!
++//! Commands (one per line, `name:argument`):
++//! - `arg-check`: require exactly `--describe-schema`, else exit 8.
++//! - `clean-env`: require no inherited home/path/temp/secret variables and
++//!   immediate stdin EOF, else exit 9 or 11.
++//! - `call:<text>`: append a line to `calls`.
++//! - `emit` / `emit-v:<version>`: write one `ProviderSchemas` JSON object.
++//! - `echo:<text>` / `err:<text>`: write a line to stdout/stderr.
++//! - `exit:<code>`: exit with the given code.
++//! - `sleep:<ms>`: sleep for the given milliseconds.
++//! - `pid`: write `<pid> <creation-filetime>` for this process to `pid`.
++//! - `spawn:<ms>`: spawn a `--descendant` child that holds stdout and stderr
++//!   and sleeps `ms`, then write its `<pid> <creation-filetime>` to `pid`.
++//! - `flood-out:<bytes>` / `flood-err:<bytes>`: write that many bytes.
++
++#![allow(unsafe_code, reason = "Win32 creation time for the test fixture")]
++
++use std::io::{self, Read, Write};
++use std::path::PathBuf;
++use std::process;
++use std::time::Duration;
++
++const SCHEMAS: &str = r#"{"kind":"fixture","version":"1.0","config_schema":{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object"},"secrets":["PRIVATE_TOKEN"]}"#;
++
++#[link(name = "kernel32")]
++unsafe extern "system" {
++    fn GetCurrentProcess() -> isize;
++    fn GetProcessTimes(
++        handle: isize,
++        creation: *mut u64,
++        exit: *mut u64,
++        kernel: *mut u64,
++        user: *mut u64,
++    ) -> i32;
++}
++
++fn root() -> PathBuf {
++    PathBuf::from(
++        std::env::current_exe()
++            .expect("current exe")
++            .parent()
++            .expect("fixture directory"),
++    )
++}
++
++/// FILETIME ticks for this process, as the kernel reports it.
++fn creation_time() -> u64 {
++    let mut creation = 0_u64;
++    let mut exit = 0_u64;
++    let mut kernel = 0_u64;
++    let mut user = 0_u64;
++    // SAFETY: the pseudo-handle is valid and all four outputs are aligned.
++    let ok = unsafe {
++        GetProcessTimes(
++            GetCurrentProcess(),
++            &raw mut creation,
++            &raw mut exit,
++            &raw mut kernel,
++            &raw mut user,
++        )
++    };
++    assert_ne!(ok, 0, "GetProcessTimes");
++    creation
++}
++
++fn record(line: &str) {
++    use std::fs::OpenOptions;
++    let mut file = OpenOptions::new()
++        .create(true)
++        .append(true)
++        .open(root().join("calls"))
++        .expect("open calls");
++    writeln!(file, "{line}").expect("append calls");
++}
++
++fn flood(mut writer: impl Write, bytes: usize) {
++    let chunk = [b'x'; 64];
++    let mut left = bytes;
++    while left > 0 {
++        let take = left.min(chunk.len());
++        writer.write_all(&chunk[..take]).expect("flood output");
++        left -= take;
++    }
++    writer.flush().expect("flush flood");
++}
++
++fn publish_pid(text: String) -> io::Result<()> {
++    let pending = root().join("pid.pending");
++    std::fs::write(&pending, text)?;
++    std::fs::rename(pending, root().join("pid"))
++}
++
++fn main() {
++    let args: Vec<String> = std::env::args().collect();
++    if args.len() == 3 && args[1] == "--descendant" {
++        let ms: u64 = args[2].parse().expect("descendant duration");
++        std::fs::write(root().join("creation"), creation_time().to_string())
++            .expect("descendant creation time");
++        std::thread::sleep(Duration::from_millis(ms));
++        return;
++    }
++
++    let body = std::fs::read_to_string(root().join("body.txt")).expect("fixture body");
++    for line in body.lines() {
++        let (command, argument) = line.split_once(':').unwrap_or((line, ""));
++        match command {
++            "arg-check" => {
++                assert_eq!(
++                    args.len(),
++                    2,
++                    "probe received unexpected arguments: {args:?}"
++                );
++                if args[1] != "--describe-schema" {
++                    process::exit(8);
++                }
++            }
++            "clean-env" => {
++                for key in [
++                    "HOME",
++                    "USERPROFILE",
++                    "PRIVATE_TOKEN",
++                    "PATH",
++                    "TEMP",
++                    "TMP",
++                    "USER",
++                ] {
++                    if std::env::var_os(key).is_some() {
++                        process::exit(9);
++                    }
++                }
++                let mut byte = [0_u8; 1];
++                if io::stdin().read(&mut byte).expect("stdin") != 0 {
++                    process::exit(11);
++                }
++            }
++            "call" => record(argument),
++            "emit" => {
++                let mut out = io::stdout().lock();
++                writeln!(out, "{SCHEMAS}").expect("emit schemas");
++                out.flush().expect("flush schemas");
++            }
++            "emit-v" => {
++                let json = SCHEMAS.replace(
++                    "\"version\":\"1.0\"",
++                    &format!("\"version\":\"{argument}\""),
++                );
++                let mut out = io::stdout().lock();
++                writeln!(out, "{json}").expect("emit schemas");
++                out.flush().expect("flush schemas");
++            }
++            "echo" => writeln!(io::stdout(), "{argument}").expect("echo"),
++            "err" => writeln!(io::stderr(), "{argument}").expect("err"),
++            "exit" => process::exit(argument.parse().expect("exit code")),
++            "sleep" => std::thread::sleep(Duration::from_millis(
++                argument.parse().expect("sleep milliseconds"),
++            )),
++            "pid" => {
++                let text = format!("{} {}", process::id(), creation_time());
++                publish_pid(text).expect("write pid");
++            }
++            "spawn" | "spawn-detached" => {
++                let ms: u64 = argument.parse().expect("spawn milliseconds");
++                let mut cmd = std::process::Command::new(std::env::current_exe().expect("exe"));
++                if command == "spawn-detached" {
++                    cmd.stdout(process::Stdio::null())
++                        .stderr(process::Stdio::null());
++                }
++                let child = cmd
++                    .args(["--descendant", &ms.to_string()])
++                    .spawn()
++                    .expect("spawn descendant");
++                let pid = child.id();
++                let creation_path = root().join("creation");
++                for _ in 0..500 {
++                    if let Ok(text) = std::fs::read_to_string(&creation_path) {
++                        if let Ok(created) = text.trim().parse::<u64>() {
++                            publish_pid(format!("{pid} {created}")).expect("write descendant pid");
++                            break;
++                        }
++                    }
++                    std::thread::sleep(Duration::from_millis(10));
++                }
++                assert!(
++                    root().join("pid").exists(),
++                    "descendant reported its creation time"
++                );
++                while !root().join("observed").exists() {
++                    std::thread::sleep(Duration::from_millis(5));
++                }
++            }
++            "flood-out" => flood(io::stdout().lock(), argument.parse().expect("bytes")),
++            "flood-err" => flood(io::stderr().lock(), argument.parse().expect("bytes")),
++            "" => {}
++            other => panic!("unknown fixture command {other:?}"),
++        }
++    }
++}
+-- 
+2.56.1.windows.2
+

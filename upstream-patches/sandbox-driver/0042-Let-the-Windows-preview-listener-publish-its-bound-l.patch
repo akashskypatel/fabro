@@ -1,0 +1,91 @@
+From e65acdd1abde5078ee2b157ea09b20cb05e83457 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Wed, 30 Dec 2026 06:11:35 -0800
+Subject: [PATCH] Let the Windows preview listener publish its bound loopback
+ port
+
+---
+ .../sandbox-driver-conformance/src/facets.rs  | 43 ++++++++++++++++---
+ 1 file changed, 37 insertions(+), 6 deletions(-)
+
+diff --git a/crates/sandbox-driver-conformance/src/facets.rs b/crates/sandbox-driver-conformance/src/facets.rs
+index 208da17..067ba11 100644
+--- a/crates/sandbox-driver-conformance/src/facets.rs
++++ b/crates/sandbox-driver-conformance/src/facets.rs
+@@ -62,13 +62,17 @@ pub(super) async fn preview_url_reaches_a_listening_port(ctx: &Conformance) -> C
+                 return skip("the sandbox has neither perl nor nc to listen with");
+             }
+         }
+-        let port = scratch_port();
++        // On Windows the test range overlaps reserved and ephemeral ports.
++        // Keep the socket bound while handing its assigned port to the client.
++        let port = if ctx.specs.windows_commands { 0 } else { scratch_port() };
+         let body = "preview-ok";
+         let listener = ctx.specs.command(
+             ExecSpec::bash(one_request_server(port, body)),
+             &format!(
+-                r"$listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, {port})
++                r"$ErrorActionPreference = 'Stop'
++$listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, {port})
+ $listener.Start()
++[Console]::WriteLine($listener.LocalEndpoint.Port)
+ try {{
+     $client = $listener.AcceptTcpClient()
+     $stream = $client.GetStream()
+@@ -85,6 +89,8 @@ try {{
+         let server_sandbox = Arc::clone(&sandbox);
+         let kill = CancellationToken::new();
+         let server_kill = kill.clone();
++        let output = RecordedOutput::new();
++        let sink = ctx.specs.windows_commands.then(|| output.sink(Duration::ZERO));
+         let server = tokio::spawn(async move {
+             server_sandbox
+                 .exec()
+@@ -92,15 +98,40 @@ try {{
+                     &listener.timeout(Duration::from_secs(120)),
+                     ExecControls {
+                         kill: Some(server_kill),
++                        sink,
+                         ..ExecControls::buffered()
+                     },
+                 )
+                 .await
+         });
+-        let url = preview
+-            .preview_url(port)
+-            .await
+-            .map_err(|error| format!("preview_url failed: {error}"))?;
++        let port = if ctx.specs.windows_commands {
++            let deadline = Instant::now() + Duration::from_secs(30);
++            loop {
++                let bytes = output.stdout();
++                if bytes.ends_with(b"\n")
++                    && let Ok(number) = String::from_utf8_lossy(&bytes).trim().parse::<u16>()
++                    && number != 0
++                {
++                    break number;
++                }
++                if server.is_finished() || Instant::now() >= deadline {
++                    kill.cancel();
++                    let _ = server.await;
++                    return fail(format!("preview listener did not publish a port: {}", output.text()));
++                }
++                time::sleep(Duration::from_millis(20)).await;
++            }
++        } else {
++            port
++        };
++        let url = match preview.preview_url(port).await {
++            Ok(url) => url,
++            Err(error) => {
++                kill.cancel();
++                let _ = server.await;
++                return fail(format!("preview_url failed: {error}"));
++            }
++        };
+         let Some(address) = url
+             .url
+             .strip_prefix("http://")
+-- 
+2.56.1.windows.2
+

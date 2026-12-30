@@ -1,0 +1,404 @@
+From eaa24a29f79f7a752a0317de7ae880215c613dbf Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Wed, 30 Dec 2026 05:54:26 -0800
+Subject: [PATCH 40/41] Verify Windows plugin replacement and workload cleanup
+ through process handles
+
+---
+ .../tests/supervisor.rs                       | 341 +++++++++++++++++-
+ 1 file changed, 331 insertions(+), 10 deletions(-)
+
+diff --git a/crates/sandbox-driver-protocol/tests/supervisor.rs b/crates/sandbox-driver-protocol/tests/supervisor.rs
+index 30602c9..2508612 100644
+--- a/crates/sandbox-driver-protocol/tests/supervisor.rs
++++ b/crates/sandbox-driver-protocol/tests/supervisor.rs
+@@ -1,16 +1,21 @@
+ //! Spawned plugin replacement never replays an operation or rebinds a handle.
+ use std::path::PathBuf;
+ use std::sync::Arc;
++#[cfg(not(windows))]
+ use std::sync::atomic::{AtomicU32, Ordering};
+ use std::time::Duration;
+-use std::{env, process};
++use std::env;
++#[cfg(not(windows))]
++use std::process;
+ 
+ use sandbox_driver::{
+     Error, ExecControls, ExecSpec, HealthStatus, ProviderKind, SandboxProvider, SandboxSource,
+     SandboxSpec,
+ };
+ use sandbox_driver_protocol::{PluginConfig, PluginSupervisor};
++#[cfg(not(windows))]
+ use tokio::process::Command;
++#[cfg(not(windows))]
+ use tokio::sync::Notify;
+ use tokio::task::JoinSet;
+ use tokio::{fs, time};
+@@ -49,6 +54,161 @@ fn provider_binary(name: &str) -> PathBuf {
+     binary
+ }
+ 
++#[cfg(windows)]
++mod native {
++    //! Verified Win32 process handles for test-owned children. Nothing here
++    //! addresses a process by executable name or an unchecked PID.
++
++    #![allow(unsafe_code, reason = "Win32 process handle verification in tests")]
++
++    use std::io;
++    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
++    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
++
++    use windows_sys::Win32::Foundation::{FILETIME, WAIT_OBJECT_0, WAIT_TIMEOUT};
++    use windows_sys::Win32::System::Threading::{
++        GetProcessId, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
++        PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
++    };
++
++    const ACCESS: u32 = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE;
++
++    /// FILETIME ticks (100ns since 1601-01-01 UTC) at the call.
++    pub(super) fn filetime_now() -> u64 {
++        let secs = SystemTime::now()
++            .duration_since(UNIX_EPOCH)
++            .expect("system clock after the Unix epoch")
++            .as_secs();
++        (secs + 11_644_473_600) * 10_000_000
++    }
++
++    fn creation_time(handle: &OwnedHandle) -> io::Result<u64> {
++        let mut creation = FILETIME::default();
++        let mut exit = FILETIME::default();
++        let mut kernel = FILETIME::default();
++        let mut user = FILETIME::default();
++        // SAFETY: the handle is owned and all four output structs are valid.
++        if unsafe {
++            GetProcessTimes(
++                handle.as_raw_handle(),
++                &raw mut creation,
++                &raw mut exit,
++                &raw mut kernel,
++                &raw mut user,
++            )
++        } == 0
++        {
++            return Err(io::Error::last_os_error());
++        }
++        Ok(u64::from(creation.dwLowDateTime) | (u64::from(creation.dwHighDateTime) << 32))
++    }
++
++    /// Opens a child by PID and binds the returned handle to the observed
++    /// process identity: the PID matches and the creation time either equals
++    /// the fixture's report or is no older than `not_before`, ruling out PID
++    /// reuse between the report and `OpenProcess`.
++    pub(super) fn verified_process(
++        pid: u32,
++        expected_creation: Option<u64>,
++        not_before: u64,
++    ) -> io::Result<OwnedHandle> {
++        // SAFETY: the desired access is limited to query, wait and terminate
++        // on a child spawned by this test.
++        let raw = unsafe { OpenProcess(ACCESS, 0, pid) };
++        if raw.is_null() {
++            return Err(io::Error::last_os_error());
++        }
++        // SAFETY: OpenProcess returned one owned handle on success.
++        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
++        // SAFETY: the owned handle is valid.
++        if unsafe { GetProcessId(handle.as_raw_handle()) } != pid {
++            return Err(io::Error::other("opened process id does not match"));
++        }
++        let created = creation_time(&handle)?;
++        match expected_creation {
++            Some(expected) if created != expected => {
++                return Err(io::Error::other("process creation time does not match"));
++            }
++            None if created < not_before => {
++                return Err(io::Error::other("process predates the test child"));
++            }
++            _ => {}
++        }
++        Ok(handle)
++    }
++
++    pub(super) fn terminate(handle: &OwnedHandle) -> io::Result<()> {
++        // SAFETY: the handle was opened and verified for this test child.
++        if unsafe { TerminateProcess(handle.as_raw_handle(), 1) } == 0 {
++            return Err(io::Error::last_os_error());
++        }
++        Ok(())
++    }
++
++    pub(super) fn is_alive(handle: &OwnedHandle) -> bool {
++        // SAFETY: the handle was opened and verified for this test child.
++        match unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } {
++            WAIT_TIMEOUT => true,
++            WAIT_OBJECT_0 => false,
++            result => panic!("unexpected process wait result {result:#x}"),
++        }
++    }
++
++    pub(super) async fn wait_dead(handle: &OwnedHandle, timeout: Duration) -> bool {
++        let started = Instant::now();
++        while is_alive(handle) {
++            if started.elapsed() >= timeout {
++                return false;
++            }
++            tokio::time::sleep(Duration::from_millis(10)).await;
++        }
++        true
++    }
++}
++
++#[cfg(windows)]
++fn workload_spec(marker: &std::path::Path) -> ExecSpec {
++    let marker = marker.display().to_string().replace('\'', "''");
++    let script = format!(
++        "$ErrorActionPreference = 'Stop'\n\
++         $p = [Diagnostics.Process]::GetCurrentProcess()\n\
++         [IO.File]::WriteAllText('{marker}', ('{{0}} {{1}}' -f $p.Id, $p.StartTime.ToFileTimeUtc()))\n\
++         Start-Sleep -Seconds 300"
++    );
++    let program = PathBuf::from(env::var_os("SystemRoot").expect("Windows SystemRoot"))
++        .join("System32")
++        .join("WindowsPowerShell")
++        .join("v1.0")
++        .join("powershell.exe");
++    ExecSpec::new(program.to_string_lossy().into_owned()).args([
++        "-NoLogo",
++        "-NoProfile",
++        "-NonInteractive",
++        "-Command",
++        &script,
++    ])
++}
++
++#[cfg(windows)]
++async fn wait_for_workload(marker: &std::path::Path) -> (u32, u64) {
++    time::timeout(Duration::from_secs(15), async {
++        loop {
++            if let Ok(text) = fs::read_to_string(marker).await {
++                let mut parts = text.split_whitespace();
++                if let (Some(pid), Some(created)) = (parts.next(), parts.next()) {
++                    if let (Ok(pid), Ok(created)) = (pid.parse(), created.parse()) {
++                        return (pid, created);
++                    }
++                }
++            }
++            time::sleep(Duration::from_millis(10)).await;
++        }
++    })
++    .await
++    .expect("workload started")
++}
++
++#[cfg(not(windows))]
+ #[tokio::test]
+ async fn dead_plugin_fails_old_work_and_concurrent_requests_share_one_replacement() {
+     let supervisor = Arc::new(
+@@ -190,10 +350,130 @@ async fn dead_plugin_fails_old_work_and_concurrent_requests_share_one_replacemen
+         .expect("remove test workspace");
+ }
+ 
++/// Windows counterpart: kills only the owned plugin through a verified
++/// process handle, and observes the workload through its own verified handle.
++/// Unlike Unix, Windows host jobs terminate descendants when their owning
++/// provider process dies, so the workload is expected to exit with the plugin.
++#[cfg(windows)]
++#[tokio::test]
++async fn dead_plugin_fails_old_work_and_concurrent_requests_share_one_replacement() {
++    let baseline = native::filetime_now().saturating_sub(10_000_000);
++    let supervisor = Arc::new(
++        PluginSupervisor::launch(
++            "sandbox-driver",
++            PluginConfig::new(ProviderKind::try_new("host").expect("kind"))
++                .path(provider_binary("sandbox-driver-host"))
++                .dev(true)
++                .inherit_env_var("PATH")
++                .inherit_env_var("TEMP")
++                .inherit_env_var("TMP")
++                .inherit_env_var("SystemRoot"),
++        )
++        .await
++        .expect("first plugin launches"),
++    );
++    assert_eq!(supervisor.kind().as_str(), "host");
++    assert!(supervisor.capabilities().git.supported);
++    let first = supervisor.current().await.expect("first plugin");
++    assert_eq!(first.number(), 1);
++    assert!(
++        !first.verified(),
++        "dev mode launched an unpinned executable"
++    );
++    assert_eq!(first.health().status, HealthStatus::Ok);
++    let sandbox = first
++        .provider()
++        .create(&SandboxSpec::new(SandboxSource::HostDirectory), None)
++        .await
++        .expect("sandbox");
++    let directory = sandbox.working_directory().to_owned();
++    let marker = PathBuf::from(&directory).join("workload.txt");
++    let spec = workload_spec(&marker);
++    let handle = Arc::clone(&sandbox);
++    let task = tokio::spawn(async move {
++        handle
++            .exec()
++            .run_streaming(&spec, ExecControls::default())
++            .await
++    });
++    let (workload_pid, workload_created) = wait_for_workload(&marker).await;
++    let workload = native::verified_process(workload_pid, Some(workload_created), baseline)
++        .expect("verified workload handle");
++    let pid = first.provider().process_id().expect("child pid");
++    let plugin = native::verified_process(pid, None, baseline).expect("verified plugin handle");
++    native::terminate(&plugin).expect("terminate owned plugin");
++    assert!(
++        native::wait_dead(&plugin, Duration::from_secs(5)).await,
++        "plugin exited"
++    );
++    let error = time::timeout(Duration::from_secs(5), task)
++        .await
++        .expect("failed work returns")
++        .expect("join")
++        .expect_err("no replay");
++    assert!(matches!(error, Error::Transport(_)));
++    assert!(
++        native::wait_dead(&workload, Duration::from_secs(5)).await,
++        "the job terminated the contained workload with the plugin"
++    );
++    drop(workload);
++    let mut callers = JoinSet::new();
++    for _ in 0..16 {
++        let owner = Arc::clone(&supervisor);
++        callers.spawn(async move { owner.current().await.expect("replacement") });
++    }
++    let replacement = supervisor.current().await.expect("replacement");
++    while let Some(result) = callers.join_next().await {
++        assert!(Arc::ptr_eq(&replacement, &result.expect("caller")));
++    }
++    assert_eq!(
++        replacement.number(),
++        2,
++        "the replacement is the next generation"
++    );
++    assert!(first.is_closed());
++    assert_ne!(replacement.provider().process_id(), Some(pid));
++    assert!(
++        sandbox.describe().await.is_err(),
++        "old handles remain invalid"
++    );
++    replacement
++        .provider()
++        .health()
++        .await
++        .expect("new work succeeds");
++    // The supervisor is the provider: trait calls reach the live generation.
++    let provider: &dyn SandboxProvider = supervisor.as_ref();
++    provider
++        .health()
++        .await
++        .expect("the supervisor serves the provider trait");
++    let listed = provider
++        .list(&sandbox_driver::SandboxFilter::default())
++        .await
++        .expect("list through the supervisor");
++    assert!(
++        listed.iter().all(|status| status.id != *sandbox.id()),
++        "a replacement generation starts without the dead one's registry"
++    );
++    supervisor.shutdown().await.expect("shutdown");
++    // A shutdown ends the generation; the next call launches a numbered
++    // successor rather than reviving it.
++    let after_shutdown = supervisor.current().await.expect("relaunch after shutdown");
++    assert_eq!(after_shutdown.number(), 3);
++    supervisor.shutdown().await.expect("shutdown");
++    // Abrupt plugin death does not prove provider cleanup. The test owns its
++    // local workspace and removes it explicitly after observing that failure.
++    fs::remove_dir_all(directory)
++        .await
++        .expect("remove test workspace");
++}
++
+ /// A generation serves only after its backend answered the health probe:
+ /// the Docker plugin starts without reaching its daemon, so pointing it
+ /// at a socket path that exists but has no daemon behind it ends the
+ /// launch with the probe's report and leaves no plugin process behind.
++#[cfg(not(windows))]
+ #[tokio::test]
+ async fn an_unreachable_backend_ends_the_launch_with_the_health_report() {
+     let directory = env::temp_dir().join(format!("sd-supervisor-{}", process::id()));
+@@ -227,20 +507,61 @@ async fn an_unreachable_backend_ends_the_launch_with_the_health_report() {
+     );
+ }
+ 
+-/// The supervisor answers to the kind it was configured under, whatever the
+-/// executable declares for itself: a host that aliases a plugin keeps one
+-/// name for it in records and errors.
++/// Windows counterpart: an explicit nonexistent named pipe is refused by the
++/// health probe without touching any local default daemon.
++#[cfg(windows)]
+ #[tokio::test]
+-async fn the_supervisor_keeps_the_configured_kind() {
+-    let supervisor = PluginSupervisor::launch(
++async fn an_unreachable_backend_ends_the_launch_with_the_health_report() {
++    let pipe = format!(
++        r"npipe:////./pipe/sd-unreachable-{:016x}",
++        rand::random::<u64>()
++    );
++    let Err(error) = PluginSupervisor::launch(
+         "sandbox-driver",
+-        PluginConfig::new(ProviderKind::try_new("host-alias").expect("kind"))
+-            .path(provider_binary("sandbox-driver-host"))
++        PluginConfig::new(ProviderKind::try_new("docker").expect("kind"))
++            .path(provider_binary("sandbox-driver-docker"))
+             .dev(true)
+-            .inherit_env_var("PATH"),
++            .inherit_env_var("PATH")
++            .inherit_env_var("TEMP")
++            .inherit_env_var("TMP")
++            .inherit_env_var("SystemRoot")
++            .env_var("DOCKER_HOST", pipe),
+     )
+     .await
+-    .expect("an aliased plugin launches");
++    else {
++        panic!("an unreachable daemon is refused at launch");
++    };
++    assert!(
++        matches!(&error, Error::Provider(provider) if provider.code.as_deref() == Some("unreachable")),
++        "{error}"
++    );
++    assert!(
++        error
++            .to_string()
++            .contains("pinging the docker daemon failed"),
++        "the probe's detail is the error: {error}"
++    );
++}
++
++/// The supervisor answers to the kind it was configured under, whatever the
++/// executable declares for itself: a host that aliases a plugin keeps one
++/// name for it in records and errors.
++#[tokio::test]
++async fn the_supervisor_keeps_the_configured_kind() {
++    let mut config = PluginConfig::new(ProviderKind::try_new("host-alias").expect("kind"))
++        .path(provider_binary("sandbox-driver-host"))
++        .dev(true)
++        .inherit_env_var("PATH");
++    #[cfg(windows)]
++    {
++        config = config
++            .inherit_env_var("TEMP")
++            .inherit_env_var("TMP")
++            .inherit_env_var("SystemRoot");
++    }
++    let supervisor = PluginSupervisor::launch("sandbox-driver", config)
++        .await
++        .expect("an aliased plugin launches");
+     assert_eq!(supervisor.kind().as_str(), "host-alias");
+     let generation = supervisor.current().await.expect("current generation");
+     assert_eq!(generation.provider().kind().as_str(), "host");
+-- 
+2.56.1.windows.2
+
