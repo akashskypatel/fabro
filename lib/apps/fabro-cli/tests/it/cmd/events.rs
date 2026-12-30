@@ -320,12 +320,12 @@ fn events_preserve_each_valid_startup_interleaving() {
 }
 
 #[test]
-#[ignore = "pre-existing flake: events --follow hangs against detached dry-run on this branch and on origin/main; tracked separately"]
 fn events_follow_detached_run_streams_until_completion() {
     let context = test_context!();
     let run = setup_detached_dry_run(&context);
     let mut cmd = context.command();
-    cmd.args(["events", "--follow", &run.run_id]);
+    cmd.args(["events", "--follow", &run.run_id])
+        .timeout(std::time::Duration::from_secs(60));
     let output = cmd.output().expect("command should execute");
     assert!(
         output.status.success(),
@@ -336,12 +336,21 @@ fn events_follow_detached_run_streams_until_completion() {
 
     let events = parse_ndjson(&output.stdout);
     assert_events_belong_to_run(&events, &run.run_id);
+    let recorded: Vec<Value> = run_stream_items(&run.run_dir)
+        .into_iter()
+        .map(|item| serde_json::to_value(item).expect("stream item serializes"))
+        .collect();
+    assert_eq!(
+        events, recorded,
+        "events --follow must stream every recorded item once, in order"
+    );
     assert_event_sequence_contains(&events, &[
         "run.created",
-        "run.running",
-        "stage.started",
-        "stage.completed",
-        "run.completed",
-        "sandbox.stop.completed",
+        "run.lifecycle",
+        "run.started",
+        "step.started",
+        "step.finished",
+        "run.finished",
+        "run.lifecycle",
     ]);
 }
