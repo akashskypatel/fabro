@@ -1833,10 +1833,29 @@ mod tests {
             exec_error: Some("unexpected command".into()),
             ..MockSandbox::default()
         };
-        sandbox.respond_with(|command| {
-            let stdout = if command.contains(" show -s --format=") {
+        sandbox.driver().scripted_exec().respond_with(|spec| {
+            #[cfg(windows)]
+            let (show, diff) = (
+                spec.program == "git" && spec.args.ends_with(&[
+                    "show".into(), "-s".into(), "--format=%H %cI".into(),
+                    "--end-of-options".into(), "HEAD".into(),
+                ]),
+                spec.program == "git" && spec.args.ends_with(&[
+                    "diff".into(), "--no-ext-diff".into(), "--no-color".into(),
+                    "--find-renames=50%".into(), "HEAD".into(),
+                ]),
+            );
+            #[cfg(not(windows))]
+            let (show, diff) = {
+                let command = spec.args.last()?;
+                (
+                    command.contains(" show -s --format="),
+                    command.contains("'diff'") && command.contains("'--find-renames=50%'"),
+                )
+            };
+            let stdout = if show {
                 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb 2026-05-09T17:12:40Z\n".to_string()
-            } else if command.contains("'diff'") && command.contains("'--find-renames=50%'") {
+            } else if diff {
                 "\
 diff --git a/src/live.rs b/src/live.rs
 --- a/src/live.rs
@@ -1868,6 +1887,9 @@ diff --git a/src/live.rs b/src/live.rs
         let commands = sandbox.driver().scripted_exec().commands();
         assert_eq!(commands.len(), 2);
         assert!(commands[0].contains(" show -s --format="));
+        #[cfg(windows)]
+        assert!(commands[1].contains(" diff --no-ext-diff --no-color --find-renames=50% HEAD"));
+        #[cfg(not(windows))]
         assert!(
             commands[1].contains("'diff'")
                 && commands[1].contains("'--find-renames=50%'")

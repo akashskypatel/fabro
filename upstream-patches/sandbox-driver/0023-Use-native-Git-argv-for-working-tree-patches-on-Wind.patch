@@ -1,0 +1,28 @@
+From b5d2a2913cf8b2b0b8acfeac76d8e45628f3226b Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Tue, 29 Dec 2026 22:20:08 -0800
+Subject: [PATCH] Use native Git argv for working tree patches on Windows
+
+---
+ crates/sandbox-driver/src/derived/git/mod.rs | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/crates/sandbox-driver/src/derived/git/mod.rs b/crates/sandbox-driver/src/derived/git/mod.rs
+index 3e1a16c..ea50063 100644
+--- a/crates/sandbox-driver/src/derived/git/mod.rs
++++ b/crates/sandbox-driver/src/derived/git/mod.rs
+@@ -313,6 +313,11 @@ impl Git for DerivedGit<'_> {
+             .args(rename_flag(options))
+             .arg(options.range.spec(None))
+             .timeout(options.timeout.unwrap_or(GIT_TIMEOUT));
++        #[cfg(windows)]
++        let result = self
++            .run_spec(diff.label, git_read_spec(&diff, repo_path))
++            .await?;
++        #[cfg(not(windows))]
+         let result = self.run(Some(repo_path), diff).await?;
+         Ok(result.stdout_lossy())
+     }
+-- 
+2.56.1.windows.2
+

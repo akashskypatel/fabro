@@ -198,6 +198,10 @@ impl Visit for EventCapture {
     }
 }
 
+// These cases hit the same tracing callsite. Registering it concurrently on
+// a thread without the capture subscriber can drop the event under test.
+static FINISH_FAILURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct CaptureLayer {
     lines: Arc<StdMutex<Vec<String>>>,
 }
@@ -2111,6 +2115,7 @@ async fn install_server_rejects_wildcard_canonical_urls() {
 
 #[tokio::test]
 async fn install_finish_failure_restores_settings_and_vault_but_leaves_env_keys() {
+    let _finish = FINISH_FAILURE.lock().await;
     let temp_dir = tempfile::tempdir().unwrap();
     let home_root = tempfile::tempdir().unwrap();
     let config_path = temp_dir.path().join("settings.toml");
@@ -2208,6 +2213,7 @@ async fn install_finish_failure_restores_settings_and_vault_but_leaves_env_keys(
 
 #[tokio::test(flavor = "current_thread")]
 async fn install_finish_failure_with_manual_credentials_does_not_leak_values() {
+    let _finish = FINISH_FAILURE.lock().await;
     let temp_dir = tempfile::tempdir().unwrap();
     let config_path = temp_dir.path().join("settings.toml");
     std::fs::write(&config_path, "_version = 1\n[project]\nname = \"keep\"\n").unwrap();
@@ -2278,6 +2284,7 @@ async fn install_finish_failure_with_manual_credentials_does_not_leak_values() {
 
 #[tokio::test]
 async fn install_finish_failure_reports_only_env_keys_actually_removed() {
+    let _finish = FINISH_FAILURE.lock().await;
     let temp_dir = tempfile::tempdir().unwrap();
     let config_path = temp_dir.path().join("settings.toml");
     std::fs::write(&config_path, "_version = 1\n[project]\nname = \"keep\"\n").unwrap();
@@ -2348,6 +2355,7 @@ async fn install_finish_failure_reports_only_env_keys_actually_removed() {
 
 #[tokio::test]
 async fn install_finish_failure_does_not_create_dev_token_files() {
+    let _finish = FINISH_FAILURE.lock().await;
     let temp_dir = tempfile::tempdir().unwrap();
     let home_root = tempfile::tempdir().unwrap();
     let home = Home::new(home_root.path().join(".fabro"));
