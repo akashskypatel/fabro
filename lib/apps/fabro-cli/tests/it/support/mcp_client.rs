@@ -34,14 +34,23 @@ fn responses<R: tokio::io::AsyncRead + Unpin>(
     use tokio_util::codec::FramedRead;
 
     FramedRead::new(reader, JsonRpcMessageCodec::new())
-        .map(|frame| frame.expect("invalid response from test MCP server"))
+        .scan((), |_, frame| {
+            let response = match frame {
+                Ok(message) => Some(message),
+                Err(error) => {
+                    tracing::error!(%error, "test MCP response stream failed");
+                    None
+                }
+            };
+            futures::future::ready(response)
+        })
 }
 use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio::time;
 
 enum State {
-    Connecting(Option<PendingTransport>),
+    Connecting(PendingTransport),
     Ready(Arc<RunningService<RoleClient, ClientInfo>>),
     Closed,
 }
@@ -71,7 +80,7 @@ impl McpStdioTestClient {
         cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::inherit())
             .kill_on_drop(true);
         if config.clear_env {
             cmd.env_clear();
@@ -85,7 +94,7 @@ impl McpStdioTestClient {
         #[cfg(unix)]
         cmd.process_group(0);
         #[cfg(windows)]
-        let mut child = cmd.stderr(Stdio::inherit()).spawn()
+        let mut child = cmd.spawn()
             .with_context(|| format!("failed to spawn MCP server '{}'", config.name))?;
         #[cfg(windows)]
         let transport = (
@@ -99,21 +108,19 @@ impl McpStdioTestClient {
             #[cfg(windows)]
             child,
             server_name: config.name.clone(),
-            state:       Mutex::new(State::Connecting(Some(transport))),
+            state:       Mutex::new(State::Connecting(transport)),
         })
     }
 
     /// Performs the MCP handshake within `timeout`.
     pub(crate) async fn initialize(&self, timeout: Duration) -> Result<()> {
-        let transport = {
-            let mut guard = self.state.lock().await;
-            match &mut *guard {
-                State::Connecting(transport) => transport
-                    .take()
-                    .ok_or_else(|| anyhow!("client already initializing"))?,
-                State::Ready(_) => return Err(anyhow!("client already initialized")),
-                State::Closed => return Err(anyhow!("MCP client is shut down")),
-            }
+        // A failed or cancelled handshake consumes the transport permanently.
+        let mut state = self.state.lock().await;
+        if matches!(*state, State::Ready(_)) {
+            return Err(anyhow!("client already initialized"));
+        }
+        let State::Connecting(transport) = std::mem::replace(&mut *state, State::Closed) else {
+            return Err(anyhow!("MCP client is shut down"));
         };
         #[cfg(windows)]
         let transport = {
@@ -150,7 +157,7 @@ impl McpStdioTestClient {
                 "MCP server initialized"
             );
         }
-        *self.state.lock().await = State::Ready(Arc::new(service));
+        *state = State::Ready(Arc::new(service));
         Ok(())
     }
 
@@ -159,7 +166,10 @@ impl McpStdioTestClient {
         let service = self.service().await?;
         let tools = time::timeout(Duration::from_secs(30), service.list_all_tools())
             .await
-            .with_context(|| format!("timed out listing tools on MCP server '{}'", self.server_name))?
+            .map_err(|_| {
+                service.cancellation_token().cancel();
+                anyhow!("timed out listing tools on MCP server '{}'", self.server_name)
+            })?
             .map_err(|error| {
                 anyhow!(
                     "failed to list tools from MCP server '{}': {error}",
@@ -199,6 +209,7 @@ impl McpStdioTestClient {
         time::timeout(timeout, service.call_tool(params))
             .await
             .map_err(|_| {
+                service.cancellation_token().cancel();
                 anyhow!(
                     "timed out calling tool '{name}' on MCP server '{}' after {timeout:?}",
                     self.server_name
@@ -224,7 +235,8 @@ impl McpStdioTestClient {
                     service
                         .close_with_timeout(Duration::from_secs(2))
                         .await
-                        .context("failed to shut down MCP client")?;
+                        .context("failed to shut down MCP client")?
+                        .context("timed out shutting down MCP client")?;
                 }
                 Err(service) => service.cancellation_token().cancel(),
             }

@@ -99,7 +99,7 @@ pub fn shell_to_powershell(script: &str) -> String {
             let gate = escape_literal(caps[1].trim());
             let placeholder = format!("__FABRO_GATE_WAIT_{}__", placeholders.len());
             placeholders.push(format!(
-                "while (-not (Test-Path -LiteralPath '{gate}')) {{ Start-Sleep -Milliseconds 50 }}"
+                "$announce = $true; while (-not (Test-Path -LiteralPath '{gate}')) {{ if ($announce) {{ [IO.File]::WriteAllText('{gate}.ready', [string]$PID); $announce = $false }}; Start-Sleep -Milliseconds 50 }}"
             ));
             placeholder
         })

@@ -775,34 +775,14 @@ pub(super) fn gate_is_polled(gate: &Path) -> bool {
     output.status.success()
 }
 
-/// Native Windows counterpart to `pgrep -f <gate>`: PowerShell command stages
-/// launch with `-EncodedCommand` (UTF-16LE Base64), so decode the live command
-/// lines before looking for the gate path in the stage's script.
+/// PowerShell reports its PID from inside the polling loop. A marker
+/// left by a crashed worker does not count as a live replacement stage.
 #[cfg(windows)]
 pub(super) fn gate_is_polled(gate: &Path) -> bool {
-    let needle = gate.to_string_lossy();
-    let normalized = needle.replace('\\', "/");
-    cim_processes().iter().any(|(_, _, command_line)| {
-        command_line.contains(needle.as_ref())
-            || command_line.contains(&normalized)
-            || encoded_command_script(command_line)
-                .is_some_and(|script| script.contains(needle.as_ref()) || script.contains(&normalized))
-    })
-}
-
-#[cfg(windows)]
-fn encoded_command_script(command_line: &str) -> Option<String> {
-    use base64::Engine as _;
-    let (_, tail) = command_line.split_once("-EncodedCommand")?;
-    let encoded = tail.split_whitespace().next()?;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .ok()?;
-    let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-        .collect();
-    Some(String::from_utf16_lossy(&units))
+    std::fs::read_to_string(gate.with_added_extension("ready"))
+        .ok()
+        .and_then(|text| text.parse::<u32>().ok())
+        .is_some_and(fabro_proc::process_running)
 }
 
 pub(super) fn wait_until_gate_is_polled(gate: &Path) {
@@ -1580,30 +1560,15 @@ pub(super) fn crash(server: &mut RunningServer, worker: u32, gate: Option<&Path>
             fabro_proc::sigkill_process_group(pid);
         }
     }
-    #[cfg(windows)]
-    {
-        let gate_text = gate.to_string_lossy().to_string();
-        let gate_norm = gate_text.replace('\\', "/");
-        let survivors: Vec<u32> = cim_processes()
-            .into_iter()
-            .filter(|(_, _, command_line)| {
-                command_line.contains(&gate_text)
-                    || command_line.contains(&gate_norm)
-                    || encoded_command_script(command_line).is_some_and(|script| {
-                        script.contains(&gate_text) || script.contains(&gate_norm)
-                    })
-            })
-            .map(|(pid, _, _)| pid)
-            .collect();
-        for pid in survivors {
-            fabro_proc::sigkill_process_group(pid);
-        }
-    }
+    // On Windows the worker's job must terminate its descendants.
+    // Wait for that guarantee instead of killing processes by command line.
     let deadline = Instant::now() + Duration::from_secs(10);
     while gate_is_polled(gate) {
         assert!(Instant::now() < deadline, "the stage did not die");
         std::thread::sleep(POLL);
     }
+    #[cfg(windows)]
+    std::fs::remove_file(gate.with_added_extension("ready")).expect("clear the previous stage PID");
 }
 
 /// Wait for the run to succeed after a restart, with the server's stderr

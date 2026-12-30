@@ -10,7 +10,7 @@ mod tests {
             shell_to_powershell(
                 r#"while [ ! -f D:/tmp/x/one.gate ]; do sleep 0.05; done; echo released"#
             ),
-            "while (-not (Test-Path -LiteralPath 'D:/tmp/x/one.gate')) { Start-Sleep -Milliseconds 50 }; Write-Output 'released'"
+            "$announce = $true; while (-not (Test-Path -LiteralPath 'D:/tmp/x/one.gate')) { if ($announce) { [IO.File]::WriteAllText('D:/tmp/x/one.gate.ready', [string]$PID); $announce = $false }; Start-Sleep -Milliseconds 50 }; Write-Output 'released'"
         );
     }
 
@@ -20,7 +20,7 @@ mod tests {
             shell_to_powershell(
                 r"echo run >> two.log; while [ ! -f D:/tmp/x/two.gate ]; do sleep 0.05; done; echo two > two.txt"
             ),
-            "[IO.File]::AppendAllText('two.log', ('run' + [char]10)); while (-not (Test-Path -LiteralPath 'D:/tmp/x/two.gate')) { Start-Sleep -Milliseconds 50 }; [IO.File]::WriteAllText('two.txt', ('two' + [char]10))"
+            "[IO.File]::AppendAllText('two.log', ('run' + [char]10)); $announce = $true; while (-not (Test-Path -LiteralPath 'D:/tmp/x/two.gate')) { if ($announce) { [IO.File]::WriteAllText('D:/tmp/x/two.gate.ready', [string]$PID); $announce = $false }; Start-Sleep -Milliseconds 50 }; [IO.File]::WriteAllText('two.txt', ('two' + [char]10))"
         );
     }
 
