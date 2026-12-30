@@ -1,7 +1,7 @@
 import { test, expect } from "bun:test";
 import { existsSync } from "node:fs";
 import { lstat, readFile, readdir, readlink } from "node:fs/promises";
-import { basename, join, relative, sep } from "node:path";
+import { basename, dirname, join, relative, sep } from "node:path";
 
 import {
   BUILD_ID_FILE_NAME,
@@ -48,7 +48,7 @@ test("production builds publish a stable asset set and prune the previous build"
   const distPath = join(root, "dist");
   const firstTarget = await readlink(distPath);
   expect((await lstat(distPath)).isSymbolicLink()).toBe(true);
-  expect(firstTarget.startsWith(".dist-builds/")).toBe(true);
+  expect(dirname(firstTarget)).toBe(".dist-builds");
 
   const workerDist = join(distPath, "assets", "pierre-diffs-worker");
   expect(existsSync(join(workerDist, "worker-portable.js"))).toBe(true);
@@ -94,14 +94,14 @@ test("production builds publish a stable asset set and prune the previous build"
   await runBuild();
 
   const secondTarget = await readlink(distPath);
-  expect(secondTarget.startsWith(".dist-builds/")).toBe(true);
+  expect(dirname(secondTarget)).toBe(".dist-builds");
   expect(secondTarget).not.toBe(firstTarget);
   const secondBuildId = parseBuildIdDocument(
     JSON.parse(await readFile(join(distPath, BUILD_ID_FILE_NAME), "utf8")),
   );
   expect(secondBuildId).toBe(firstBuildId);
 
-  const currentDirName = secondTarget.slice(".dist-builds/".length);
+  const currentDirName = basename(secondTarget);
   expect(await readdir(join(root, ".dist-builds"))).toEqual([currentDirName]);
   expect(existsSync(join(distPath, "index.html"))).toBe(true);
 }, 120000);
