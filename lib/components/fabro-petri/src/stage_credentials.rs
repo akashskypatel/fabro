@@ -244,14 +244,21 @@ impl CredentialStore {
                     "the host credential directory is not valid UTF-8",
                 ));
             }
-            tokio::fs::create_dir(&directory).await.map_err(|_| {
+            return tokio::task::spawn_blocking(move || {
+                fabro_util::private_file::create_private_dir(&directory)
+                    .map(|()| Self::Host(directory))
+            })
+            .await
+            .map_err(|_| {
+                EnvError::backend("github", "credential_store", "host directory task failed")
+            })?
+            .map_err(|_| {
                 EnvError::backend(
                     "github",
                     "credential_store",
-                    "could not create the host credential directory",
+                    "could not create the private host credential directory",
                 )
-            })?;
-            return Ok(Self::Host(directory));
+            });
         }
         let directory = command(
             inner,
@@ -555,6 +562,9 @@ mod tests {
 
     #[cfg(windows)]
     fn assert_credential_store_is_private(file: &str) {
+        let directory = Path::new(file).parent().expect("credential directory");
+        assert!(fabro_util::private_file::is_private_dir(directory).unwrap());
+        assert!(fabro_util::private_file::is_private(Path::new(file)).unwrap());
         let violations = crate::acl_check::grants_beyond_owner(Path::new(file));
         assert!(
             violations.is_empty(),
@@ -903,7 +913,7 @@ mod tests {
             .await
             .expect("acquire");
         let directory = root.path().join("credential store with spaces");
-        fs::create_dir(&directory).expect("credential directory");
+        fabro_util::private_file::create_private_dir(&directory).expect("credential directory");
         let path = directory.join("store");
         let workspace = Path::new(scope.exec().workspace_path()).canonicalize().expect("workspace root");
         assert!(!directory.canonicalize().expect("credential root").starts_with(workspace));

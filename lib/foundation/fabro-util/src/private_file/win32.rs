@@ -34,7 +34,7 @@ use windows_sys::Win32::Security::{
     WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CREATE_NEW, CreateFileW, DELETE, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
+    CREATE_NEW, CreateDirectoryW, CreateFileW, DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_RENAME_INFO, FileDispositionInfo, FileRenameInfo,
     READ_CONTROL, SetFileInformationByHandle, WRITE_DAC,
@@ -332,8 +332,10 @@ fn require_private(file: &File, user: PSID) -> io::Result<()> {
     }
 }
 
-fn create_private(path: &Path, user: PSID) -> io::Result<File> {
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+fn with_private_attributes<T>(
+    user: PSID,
+    create: impl FnOnce(&SECURITY_ATTRIBUTES) -> io::Result<T>,
+) -> io::Result<T> {
     let mut acl = private_acl(user)?;
     let mut descriptor = SECURITY_DESCRIPTOR::default();
     let sd = (&raw mut descriptor).cast();
@@ -342,8 +344,7 @@ fn create_private(path: &Path, user: PSID) -> io::Result<File> {
         lpSecurityDescriptor: sd,
         bInheritHandle: 0,
     };
-    // SAFETY: these are aligned, live buffers. The path is NUL-terminated and the
-    // descriptor and everything it borrows remain valid until CreateFileW returns.
+    // SAFETY: the descriptor, SID and ACL stay live for the synchronous callback.
     unsafe {
         check(InitializeSecurityDescriptor(
             sd,
@@ -356,11 +357,52 @@ fn create_private(path: &Path, user: PSID) -> io::Result<File> {
             SE_DACL_PROTECTED,
             SE_DACL_PROTECTED,
         ))?;
+    }
+    create(&attributes)
+}
+
+/// Create a new credential directory with a protected DACL from its first instant.
+pub fn create_private_dir(path: &Path) -> io::Result<()> {
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "NUL in directory path"));
+    }
+    wide.push(0);
+    with_user_sid(|user| {
+        with_private_attributes(user, |attributes| {
+            // SAFETY: the path is NUL-terminated and the descriptor is live.
+            check(unsafe { CreateDirectoryW(wide.as_ptr(), attributes) })
+        })
+    })?;
+    if !is_private_dir(path)? {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "directory is not private"));
+    }
+    Ok(())
+}
+
+/// Verify the owner and protected DACL without following a directory reparse point.
+pub fn is_private_dir(path: &Path) -> io::Result<bool> {
+    let dir = OpenOptions::new()
+        .access_mode(READ_CONTROL)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let metadata = dir.metadata()?;
+    if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Ok(false);
+    }
+    with_user_sid(|user| private_handle(&dir, user))
+}
+
+fn create_private(path: &Path, user: PSID) -> io::Result<File> {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: the path is NUL-terminated and the descriptor stays live. On
+    // success the newly created handle is transferred to File exactly once.
+    with_private_attributes(user, |attributes| unsafe {
         let handle = CreateFileW(
             wide.as_ptr(),
             GENERIC_WRITE | READ_CONTROL | DELETE,
             0,
-            &raw const attributes,
+            attributes,
             CREATE_NEW,
             FILE_ATTRIBUTE_NORMAL,
             ptr::null_mut(),
@@ -369,7 +411,7 @@ fn create_private(path: &Path, user: PSID) -> io::Result<File> {
             return Err(io::Error::last_os_error());
         }
         Ok(File::from_raw_handle(handle))
-    }
+    })
 }
 
 fn rename(file: &File, destination: &Path) -> io::Result<()> {

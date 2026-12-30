@@ -4,7 +4,7 @@
 mod win32;
 
 #[cfg(windows)]
-pub use win32::{is_private, make_private, read, write_atomic};
+pub use win32::{create_private_dir, is_private, is_private_dir, make_private, read, write_atomic};
 
 #[cfg(unix)]
 pub use unix::{is_private, make_private, write_atomic};
@@ -93,6 +93,19 @@ mod tests {
                 .unwrap();
             assert!(output.status.success(), "{output:?}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn private_directory_rejects_reuse_and_detects_broadened_access() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("credential directory");
+        super::create_private_dir(&dir).unwrap();
+        assert!(super::is_private_dir(&dir).unwrap());
+        assert!(super::create_private_dir(&dir).is_err());
+        broaden_permissions(&dir);
+        assert!(!super::is_private_dir(&dir).unwrap());
+        assert!(super::create_private_dir(&dir).is_err());
     }
 
     #[test]
