@@ -307,7 +307,10 @@ pub(crate) async fn wait_for_run_status(
     run_id: &str,
     expected: &[&str],
 ) -> String {
-    wait_for_run_status_with_timeout(app, run_id, expected, Duration::from_secs(5)).await
+    // Concurrent Windows workflows can spend more than five seconds
+    // starting native child processes under load. Return on the first match.
+    let timeout = Duration::from_secs(if cfg!(windows) { 15 } else { 5 });
+    wait_for_run_status_with_timeout(app, run_id, expected, timeout).await
 }
 
 pub(crate) async fn wait_for_run_status_with_timeout(
