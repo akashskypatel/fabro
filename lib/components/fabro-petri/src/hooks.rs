@@ -1162,7 +1162,7 @@ impl FabroHooks {
             // environment; there is no workspace to collect from.
             return Ok(0);
         };
-        let candidates = list_artifacts(env.as_ref(), globs).await?;
+        let candidates = list_artifacts(env.as_ref(), globs, self.host_workspaces).await?;
         let selection = select_artifacts(candidates);
         self.record_artifact_size_notices(key, &selection.oversized)
             .await?;
@@ -1507,6 +1507,7 @@ impl FabroHooks {
 async fn list_artifacts(
     env: &dyn ExecEnv,
     globs: &WorkspaceGlobSet,
+    host_workspace: bool,
 ) -> Result<Vec<(String, u64)>, HookError> {
     let mut files = Vec::new();
     for root in globs.traversal_roots() {
@@ -1524,7 +1525,14 @@ async fn list_artifacts(
             if entry.is_dir {
                 continue;
             }
-            let path = entry.path.trim_start_matches("./").to_string();
+            // Artifact keys use slash separators. A backslash can be part of
+            // a filename on a remote Unix sandbox, even with a Windows worker.
+            let path = if cfg!(windows) && host_workspace {
+                entry.path.replace('\\', "/")
+            } else {
+                entry.path
+            };
+            let path = path.trim_start_matches("./").to_string();
             let path = if root.is_empty() || path.starts_with(&format!("{root}/")) {
                 path
             } else {

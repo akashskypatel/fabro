@@ -462,7 +462,11 @@ fn api_question_to_question(question: &types::ApiQuestion) -> Question {
     reason = "Interactive questions and options belong on stderr, not captured stdout."
 )]
 async fn ask_attach_question(question: Question, styles: &'static Styles) -> Answer {
+    #[cfg(unix)]
     let mut input_buffer = Vec::new();
+    // Keep read-ahead across retries when several answers arrive in one pipe write.
+    #[cfg(not(unix))]
+    let mut input_buffer = tokio::io::BufReader::new(tokio::io::stdin());
     if let Some(ref context_text) = question.context_display {
         let rendered = styles.render_markdown(context_text);
         eprint!("{rendered}");
@@ -526,11 +530,16 @@ async fn ask_attach_question(question: Question, styles: &'static Styles) -> Ans
     }
 }
 
+#[cfg(unix)]
+type PromptInput = Vec<u8>;
+#[cfg(not(unix))]
+type PromptInput = tokio::io::BufReader<tokio::io::Stdin>;
+
 #[allow(
     clippy::print_stderr,
     reason = "Prompts go to stderr so piped stdout stays machine-readable."
 )]
-async fn read_attach_line(prompt: &str, buffer: &mut Vec<u8>) -> PromptRead {
+async fn read_attach_line(prompt: &str, buffer: &mut PromptInput) -> PromptRead {
     eprint!("{prompt}");
     let _ = std::io::stderr().flush();
     read_attach_line_after_prompt(buffer).await
@@ -552,11 +561,9 @@ async fn read_attach_line_after_prompt(buffer: &mut Vec<u8>) -> PromptRead {
 }
 
 #[cfg(not(unix))]
-async fn read_attach_line_after_prompt(_buffer: &mut Vec<u8>) -> PromptRead {
-    use tokio::io::{self, AsyncBufReadExt, BufReader};
+async fn read_attach_line_after_prompt(reader: &mut PromptInput) -> PromptRead {
+    use tokio::io::AsyncBufReadExt;
 
-    let stdin = io::stdin();
-    let mut reader = BufReader::new(stdin);
     let mut line = String::new();
     match reader.read_line(&mut line).await {
         Ok(0) => PromptRead::Eof,

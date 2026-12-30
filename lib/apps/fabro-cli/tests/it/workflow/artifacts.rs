@@ -18,7 +18,7 @@ fn unchanged_matching_artifact_is_captured_once_across_stages() {
     context.isolated_server();
     context.write_temp(
         "artifact_dedupe.fabro",
-        r#"digraph ArtifactDedupe {
+        crate::scenario::native_shell::native_dot(r#"digraph ArtifactDedupe {
   graph [goal="Deduplicate unchanged artifacts"]
   start [shape=Mdiamond]
   create [shape=parallelogram, script="mkdir -p assets && printf unchanged > assets/report.txt"]
@@ -26,7 +26,7 @@ fn unchanged_matching_artifact_is_captured_once_across_stages() {
   exit [shape=Msquare]
   start -> create -> inspect -> exit
 }
-"#,
+"#),
     );
     context.write_temp(
         "workflow.toml",

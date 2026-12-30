@@ -514,7 +514,7 @@ fn attach_reprompts_invalid_yes_no_then_accepts_valid_answer() {
     let run_id = start_detached_human_run(
         &context,
         "yes-no-gate.fabro",
-        r#"digraph HumanGate {
+        &crate::scenario::native_shell::native_dot(r#"digraph HumanGate {
   graph [goal="Wait for yes/no"]
   start [shape=Mdiamond, label="Start"]
   exit  [shape=Msquare, label="Exit"]
@@ -524,7 +524,7 @@ fn attach_reprompts_invalid_yes_no_then_accepts_valid_answer() {
   approve -> ship [label="[Y] Yes"]
   ship -> exit
 }
-"#,
+"#),
     );
     let cleanup_run_id = run_id.clone();
     scopeguard::defer! {
@@ -557,7 +557,7 @@ fn attach_reprompts_invalid_choice_then_accepts_valid_answer() {
     let run_id = start_detached_human_run(
         &context,
         "choice-gate.fabro",
-        r#"digraph HumanGate {
+        &crate::scenario::native_shell::native_dot(r#"digraph HumanGate {
   graph [goal="Wait for choice"]
   start [shape=Mdiamond, label="Start"]
   exit  [shape=Msquare, label="Exit"]
@@ -570,7 +570,7 @@ fn attach_reprompts_invalid_choice_then_accepts_valid_answer() {
   ship -> exit
   revise -> exit
 }
-"#,
+"#),
     );
     let cleanup_run_id = run_id.clone();
     scopeguard::defer! {

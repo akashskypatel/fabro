@@ -189,7 +189,7 @@ fn artifact_workspace(context: &fabro_test::TestContext) -> PathBuf {
     std::fs::create_dir_all(&workspace).expect("the workspace creates");
     std::fs::write(
         workspace.join("workflow.fabro"),
-        "digraph ArtifactRun {\n  graph [goal=\"Exercise artifact commands\", \
+        super::native_shell::native_dot("digraph ArtifactRun {\n  graph [goal=\"Exercise artifact commands\", \
          default_max_retries=0]\n  start [shape=Mdiamond]\n  exit [shape=Msquare]\n  \
          create_assets [shape=parallelogram, script=\"mkdir -p assets/node_a assets/shared && \
          printf alpha > assets/node_a/summary.txt && printf one > \
@@ -197,7 +197,7 @@ fn artifact_workspace(context: &fabro_test::TestContext) -> PathBuf {
          assets/retry && printf second > assets/retry/report.txt\"]\n  create_colliding \
          [shape=parallelogram, script=\"mkdir -p assets/other && printf beta > \
          assets/other/summary.txt && printf third > assets/retry/report.txt\"]\n  start -> \
-         create_assets -> update_assets -> create_colliding -> exit\n}\n",
+         create_assets -> update_assets -> create_colliding -> exit\n}\n"),
     )
     .expect("the workflow writes");
     std::fs::write(

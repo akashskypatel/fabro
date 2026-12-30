@@ -33,7 +33,7 @@ fn brew_command(context: &TestContext, formula: &str, version: &str) -> Command 
         .join(version)
         .join("bin");
     std::fs::create_dir_all(&bin_dir).expect("create fake Cellar bin dir");
-    let brew_fabro = bin_dir.join("fabro");
+    let brew_fabro = bin_dir.join(format!("fabro{}", std::env::consts::EXE_SUFFIX));
     hard_link_or_copy(
         std::path::Path::new(env!("CARGO_BIN_EXE_fabro")),
         &brew_fabro,
@@ -134,7 +134,9 @@ fn upgrade_dry_run_prefers_latest_stable_release_for_gh_backend() {
     let fake_bin = context.temp_dir.join("fake-bin");
     std::fs::create_dir_all(&fake_bin).unwrap();
 
+    #[cfg(not(windows))]
     let fake_gh = fake_bin.join("gh");
+    #[cfg(not(windows))]
     std::fs::write(
         &fake_gh,
         r#"#!/bin/sh
@@ -179,10 +181,13 @@ esac
         "[VERSION]".to_string(),
     ));
     filters.push((
-        "(aarch64-apple-darwin|x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|x86_64-unknown-linux-musl|aarch64-unknown-linux-musl)".to_string(),
+        "(x86_64-pc-windows-msvc|aarch64-apple-darwin|x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|x86_64-unknown-linux-musl|aarch64-unknown-linux-musl)".to_string(),
         "[TARGET]".to_string(),
     ));
 
+    #[cfg(windows)]
+    let path = super::gh_fixture::install(&fake_bin, None);
+    #[cfg(not(windows))]
     let path = format!(
         "{}:{}",
         fake_bin.display(),

@@ -364,9 +364,12 @@ fn auth_login_rejects_unix_socket_target() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    #[cfg(windows)]
+    let requirement = "Unix socket server targets are not supported on Windows. Use an http(s) URL server target instead.";
+    #[cfg(not(windows))]
+    let requirement = "fabro auth login requires an HTTP(S) server target";
     assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("fabro auth login requires an HTTP(S) server target"),
+        String::from_utf8_lossy(&output.stderr).contains(requirement),
         "unix-socket rejection should explain the transport requirement:\n{}",
         String::from_utf8_lossy(&output.stderr)
     );

@@ -29,6 +29,7 @@ use fabro_types::{
 };
 use httpmock::{HttpMockResponse, Mock, MockServer};
 use serde_json::Value;
+#[cfg(not(windows))]
 use shlex::try_quote;
 
 const LOCAL_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
@@ -505,11 +506,17 @@ impl WorkflowGate {
 /// A git-backed workspace whose run appends two lines to `story.txt`, one
 /// per stage: `step_one` adds `line 2`, `step_two` adds `line 3`.
 pub(crate) fn setup_git_backed_changed_run(context: &TestContext) -> WorkspaceRunSetup {
+    #[cfg(windows)]
+    let stages = r#"step_one [shape=parallelogram, language="powershell", script="[IO.File]::AppendAllText('story.txt', 'line 2' + [char]10)"]
+  step_two [shape=parallelogram, language="powershell", script="[IO.File]::AppendAllText('story.txt', 'line 3' + [char]10)"]"#;
+    #[cfg(not(windows))]
+    let stages =
+        "step_one [shape=parallelogram, script=\"printf 'line 2\\n' >> story.txt\"]\n  \
+         step_two [shape=parallelogram, script=\"printf 'line 3\\n' >> story.txt\"]";
     git_backed_run(
         context,
         "changed",
-        "step_one [shape=parallelogram, script=\"printf 'line 2\\n' >> story.txt\"]\n  \
-         step_two [shape=parallelogram, script=\"printf 'line 3\\n' >> story.txt\"]",
+        stages,
         "start -> step_one -> step_two -> exit",
     )
 }
@@ -519,7 +526,11 @@ pub(crate) fn setup_git_backed_noop_run(context: &TestContext) -> WorkspaceRunSe
     git_backed_run(
         context,
         "noop",
-        "step_one [shape=parallelogram, script=\"cat story.txt\"]",
+        if cfg!(windows) {
+            r#"step_one [shape=parallelogram, language="powershell", script="Get-Content -LiteralPath story.txt"]"#
+        } else {
+            "step_one [shape=parallelogram, script=\"cat story.txt\"]"
+        },
         "start -> step_one -> exit",
     )
 }
@@ -535,6 +546,10 @@ fn git_backed_run(
     let workspace_dir = context.temp_dir.join(format!("git-{name}"));
     std::fs::create_dir_all(&workspace_dir)
         .unwrap_or_else(|err| panic!("failed to create {}: {err}", workspace_dir.display()));
+    // The diff is about the stages' edits. Keep checkout from changing
+    // every line under a global Windows text=auto attribute.
+    #[cfg(windows)]
+    write_text_file(&workspace_dir.join(".gitattributes"), "* text eol=lf\n");
     write_text_file(&workspace_dir.join("story.txt"), "line 1\n");
     write_text_file(
         &workspace_dir.join("story.fabro"),
@@ -568,14 +583,14 @@ pub(crate) fn setup_local_sandbox_run(context: &TestContext) -> WorkspaceRunSetu
 
     write_text_file(
         &workspace_dir.join("sandbox_run.fabro"),
-        r#"digraph SandboxRun {
+        &crate::scenario::native_shell::native_dot(r#"digraph SandboxRun {
   graph [goal="Exercise sandbox commands", default_max_retries=0]
   start [shape=Mdiamond]
   exit [shape=Msquare]
   populate_sandbox [shape=parallelogram, script="mkdir -p sandbox_dir/download_me/nested && printf keep > sandbox_dir/download_me/root.txt && printf nested > sandbox_dir/download_me/nested/child.txt", max_retries=0]
   start -> populate_sandbox -> exit
 }
-"#,
+"#),
     );
     write_text_file(
         &workspace_dir.join("workflow.toml"),
@@ -666,12 +681,20 @@ pub(crate) fn write_gated_workflow(path: &Path, name: &str, goal: &str) -> Workf
     let gate_path = path.with_extension("gate");
     let _ = std::fs::remove_file(&gate_path);
     let gate_path_str = gate_path.to_string_lossy().into_owned();
+    #[cfg(not(windows))]
     let quoted_gate_path = try_quote(&gate_path_str)
         .unwrap_or_else(|_| panic!("failed to quote {}", gate_path.display()));
+    #[cfg(not(windows))]
+    let wait = format!(r#"script="while [ ! -f {quoted_gate_path} ]; do sleep 0.01; done""#);
+    #[cfg(windows)]
+    let wait = format!(
+        r#"language="powershell", script="while (-not (Test-Path -LiteralPath '{}')) {{ Start-Sleep -Milliseconds 10 }}""#,
+        gate_path_str.replace('\\', r"\\").replace('\'', "''")
+    );
     write_text_file(
         path,
         &format!(
-            "digraph {} {{\n  graph [goal={goal:?}]\n  start [shape=Mdiamond]\n  exit [shape=Msquare]\n  wait [shape=parallelogram, script=\"while [ ! -f {quoted_gate_path} ]; do sleep 0.01; done\"]\n  start -> wait -> exit\n}}\n",
+            "digraph {} {{\n  graph [goal={goal:?}]\n  start [shape=Mdiamond]\n  exit [shape=Msquare]\n  wait [shape=parallelogram, {wait}]\n  start -> wait -> exit\n}}\n",
             to_pascal_case(name),
         ),
     );
@@ -1100,6 +1123,8 @@ pub(crate) fn text_tree(root: &Path) -> Vec<String> {
                 .unwrap_or_else(|err| panic!("failed to strip prefix {}: {err}", root.display()))
                 .display()
                 .to_string();
+            #[cfg(windows)]
+            let rel = rel.replace('\\', "/");
             let contents = std::fs::read_to_string(&path)
                 .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
             entries.push(format!("{rel} = {contents}"));
@@ -1210,4 +1235,14 @@ fn to_pascal_case(s: &str) -> String {
             }
         })
         .collect()
+}
+
+/// Format a local repository path as a `file://` URL inside a `gitconfig`.
+/// Git's config parser consumes backslashes as escapes, so a native Windows
+/// path must be written with URL separators.
+pub(crate) fn gitconfig_file_url(path: &Path) -> String {
+    #[cfg(windows)]
+    return format!("file:///{}", path.display().to_string().replace('\\', "/"));
+    #[cfg(not(windows))]
+    format!("file://{}", path.display())
 }

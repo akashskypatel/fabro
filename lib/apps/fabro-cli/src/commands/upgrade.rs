@@ -84,6 +84,8 @@ fn upgrade_command_for(source: InstallSource) -> &'static str {
 
 fn detect_install_source(current_exe: &Path) -> InstallSource {
     let s = current_exe.to_string_lossy();
+    #[cfg(windows)]
+    let s = s.replace('\\', "/");
     if s.contains("/Cellar/fabro-nightly/") {
         InstallSource::Brew {
             channel: BrewChannel::Nightly,
@@ -294,6 +296,8 @@ async fn select_backend_for_gh_command(gh_command: &str) -> Result<Backend> {
 
 fn detect_target() -> Result<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
+        #[cfg(target_env = "msvc")]
+        ("windows", "x86_64") => Ok("x86_64-pc-windows-msvc"),
         ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
         ("linux", "x86_64") => Ok(match detect_linux_libc() {
             Libc::Musl => "x86_64-unknown-linux-musl",
@@ -528,6 +532,11 @@ pub(crate) async fn run_upgrade(args: UpgradeArgs, ctx: &CommandContext) -> Resu
         return Ok(());
     }
 
+    // The native build can report its target in a dry run. The tarball
+    // installer cannot replace a running Windows executable.
+    if cfg!(windows) {
+        bail!("in-place upgrade is not supported on Windows");
+    }
     let triple = detect_target()?;
     let tarball_name = format!("fabro-{triple}.tar.gz");
     let checksum_name = format!("{tarball_name}.sha256");

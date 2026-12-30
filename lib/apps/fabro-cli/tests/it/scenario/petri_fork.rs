@@ -44,7 +44,7 @@ fn flaky_dot(marker: &Path) -> String {
          flaky.txt\"]\n  three [shape=parallelogram, script=\"test \\\"$(cat one.txt)\\\" = one \
          && test \\\"$(cat flaky.txt)\\\" = flaky && echo three > three.txt\"]\n  start -> one \
          -> flaky -> three -> exit\n}}\n",
-        marker = marker.display()
+        marker = super::native_shell::escape_dot(&marker.display().to_string())
     )
 }
 

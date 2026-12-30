@@ -18,6 +18,8 @@ mod exec;
 mod fabro;
 mod graph;
 mod inspect;
+#[cfg(windows)]
+mod gh_fixture;
 mod install;
 mod json_global;
 mod logs;

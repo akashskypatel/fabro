@@ -63,6 +63,10 @@ static INSTA_FILTERS: &[(&str, &str)] = &[
     (r"fabro \d+\.\d+\.\d+(?:-[\w.]+)?", "fabro [VERSION]"),
     (r"\([0-9a-f]{7} \d{4}-\d{2}-\d{2}(?: \w+)?\)", "([BUILD])"),
     (r"\b[0-9A-HJKMNP-TV-Z]{26}\b", "[ULID]"),
+    // On Windows JSON strings escape each `\`, so both `\\x` and `\x`
+    // normalize to `/x`.
+    #[cfg(windows)]
+    (r"\\{1,2}([\w\d.])", "/$1"),
     (r"in \d+(\.\d+)?(ms|s)", "in [TIME]"),
     (
         r"\[STORAGE_DIR\]/scratch/\d{8}-dry-run-\[ULID\]",
@@ -93,10 +97,6 @@ static INSTA_FILTERS: &[(&str, &str)] = &[
     (r"host-g[0-9a-f]+-\d+-\d+", "host-g[ID]"),
     (r"\\\\\?\\", ""),
     (r"\[HOME_DIR\]\\", "[HOME_DIR]/"),
-    // On Windows JSON strings escape each `\`, so both `\\x` and `\x`
-    // normalize to `/x`.
-    #[cfg(windows)]
-    (r"\\{1,2}([\w\d])", "/$1"),
     #[cfg(not(windows))]
     (r"\\([\w\d])", "/$1"),
 ];
@@ -1297,6 +1297,32 @@ fn stop_test_server(server: &ServerPaths) -> bool {
     let dir = server_runtime_directory(server);
     match ServerDaemon::load_running(&dir) {
         Ok(Some(daemon)) => {
+            // Explicit TCP servers publish a shutdown event, not a private
+            // LocalLoopback record. Drop can run inside another Tokio runtime.
+            if let fabro_config::bind::Bind::Tcp(addr) = &daemon.bind {
+                let Some(identity) = daemon.creation_identity() else {
+                    return false;
+                };
+                let pid = daemon.pid;
+                let port = addr.port();
+                let stopped = std::thread::spawn(move || {
+                    TokioRuntimeBuilder::new_current_thread()
+                        .enable_time()
+                        .build()?
+                        .block_on(fabro_proc::win32::ServerShutdown::request(
+                            pid,
+                            identity,
+                            port,
+                            Duration::from_secs(5),
+                        ))
+                })
+                .join();
+                if !matches!(stopped, Ok(Ok(()))) {
+                    eprintln!("failed to stop TCP test server {pid}: {stopped:?}");
+                    return false;
+                }
+                return daemon.remove_if_owned(&dir).is_ok();
+            }
             if let Err(err) = daemon.stop_managed(&dir, test_server_stop_timeout()) {
                 eprintln!("failed to stop test server in {}: {err:#}", server.storage_dir.display());
                 return false;

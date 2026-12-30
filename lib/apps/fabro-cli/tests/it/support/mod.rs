@@ -157,6 +157,14 @@ impl LightweightCli {
         if let Some(path) = std::env::var_os(EnvVars::PATH) {
             cmd.env(EnvVars::PATH, path);
         }
+        #[cfg(windows)]
+        {
+            // Winsock needs SystemRoot to load its service providers.
+            if let Some(root) = std::env::var_os("SystemRoot") {
+                cmd.env("SystemRoot", root);
+            }
+            cmd.env("USERPROFILE", self.home());
+        }
         cmd.env(EnvVars::HOME, self.home_dir.path());
         cmd.env(EnvVars::NO_COLOR, "1");
         cmd.env(EnvVars::FABRO_NO_UPGRADE_CHECK, "true")

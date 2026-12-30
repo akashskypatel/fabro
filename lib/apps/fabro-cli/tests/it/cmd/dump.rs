@@ -87,7 +87,7 @@ fn dump_exports_large_command_output_backed_by_blob_refs() {
     let workflow = context.temp_dir.join("large-output.fabro");
     fs::write(
         &workflow,
-        r#"digraph LargeOutput {
+        crate::scenario::native_shell::native_dot(r#"digraph LargeOutput {
     graph [goal="Generate oversized command output"]
     rankdir=LR
 
@@ -97,7 +97,7 @@ fn dump_exports_large_command_output_backed_by_blob_refs() {
 
     start -> big -> exit
 }
-"#,
+"#),
     )
     .unwrap();
 
@@ -160,7 +160,7 @@ fn dump_exports_blob_refs_and_artifacts_together() {
 
     fs::write(
         workspace_dir.join("mixed-export.fabro"),
-        r#"digraph MixedExport {
+        crate::scenario::native_shell::native_dot(r#"digraph MixedExport {
     graph [goal="Generate oversized command output and artifacts"]
     rankdir=LR
 
@@ -170,7 +170,7 @@ fn dump_exports_blob_refs_and_artifacts_together() {
 
     start -> big -> exit
 }
-"#,
+"#),
     )
     .unwrap();
     fs::write(

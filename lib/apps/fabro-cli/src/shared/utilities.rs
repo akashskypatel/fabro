@@ -140,7 +140,14 @@ pub(crate) fn format_usd_micros(usd_micros: u64) -> String {
 }
 
 pub(crate) fn tilde_path(path: &Path) -> String {
-    if let Some(home) = dirs::home_dir()
+    #[cfg(windows)]
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(dirs::home_dir);
+    #[cfg(not(windows))]
+    let home = dirs::home_dir();
+    if let Some(home) = home
         && let Ok(suffix) = path.strip_prefix(&home)
     {
         return format!("~/{}", suffix.display());
@@ -168,6 +175,14 @@ pub(crate) fn run_status_kind(status: RunStatus) -> &'static str {
 
 pub(crate) fn split_run_path(s: &str) -> Option<(&str, &str)> {
     if s.starts_with('/') || s.starts_with("./") || s.starts_with("../") {
+        return None;
+    }
+    #[cfg(windows)]
+    if Path::new(s).is_absolute()
+        || s.starts_with('\\')
+        || s.starts_with(".\\")
+        || s.starts_with("..\\")
+    {
         return None;
     }
     s.split_once(':')
@@ -219,6 +234,15 @@ pub(crate) fn format_size(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{format_tokens_human, format_usd_micros};
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_local_paths_are_not_run_selectors() {
+        for path in [r"C:\repo\file", "D:/repo/file", r"\\?\C:\repo\file", r".\file:stream"] {
+            assert_eq!(super::split_run_path(path), None);
+        }
+        assert_eq!(super::split_run_path("run:/data"), Some(("run", "/data")));
+    }
 
     #[test]
     fn format_tokens_human_zero() {

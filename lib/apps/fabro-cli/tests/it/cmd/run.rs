@@ -10,8 +10,9 @@ use httpmock::MockServer;
 use serde_json::Value;
 
 use super::support::{
-    created_run_id, init_remote_fixture, mock_environment, mock_workflow_version_registrations,
-    output_stderr, remote_run_summary_json, run_state, wait_for_run_finished, write_workflow,
+    created_run_id, gitconfig_file_url, init_remote_fixture, mock_environment,
+    mock_workflow_version_registrations, output_stderr, remote_run_summary_json, run_state,
+    wait_for_run_finished, write_workflow,
 };
 use crate::support::{LightweightCli, run_output_filters, run_projection_json, unique_run_id};
 
@@ -760,16 +761,22 @@ fn foreground_run_surfaces_server_rejection_for_invalid_workflow() {
 fn local_foreground_run_prints_artifact_paths_from_server_artifact_list() {
     let context = test_context!();
     let workspace_dir = context.temp_dir.join("artifact-summary");
+    #[cfg(windows)]
+    let create_assets = r#"language="powershell", script="New-Item -ItemType Directory -Force -Path 'assets/shared' | Out-Null; [IO.File]::WriteAllText('assets/shared/report.txt', 'one')""#;
+    #[cfg(not(windows))]
+    let create_assets = r#"script="mkdir -p assets/shared && printf one > assets/shared/report.txt""#;
     context.write_temp(
         "artifact-summary/workflow.fabro",
-        r#"digraph ArtifactSummary {
+        format!(
+            r#"digraph ArtifactSummary {{
   graph [goal="Show stored artifacts"]
   start [shape=Mdiamond]
   exit [shape=Msquare]
-  create_assets [shape=parallelogram, script="mkdir -p assets/shared && printf one > assets/shared/report.txt"]
+  create_assets [shape=parallelogram, {create_assets}]
   start -> create_assets -> exit
-}
-"#,
+}}
+"#
+        ),
     );
     context.write_temp(
         "artifact-summary/workflow.toml",
@@ -1200,8 +1207,8 @@ fn run_starts_remote_workflow_once_and_failures_do_not_refetch() {
     std::fs::write(
         &config,
         format!(
-            "[url \"file://{}\"]\n insteadOf = https://github.com/acme/workflows\n",
-            source.display()
+            "[url \"{}\"]\n insteadOf = https://github.com/acme/workflows\n",
+            gitconfig_file_url(&source)
         ),
     )
     .unwrap();

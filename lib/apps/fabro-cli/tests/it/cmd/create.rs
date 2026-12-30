@@ -12,10 +12,11 @@ use insta::assert_snapshot;
 use serde_json::json;
 
 use super::support::{
-    created_run_id, environment_json, fixture, init_remote_fixture, mock_environment,
-    mock_workflow_version_registrations, mock_workflow_version_registrations_recording,
-    output_stderr, output_stdout, remote_run_summary_json, resolve_run, run_count_for_test_case,
-    run_git, run_state, write_workflow,
+    created_run_id, environment_json, fixture, gitconfig_file_url, init_remote_fixture,
+    mock_environment, mock_workflow_version_registrations,
+    mock_workflow_version_registrations_recording, output_stderr, output_stdout,
+    remote_run_summary_json, resolve_run, run_count_for_test_case, run_git, run_state,
+    write_workflow,
 };
 use crate::support::unique_run_id;
 
@@ -754,8 +755,8 @@ fn create_preserves_configured_repository_inference_but_explicit_target_path_win
     std::fs::write(
         &config,
         format!(
-            "[url \"file://{}\"]\n insteadOf = https://github.com/acme/actual\n",
-            origin.display()
+            "[url \"{}\"]\n insteadOf = https://github.com/acme/actual\n",
+            gitconfig_file_url(&origin)
         ),
     )
     .unwrap();
@@ -1633,7 +1634,7 @@ fn create_rejects_malformed_discovered_project_config_before_server_access() {
     });
     let project = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(project.path().join(".fabro")).unwrap();
-    let project_config = project.path().join(".fabro/project.toml");
+    let project_config = project.path().join(".fabro").join("project.toml");
     std::fs::write(&project_config, "_version = 1\nrun = [").unwrap();
     let workflow = write_workflow(project.path(), "workflow", "MalformedProject");
 
@@ -1650,9 +1651,16 @@ fn create_rejects_malformed_discovered_project_config_before_server_access() {
 
     assert!(!output.status.success());
     let stderr = output_stderr(&output);
+    // Windows canonicalization prefixes the diagnostic path with `\\?\`;
+    // removing that verbatim prefix still requires the full project.toml path.
+    #[cfg(windows)]
+    let diagnostic = stderr.replace(r"\\?\", "");
+    #[cfg(not(windows))]
+    let diagnostic = stderr.as_str();
     assert!(
-        stderr.contains(project_config.to_str().unwrap()),
-        "{stderr}"
+        diagnostic.contains(project_config.to_str().unwrap()),
+        "expected {} in:\n{stderr}",
+        project_config.display()
     );
     assert!(
         stderr.contains("TOML") || stderr.contains("toml"),
@@ -1750,7 +1758,7 @@ fn run_selection_source_target_cross_product_keeps_workflow_goal_and_target_inde
     init_remote_fixture(&source, "trunk");
     let target_sha = init_remote_fixture(&target, "release");
     let config = root.path().join("gitconfig");
-    std::fs::write(&config, format!("[url \"file://{}\"]\n insteadOf = https://github.com/acme/workflows\n[url \"file://{}\"]\n insteadOf = https://github.com/acme/app\n",source.display(),target.display())).unwrap();
+    std::fs::write(&config, format!("[url \"{}\"]\n insteadOf = https://github.com/acme/workflows\n[url \"{}\"]\n insteadOf = https://github.com/acme/app\n",gitconfig_file_url(&source),gitconfig_file_url(&target))).unwrap();
     let local_id = fabro_manifest::resolve_local_workflow_package(
         std::path::Path::new("review"),
         &caller,
@@ -1870,8 +1878,8 @@ fn create_leaves_remote_workflow_run_submitted_without_starting() {
     std::fs::write(
         &config,
         format!(
-            "[url \"file://{}\"]\n insteadOf = https://github.com/acme/workflows\n",
-            source.display()
+            "[url \"{}\"]\n insteadOf = https://github.com/acme/workflows\n",
+            gitconfig_file_url(&source)
         ),
     )
     .unwrap();
@@ -1959,9 +1967,9 @@ fn remote_workflow_explicit_acquisition_failure_has_no_fallback_or_server_mutati
     std::fs::write(
         &config,
         format!(
-            "[url \"file://{}\"]\n insteadOf = https://github.com/acme/workflows\n[url \"file://{}\"]\n insteadOf = https://github.com/acme/app\n",
-            source.display(),
-            origin.display()
+            "[url \"{}\"]\n insteadOf = https://github.com/acme/workflows\n[url \"{}\"]\n insteadOf = https://github.com/acme/app\n",
+            gitconfig_file_url(&source),
+            gitconfig_file_url(&origin)
         ),
     )
     .unwrap();

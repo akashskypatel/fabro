@@ -3,6 +3,9 @@ use fabro_test::{fabro_snapshot, test_context};
 #[test]
 fn start_status_stop_lifecycle() {
     let context = test_context!();
+    #[cfg(windows)]
+    let storage_root = tempfile::tempdir().unwrap();
+    #[cfg(not(windows))]
     let storage_root = tempfile::tempdir_in("/tmp").unwrap();
     let storage_dir = storage_root.path().join("storage");
     std::fs::create_dir_all(&storage_dir).unwrap();
@@ -29,9 +32,16 @@ fn start_status_stop_lifecycle() {
     )
     .unwrap();
 
+    #[cfg(not(windows))]
     let sock_dir = tempfile::tempdir_in("/tmp").unwrap();
-    let bind_addr = sock_dir.path().join("test.sock");
-    let bind_str = bind_addr.to_string_lossy().to_string();
+    #[cfg(not(windows))]
+    let bind_str = sock_dir.path().join("test.sock").display().to_string();
+    #[cfg(windows)]
+    let bind_str = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
 
     let mut filters = context.filters();
     filters.push((r"pid \d+".to_string(), "pid [PID]".to_string()));
@@ -48,6 +58,17 @@ fn start_status_stop_lifecycle() {
     let mut cmd = context.command();
     cmd.env("FABRO_STORAGE_DIR", &storage_dir);
     cmd.args(["server", "start", "--bind", &bind_str]);
+    #[cfg(windows)]
+    fabro_snapshot!(filters.clone(), cmd, @"
+    success: true
+    exit_code: 0
+    ----- stdout -----
+    ----- stderr -----
+    Server started (pid [PID]) on [SOCKET_PATH]
+    Web UI: http://[SOCKET_PATH]
+    Auth: dev-token
+    ");
+    #[cfg(not(windows))]
     fabro_snapshot!(filters.clone(), cmd, @"
     success: true
     exit_code: 0

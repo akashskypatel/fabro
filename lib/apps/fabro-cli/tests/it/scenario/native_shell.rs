@@ -25,7 +25,7 @@ pub(super) fn escape_dot(value: &str) -> String {
 
 /// Rewrite a DOT workflow's `script="..."` attributes to native PowerShell
 /// stages on Windows. On Unix the graph is returned untouched.
-pub(super) fn native_dot(dot: &str) -> String {
+pub(crate) fn native_dot(dot: &str) -> String {
     #[cfg(not(windows))]
     {
         dot.to_owned()
@@ -159,6 +159,10 @@ fn statement(statement: &str) -> String {
         };
     }
 
+    if statement == "printf '%0136000d' 0" {
+        return "[Console]::Write('0' * 136000)".to_owned();
+    }
+
     if let Some(value) = statement.strip_prefix("echo ") {
         return format!("Write-Output '{}'", escape_literal(value.trim()));
     }
@@ -178,10 +182,12 @@ fn statement(statement: &str) -> String {
     }
 
     if let Some(dir) = statement.strip_prefix("mkdir -p ") {
-        return format!(
-            "New-Item -ItemType Directory -Force -Path '{}' | Out-Null",
-            escape_literal(dir.trim())
-        );
+        let paths = dir
+            .split_ascii_whitespace()
+            .map(|path| format!("'{}'", escape_literal(path)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return format!("New-Item -ItemType Directory -Force -Path {paths} | Out-Null");
     }
 
     if let Some(path) = statement.strip_prefix("rm -rf ") {

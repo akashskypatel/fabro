@@ -840,11 +840,14 @@ async fn mcp_run_tools_use_default_local_server_without_server_flag() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn mcp_configured_unix_target_auto_spawns_like_cli() {
-    let mut context = test_context!();
+async fn mcp_configured_local_target_auto_spawns_like_cli() {
     let isolated = fabro_test::isolated_storage_dir();
+    let mut context = test_context!();
     let storage_dir = isolated.path().join("storage");
+    #[cfg(not(windows))]
     let socket_path = isolated.path().join("configured.sock");
+    #[cfg(windows)]
+    let socket_path = storage_dir.join("server.json");
     write_mcp_server_settings(&mut context, &storage_dir, Some(&socket_path));
     let workflow = context.install_fixture("simple.fabro");
 
@@ -861,8 +864,15 @@ async fn mcp_configured_unix_target_auto_spawns_like_cli() {
     assert_eq!(search["runs"][0]["run_id"], run_id);
     assert!(
         socket_path.exists(),
-        "configured Unix socket should be auto-spawned"
+        "configured local endpoint should be auto-spawned"
     );
+    #[cfg(windows)]
+    {
+        let runtime = fabro_config::Storage::new(&storage_dir).runtime_directory();
+        let daemon = fabro_config::daemon::ServerDaemon::load_running(&runtime).unwrap().unwrap();
+        assert!(matches!(daemon.bind, fabro_config::bind::Bind::Tcp(addr)
+            if addr.ip().is_loopback() && addr.port() != 0));
+    }
     client
         .shutdown()
         .await
@@ -870,21 +880,38 @@ async fn mcp_configured_unix_target_auto_spawns_like_cli() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn mcp_explicit_unix_target_auto_spawns_like_cli() {
-    let mut context = test_context!();
+async fn mcp_explicit_local_target_auto_spawns_like_cli() {
     let isolated = fabro_test::isolated_storage_dir();
+    let mut context = test_context!();
     let storage_dir = isolated.path().join("storage");
+    #[cfg(not(windows))]
     let socket_path = isolated.path().join("explicit.sock");
+    #[cfg(windows)]
+    let socket_path = storage_dir.join("server.json");
+    #[cfg(not(windows))]
     write_mcp_server_settings(&mut context, &storage_dir, None);
+    #[cfg(windows)]
+    {
+        // On Windows the explicit storage directory selects the private
+        // loopback endpoint. It must override a different configured root.
+        write_mcp_server_settings(&mut context, &isolated.path().join("other"), None);
+        context.manage_storage_dir(&storage_dir);
+        fabro_install::seed_environments_in_storage(&storage_dir)
+            .await
+            .expect("seed the explicitly selected storage root");
+    }
     let workflow = context.install_fixture("simple.fabro");
     let storage_arg = storage_dir.display().to_string();
+    #[cfg(not(windows))]
     let socket_arg = socket_path.display().to_string();
 
     assert!(!socket_path.exists());
     let client = spawn_mcp_client(&context, &[
         "--storage-dir",
         &storage_arg,
+        #[cfg(not(windows))]
         "--server",
+        #[cfg(not(windows))]
         &socket_arg,
     ])
     .await;
@@ -899,8 +926,15 @@ async fn mcp_explicit_unix_target_auto_spawns_like_cli() {
     assert_eq!(search["runs"][0]["run_id"], run_id);
     assert!(
         socket_path.exists(),
-        "explicit Unix socket should be auto-spawned"
+        "explicit local endpoint should be auto-spawned"
     );
+    #[cfg(windows)]
+    {
+        let runtime = fabro_config::Storage::new(&storage_dir).runtime_directory();
+        assert!(fabro_config::daemon::ServerDaemon::discover_local_loopback(&runtime)
+            .unwrap().is_some());
+        assert!(!isolated.path().join("other/server.json").exists());
+    }
     client
         .shutdown()
         .await
@@ -2628,6 +2662,11 @@ fn write_mcp_server_settings(
     socket_path: Option<&Path>,
 ) {
     context.manage_storage_dir(storage_dir);
+    #[cfg(windows)]
+    let cli_target = socket_path.map_or("", |_| {
+        "[server.listen]\ntype = \"tcp\"\naddress = \"127.0.0.1:0\"\n"
+    });
+    #[cfg(not(windows))]
     let cli_target = socket_path.map_or_else(String::new, |path| {
         format!(
             r#"

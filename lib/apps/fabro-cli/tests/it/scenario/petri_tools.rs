@@ -59,11 +59,20 @@ const CHILD_DOT: &str = r#"digraph Child {
 const CHILD_SETTINGS: &str = "_version = 1\n\n[workflow]\ngraph = \"workflow.fabro\"\n";
 
 /// A `[[run.hooks]]` entry that blocks every `fabro_run_search` call.
+#[cfg(not(windows))]
 const BLOCKING_HOOK: &str = r#"
 [[run.hooks]]
 name = "no-run-search"
 event = "pre_tool_use"
 script = '''if grep -q 'fabro_run_search' "$FABRO_HOOK_CONTEXT"; then echo '{"decision":"block","reason":"run tools are not allowed here"}'; exit 2; fi'''
+"#;
+
+#[cfg(windows)]
+const BLOCKING_HOOK: &str = r#"
+[[run.hooks]]
+name = "no-run-search"
+event = "pre_tool_use"
+command = ["powershell.exe", "-Command", """if (Select-String -LiteralPath $env:FABRO_HOOK_CONTEXT -SimpleMatch 'fabro_run_search' -Quiet) { Write-Output '{"decision":"block","reason":"run tools are not allowed here"}'; exit 2 }"""]
 "#;
 
 /// A server whose `openai` provider is the twin, keyed by `namespace`.
@@ -107,7 +116,7 @@ async fn register_child_version(server: &RunningServer) -> String {
     let version = WorkflowVersion::new(
         path("workflow.fabro"),
         BTreeMap::from([
-            (path("workflow.fabro"), CHILD_DOT.to_string()),
+            (path("workflow.fabro"), super::native_shell::native_dot(CHILD_DOT)),
             (path("workflow.toml"), CHILD_SETTINGS.to_string()),
         ]),
         BTreeMap::new(),

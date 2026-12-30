@@ -72,8 +72,8 @@ fn two_stage_workspace(context: &fabro_test::TestContext, gate: &Path, marker: &
              [shape=Mdiamond]\n  exit [shape=Msquare]\n  a [shape=parallelogram, script=\"while [ \
              ! -f {gate} ]; do sleep 0.05; done\", max_retries=0]\n  b [shape=parallelogram, \
              script=\"touch {marker}\", max_retries=0]\n  start -> a -> b -> exit\n}}\n",
-            gate = gate.display(),
-            marker = marker.display()
+            gate = super::native_shell::escape_dot(&gate.display().to_string()),
+            marker = super::native_shell::escape_dot(&marker.display().to_string())
         ),
     )
 }
@@ -730,7 +730,7 @@ async fn a_steer_reaches_the_agent_stage_on_the_twin() {
     TwinScenarios::new(namespace.clone())
         .scenario(scenario().tool_call(TwinToolCall::new(
             "shell",
-            json!({ "command": format!("while [ ! -f {} ]; do sleep 0.05; done", gate.display()) }),
+            json!({ "command": gate_command(&gate) }),
         )))
         .scenario(scenario().text("The gate opened."))
         .scenario(
@@ -859,7 +859,7 @@ async fn two_live_agent_stages_are_steered_apart_by_their_labels() {
     let wait_on = |gate: &Path| {
         TwinToolCall::new(
             "shell",
-            json!({ "command": format!("while [ ! -f {} ]; do sleep 0.05; done", gate.display()) }),
+            json!({ "command": gate_command(gate) }),
         )
     };
     TwinScenarios::new(namespace.clone())
@@ -1021,7 +1021,7 @@ async fn an_interrupt_ends_the_turn_and_its_text_is_the_next_input() {
                 .input_contains(PROMPT)
                 .tool_call(TwinToolCall::new(
                     "shell",
-                    json!({ "command": format!("while [ ! -f {} ]; do sleep 0.05; done", gate.display()) }),
+                    json!({ "command": gate_command(&gate) }),
                 )),
         )
         .scenario(
@@ -1115,7 +1115,7 @@ fn gate_workspace(context: &fabro_test::TestContext, marker: &Path) -> PathBuf {
              question_type=\"yes_no\"]\n  yes [shape=parallelogram, script=\"touch {marker}\"]\n  \
              start -> gate\n  gate -> yes [label=\"[Y] Yes\"]\n  gate -> exit [label=\"[N] \
              No\"]\n  yes -> exit\n}}\n",
-            marker = marker.display()
+            marker = super::native_shell::escape_dot(&marker.display().to_string())
         ),
     )
 }
@@ -1376,4 +1376,22 @@ async fn a_run_paused_before_a_crash_resumes_paused() {
         "b started before the unpause: {names:?}"
     );
     server.shutdown();
+}
+
+fn gate_command(gate: &Path) -> String {
+    #[cfg(windows)]
+    {
+        use base64::Engine as _;
+        let script = format!(
+            "while (-not (Test-Path -LiteralPath '{}')) {{ Start-Sleep -Milliseconds 50 }}",
+            gate.display().to_string().replace('\'', "''")
+        );
+        let bytes = script.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        format!("powershell.exe -EncodedCommand {encoded}")
+    }
+    #[cfg(not(windows))]
+    {
+        format!("while [ ! -f {} ]; do sleep 0.05; done", gate.display())
+    }
 }

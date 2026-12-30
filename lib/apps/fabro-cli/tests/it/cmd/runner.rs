@@ -420,10 +420,14 @@ digraph DetachedStoreOnly {
 
 #[test]
 fn server_dispatched_worker_does_not_inherit_parent_secret_env() {
+    // Drop the context while the server record still exists.
+    let server_root = tempfile::tempdir_in(fabro_test::test_scratch_dir()).unwrap();
     let mut context = test_context!();
-    let server_root = tempfile::tempdir_in("/tmp").unwrap();
     let storage_dir = server_root.path().join("storage");
-    let socket_path = server_root.path().join("fabro.sock");
+    #[cfg(not(windows))]
+    let bind = server_root.path().join("fabro.sock");
+    #[cfg(windows)]
+    let bind = "127.0.0.1:0";
     let config_path = server_root.path().join("settings.toml");
     context.manage_storage_dir(&storage_dir);
     std::fs::write(
@@ -450,7 +454,7 @@ methods = ["dev-token"]
         .arg("--storage-dir")
         .arg(&storage_dir)
         .arg("--bind")
-        .arg(&socket_path)
+        .arg(&bind)
         .arg("--config")
         .arg(&config_path)
         .output()
@@ -463,27 +467,32 @@ methods = ["dev-token"]
     );
 
     let workflow_path = context.temp_dir.join("worker-leak-probe.fabro");
+    #[cfg(not(windows))]
+    let probe = r#"  probe [shape=parallelogram, label="Probe", script="echo probe-ran; for key in $(printf 'MY%s NEW%s FABRO%s' '_API_TOKEN' '_RELIC_LICENSE_KEY' '_WORKER_TOKEN'); do value=$(printenv \"$key\" || true); if [ -n \"$value\" ]; then echo \"$key=$value\"; fi; done"]"#;
+    #[cfg(windows)]
+    let probe = r#"  probe [shape=parallelogram, label="Probe", language="powershell", script="Write-Output 'probe-ran'; foreach ($key in (('MY' + '_API_TOKEN'), ('NEW' + '_RELIC_LICENSE_KEY'), ('FABRO' + '_WORKER_TOKEN'))) { $value = [Environment]::GetEnvironmentVariable($key); if ($value) { Write-Output ($key + '=' + $value) } }"]"#;
     std::fs::write(
         &workflow_path,
-        r#"digraph WorkerLeakProbe {
+        format!(r#"digraph WorkerLeakProbe {{
   graph [goal="Verify worker subprocess env isolation", default_max_retries=0]
   start [shape=Mdiamond, label="Start"]
   exit  [shape=Msquare, label="Exit"]
-  probe [shape=parallelogram, label="Probe", script="echo probe-ran; for key in $(printf 'MY%s NEW%s FABRO%s' '_API_TOKEN' '_RELIC_LICENSE_KEY' '_WORKER_TOKEN'); do value=$(printenv \"$key\" || true); if [ -n \"$value\" ]; then echo \"$key=$value\"; fi; done"]
+{probe}
   start -> probe -> exit
-}
-"#,
+}}
+"#),
     )
     .expect("writing leak-probe workflow");
 
     let dev_token = local_dev_token(&storage_dir).expect("managed server should have a dev token");
-    let target = ServerTarget::unix_socket_path(&socket_path).expect("socket path should parse");
+    let endpoint = server_target(&storage_dir);
+    let target = endpoint.parse::<ServerTarget>().expect("server target should parse");
     seed_dev_token_auth(&context.home_dir, &target, &dev_token);
     let run_output = context
         .run_cmd()
         .args([
             "--server",
-            socket_path.to_str().expect("socket path should be UTF-8"),
+            &endpoint,
             "--detach",
             "--auto-approve",
             "--environment",

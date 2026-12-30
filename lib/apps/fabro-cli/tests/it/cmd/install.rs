@@ -343,9 +343,16 @@ fn keep_existing_settings_persists_secrets_without_rewriting_server_target() {
     let mut context = test_context!();
     let storage_dir = context.temp_dir.join("install-storage");
     context.manage_storage_dir(&storage_dir);
+    #[cfg(not(windows))]
     let socket_path = context.temp_dir.join("install-storage.sock");
+    #[cfg(not(windows))]
     let existing_web_url = "https://existing.example.test".to_string();
+    #[cfg(windows)]
+    let existing_web_url = unused_loopback_web_url();
     let requested_web_url = "https://requested.example.test".to_string();
+    #[cfg(windows)]
+    write_http_install_settings(&context, &storage_dir, &existing_web_url, "keep-me");
+    #[cfg(not(windows))]
     write_unix_install_settings(
         &context,
         &storage_dir,
@@ -399,10 +406,17 @@ fn keep_existing_settings_persists_secrets_without_rewriting_server_target() {
         .and_then(|cli| cli.get("target"))
         .and_then(toml::Value::as_table)
         .expect("cli.target should remain configured");
+    #[cfg(windows)]
+    {
+        assert_eq!(target.get("type").and_then(toml::Value::as_str), Some("http"));
+        assert_eq!(target.get("url").and_then(toml::Value::as_str), Some(existing_web_url.as_str()));
+    }
+    #[cfg(not(windows))]
     assert_eq!(
         target.get("type").and_then(toml::Value::as_str),
         Some("unix")
     );
+    #[cfg(not(windows))]
     assert_eq!(
         target.get("path").and_then(toml::Value::as_str),
         socket_path.to_str()
@@ -781,7 +795,7 @@ mode = "keep-me"
     assert_eq!(server_env.get("KEEP_ME").map(String::as_str), Some("1"));
 
     let vault = load_secret_snapshot(&Storage::new(&storage_dir)).await;
-    assert_eq!(vault.get("GITHUB_TOKEN"), Some("token-from-gh"));
+    assert!(vault.get("GITHUB_TOKEN") == Some("token-from-gh"), "expected the fixture token");
     assert_eq!(vault.get("GITHUB_APP_PRIVATE_KEY"), None);
     assert_eq!(vault.get("GITHUB_APP_CLIENT_SECRET"), None);
     assert_eq!(vault.get("GITHUB_APP_WEBHOOK_SECRET"), None);
@@ -800,6 +814,14 @@ fn unused_loopback_web_url() -> String {
     format!("http://127.0.0.1:{port}")
 }
 
+#[cfg(windows)]
+fn fake_gh_path(context: &fabro_test::TestContext, token: &str) -> std::ffi::OsString {
+    let bin = context.temp_dir.join("fake-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    super::gh_fixture::install(&bin, Some(token))
+}
+
+#[cfg(not(windows))]
 fn fake_gh_path(context: &fabro_test::TestContext, token: &str) -> String {
     let fake_bin = context.temp_dir.join(format!("fake-bin-{token}"));
     std::fs::create_dir_all(&fake_bin).expect("fake gh bin directory should be created");
@@ -889,6 +911,7 @@ mode = "{}"
     );
 }
 
+#[cfg(not(windows))]
 fn write_unix_install_settings(
     context: &fabro_test::TestContext,
     storage_dir: &std::path::Path,
