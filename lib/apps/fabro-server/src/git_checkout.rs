@@ -568,6 +568,7 @@ mod tests {
 
     use super::*;
 
+    #[cfg(not(windows))]
     fn shell_plan(script: &str, directory: &Path) -> GitCommandPlan {
         GitCommandPlan {
             program:          "sh".to_string(),
@@ -583,13 +584,69 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    fn shell_plan(script: &str, directory: &Path) -> GitCommandPlan {
+        use base64::Engine as _;
+
+        let encoded = base64::engine::general_purpose::STANDARD.encode(
+            format!("$ProgressPreference = 'SilentlyContinue'\n{script}")
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<u8>>(),
+        );
+        let program = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        GitCommandPlan {
+            program: program.to_string_lossy().into_owned(),
+            args: vec![
+                "-NoLogo".to_string(),
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-EncodedCommand".to_string(),
+                encoded,
+            ],
+            env: vec![
+                ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
+                ("GIT_CONFIG_GLOBAL".to_string(), "NUL".to_string()),
+            ],
+            current_dir:      Some(directory.to_path_buf()),
+            timeout:          Duration::from_secs(5),
+            sensitive_values: vec![],
+        }
+    }
+
+    #[cfg(not(windows))]
+    const CAPTURE_SCRIPT: &str =
+        "printf '%s' \"$TEST_CAPTURE_VALUE\"; head -c 200000 /dev/zero; printf '\\377'";
+    #[cfg(windows)]
+    const CAPTURE_SCRIPT: &str = concat!(
+        "$out = [Console]::OpenStandardOutput(); ",
+        "$bytes = [Text.Encoding]::UTF8.GetBytes($env:TEST_CAPTURE_VALUE); ",
+        "$out.Write($bytes, 0, $bytes.Length); ",
+        "$zeros = New-Object byte[] 200000; ",
+        "$out.Write($zeros, 0, $zeros.Length); ",
+        "$out.Write([byte[]]@(255), 0, 1); ",
+        "$out.Flush()"
+    );
+    #[cfg(not(windows))]
+    const DIAGNOSTIC_SCRIPT: &str = "printf stdout; printf '%s' \"$TEST_CAPTURE_VALUE\" >&2; exit 7";
+    #[cfg(windows)]
+    const DIAGNOSTIC_SCRIPT: &str =
+        "[Console]::Out.Write('stdout'); [Console]::Error.Write($env:TEST_CAPTURE_VALUE); exit 7";
+    #[cfg(not(windows))]
+    const EXIT_ZERO_SCRIPT: &str = "exit 0";
+    #[cfg(windows)]
+    const EXIT_ZERO_SCRIPT: &str = "exit 0";
+
     #[tokio::test]
     async fn git_plan_capture_preserves_bytes_environment_and_diagnostics() {
         let temp = TempDir::new().unwrap();
-        let mut plan = shell_plan(
-            "printf '%s' \"$TEST_CAPTURE_VALUE\"; head -c 200000 /dev/zero; printf '\\377'",
-            temp.path(),
-        );
+        let mut plan = shell_plan(CAPTURE_SCRIPT, temp.path());
         plan.env.push((
             "TEST_CAPTURE_VALUE".to_string(),
             "literal $(command)".to_string(),
@@ -599,10 +656,7 @@ mod tests {
         assert_eq!(output.len(), 200_019);
         assert_eq!(output.last(), Some(&255));
 
-        let mut plan = shell_plan(
-            "printf stdout; printf '%s' \"$TEST_CAPTURE_VALUE\" >&2; exit 7",
-            temp.path(),
-        );
+        let mut plan = shell_plan(DIAGNOSTIC_SCRIPT, temp.path());
         let secret = "fixture-secret-value";
         plan.env
             .push(("TEST_CAPTURE_VALUE".to_string(), secret.to_string()));
@@ -612,7 +666,7 @@ mod tests {
         assert!(!message.contains(secret));
         assert!(message.ends_with("REDACTED"));
 
-        let mut plan = shell_plan("exit 0", temp.path());
+        let mut plan = shell_plan(EXIT_ZERO_SCRIPT, temp.path());
         plan.program = "/nonexistent/fabro-test-git".to_string();
         let error = run_git_plan(plan).await.unwrap_err();
         assert!(Error::source(&error).unwrap().is::<std::io::Error>());

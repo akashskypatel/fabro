@@ -1669,26 +1669,78 @@ mod tests {
         validate_for_test(state, prepared, &providers)
     }
 
+    #[cfg(not(windows))]
+    fn capture_script_command(script: &str) -> CaptureCommand {
+        let mut command = CaptureCommand::new("sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[cfg(windows)]
+    fn capture_script_command(script: &str) -> CaptureCommand {
+        use base64::Engine as _;
+
+        let encoded = base64::engine::general_purpose::STANDARD.encode(
+            format!("$ProgressPreference = 'SilentlyContinue'\n{script}")
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<u8>>(),
+        );
+        let program = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        let mut command = CaptureCommand::new(program);
+        command.args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-EncodedCommand",
+            &encoded,
+        ]);
+        command
+    }
+
+    #[cfg(not(windows))]
+    const STDERR_SCRIPT: &str = "printf stdout; printf stderr >&2; exit 7";
+    #[cfg(windows)]
+    const STDERR_SCRIPT: &str =
+        "[Console]::Out.Write('stdout'); [Console]::Error.Write('stderr'); exit 7";
+    #[cfg(not(windows))]
+    const STDOUT_SCRIPT: &str = "printf stdout; exit 7";
+    #[cfg(windows)]
+    const STDOUT_SCRIPT: &str = "[Console]::Out.Write('stdout'); exit 7";
+    #[cfg(not(windows))]
+    const LARGE_STDERR_SCRIPT: &str = "head -c 200000 /dev/zero | tr '\\0' x >&2; exit 7";
+    #[cfg(windows)]
+    const LARGE_STDERR_SCRIPT: &str = "[Console]::Error.Write('x' * 200000); exit 7";
+    #[cfg(not(windows))]
+    const EXIT_SCRIPT: &str = "exit 7";
+    #[cfg(windows)]
+    const EXIT_SCRIPT: &str = "exit 7";
+
     #[tokio::test]
     async fn ls_remote_capture_keeps_diagnostic_precedence_and_unlimited_output() {
-        for (script, expected) in [
-            ("printf stdout; printf stderr >&2; exit 7", "stderr"),
-            ("printf stdout; exit 7", "stdout"),
-        ] {
-            let mut command = CaptureCommand::new("sh");
-            command.args(["-c", script]);
-            assert_eq!(super::run_ls_remote(command).await.unwrap_err(), expected);
+        for (script, expected) in [(STDERR_SCRIPT, "stderr"), (STDOUT_SCRIPT, "stdout")] {
+            assert_eq!(
+                super::run_ls_remote(capture_script_command(script))
+                    .await
+                    .unwrap_err(),
+                expected
+            );
         }
-        let mut command = CaptureCommand::new("sh");
-        command.args(["-c", "head -c 200000 /dev/zero | tr '\\0' x >&2; exit 7"]);
         assert_eq!(
-            super::run_ls_remote(command).await.unwrap_err().len(),
+            super::run_ls_remote(capture_script_command(LARGE_STDERR_SCRIPT))
+                .await
+                .unwrap_err()
+                .len(),
             200_000
         );
-        let mut command = CaptureCommand::new("sh");
-        command.args(["-c", "exit 7"]);
         assert!(
-            super::run_ls_remote(command)
+            super::run_ls_remote(capture_script_command(EXIT_SCRIPT))
                 .await
                 .unwrap_err()
                 .starts_with("git ls-remote exited with status")
