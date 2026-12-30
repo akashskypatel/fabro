@@ -1,0 +1,167 @@
+From 92949ad0a922e9fc8688f492650c24562620bb81 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Wed, 30 Dec 2026 06:57:24 -0800
+Subject: [PATCH] Reject volume roots and redirected paths for managed Windows
+ workspaces
+
+---
+ crates/sandbox-driver-host/src/exec.rs |  2 ++
+ crates/sandbox-driver-host/src/fs.rs   | 43 ++++++++++++++++++++++++++
+ crates/sandbox-driver-host/src/lib.rs  |  6 ++++
+ crates/sandbox-driver-host/tests/fs.rs | 38 +++++++++++++++++++++++
+ 4 files changed, 89 insertions(+)
+
+diff --git a/crates/sandbox-driver-host/src/exec.rs b/crates/sandbox-driver-host/src/exec.rs
+index 604cd7f..588942e 100644
+--- a/crates/sandbox-driver-host/src/exec.rs
++++ b/crates/sandbox-driver-host/src/exec.rs
+@@ -216,6 +216,8 @@ impl HostExec {
+             return Err(crate::shell_guard::refusal(&decision));
+         }
+         if self.recreate_missing_workspace {
++            #[cfg(windows)]
++            crate::fs::check_managed_root(&self.working_dir).await?;
+             fs::create_dir_all(&self.working_dir)
+                 .await
+                 .map_err(|error| Error::io("recreating managed workspace", error))?;
+diff --git a/crates/sandbox-driver-host/src/fs.rs b/crates/sandbox-driver-host/src/fs.rs
+index ac26ccb..0c9c4b2 100644
+--- a/crates/sandbox-driver-host/src/fs.rs
++++ b/crates/sandbox-driver-host/src/fs.rs
+@@ -57,6 +57,38 @@ fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+         != 0
+ }
+ 
++/// A managed root is subject to recursive cleanup. Reject an existing
++/// junction before canonicalization can turn its target into an owned path.
++/// Check the ancestors as well, including when the leaf must be recreated.
++#[cfg(windows)]
++pub(crate) async fn check_managed_root(path: &Path) -> Result<()> {
++    let absolute = std::path::absolute(path)
++        .map_err(io_error("resolving managed workspace"))?;
++    if absolute.parent().is_none() {
++        return Err(Error::invalid_spec(
++            "working_directory",
++            "a volume root cannot be a managed workspace",
++        ));
++    }
++    // Walk from the volume down so even inspecting a child cannot cross
++    // an already-present redirection in its parent.
++    let prefixes: Vec<_> = absolute.ancestors().filter(|p| p.parent().is_some()).collect();
++    for prefix in prefixes.into_iter().rev() {
++        match fs::symlink_metadata(prefix).await {
++            Ok(meta) if is_reparse_point(&meta) => {
++                return Err(Error::invalid_spec(
++                    "working_directory",
++                    format!("managed workspace traverses a reparse point: {}", prefix.display()),
++                ));
++            }
++            Ok(_) => {}
++            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
++            Err(error) => return Err(Error::io("checking managed workspace", error)),
++        }
++    }
++    Ok(())
++}
++
+ fn io_error(context: impl Into<String>) -> impl FnOnce(io::Error) -> Error {
+     let context = context.into();
+     move |error| Error::io(context, error)
+@@ -372,3 +404,14 @@ impl Filesystem for HostFs {
+             .map_err(io_error(format!("downloading {}", full.display())))
+     }
+ }
++
++#[cfg(all(test, windows))]
++#[tokio::test]
++async fn managed_root_rejects_the_volume_itself() {
++    let temp = std::env::temp_dir();
++    let volume = temp.ancestors().last().expect("volume");
++    assert!(matches!(
++        check_managed_root(volume).await,
++        Err(Error::InvalidSpec { field, .. }) if field == "working_directory"
++    ));
++}
+diff --git a/crates/sandbox-driver-host/src/lib.rs b/crates/sandbox-driver-host/src/lib.rs
+index 045552d..3e4a341 100644
+--- a/crates/sandbox-driver-host/src/lib.rs
++++ b/crates/sandbox-driver-host/src/lib.rs
+@@ -410,6 +410,8 @@ impl WorkspacePlan {
+                 WorkspaceOwnership::Designated,
+             )),
+             Self::ManagedNamed(path) => {
++                #[cfg(windows)]
++                fs::check_managed_root(&path).await?;
+                 tokio_fs::create_dir_all(&path)
+                     .await
+                     .map_err(|e| Error::io("creating managed host workspace", e))?;
+@@ -420,6 +422,8 @@ impl WorkspacePlan {
+             }
+             Self::ManagedFresh => {
+                 let path = registry::resource_dir(root, id)?.join("workspace");
++                #[cfg(windows)]
++                fs::check_managed_root(&path).await?;
+                 tokio_fs::create_dir_all(&path).await.map_err(|error| {
+                     Error::io(
+                         format!("creating managed workspace {}", path.display()),
+@@ -947,6 +951,8 @@ impl HostSandbox {
+         if self.record.ownership != WorkspaceOwnership::Managed {
+             return Ok(());
+         }
++        #[cfg(windows)]
++        fs::check_managed_root(&self.record.workspace).await?;
+         match tokio_fs::remove_dir_all(&self.record.workspace).await {
+             Ok(()) => Ok(()),
+             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+diff --git a/crates/sandbox-driver-host/tests/fs.rs b/crates/sandbox-driver-host/tests/fs.rs
+index 599d2dd..45e69a3 100644
+--- a/crates/sandbox-driver-host/tests/fs.rs
++++ b/crates/sandbox-driver-host/tests/fs.rs
+@@ -234,6 +234,44 @@ mod windows_junctions {
+         path.replace('\\', "/")
+     }
+ 
++    #[tokio::test]
++    async fn managed_workspace_never_adopts_a_junction_target() -> io::Result<()> {
++        use sandbox_driver::{Error, WorkspaceOwnership};
++
++        let outside = TempRoot::new("caller")?;
++        let marker = outside.path().join("sentinel");
++        std::fs::write(&marker, b"caller")?;
++        let root = TempRoot::new("managed")?;
++        let path = root.path().join("work");
++        let provider = HostProvider::with_registry(root.path().join("registry"))
++            .await.expect("registry");
++        let mut spec = SandboxSpec::new(SandboxSource::HostDirectory)
++            .working_directory(path.to_string_lossy().into_owned());
++        spec.workspace_ownership = Some(WorkspaceOwnership::Managed);
++
++        create_junction(&path, outside.path())?;
++        assert!(matches!(provider.create(&spec, None).await,
++            Err(Error::InvalidSpec { field, .. }) if field == "working_directory"));
++        let nested = spec.clone().working_directory(path.join("missing").to_string_lossy().into_owned());
++        assert!(matches!(provider.create(&nested, None).await,
++            Err(Error::InvalidSpec { field, .. }) if field == "working_directory"));
++        assert!(!outside.path().join("missing").exists());
++        assert_eq!(std::fs::read(&marker)?, b"caller");
++        std::fs::remove_dir(&path)?;
++
++        let sandbox = provider.create(&spec, None).await.expect("managed directory");
++        std::fs::remove_dir(&path)?;
++        create_junction(&path, outside.path())?;
++        let probe = sandbox_driver::ExecSpec::new("cmd.exe").args(["/d", "/c", "cd"]);
++        assert!(matches!(sandbox.exec().run(&probe).await,
++            Err(Error::InvalidSpec { field, .. }) if field == "working_directory"));
++        assert!(sandbox.delete().await.is_err(), "refuse a redirected root");
++        assert_eq!(std::fs::read(&marker)?, b"caller");
++        std::fs::remove_dir(&path)?;
++        sandbox.delete().await.expect("missing managed directory");
++        Ok(())
++    }
++
+     #[tokio::test]
+     async fn list_dir_and_native_search_never_follow_directory_junctions() -> io::Result<()> {
+         let outside = TempRoot::new("outside")?;
+-- 
+2.56.1.windows.2
+
