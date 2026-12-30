@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Output;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -540,6 +540,16 @@ fn session_paths_for_run_id(run_id: Option<&str>) -> (SessionMode, String, Sessi
     })
 }
 
+/// Scratch directory on the same volume as the checkout, so relative
+/// `ManifestPath`s can reach test fixtures on Windows as they do on Unix.
+#[must_use]
+pub fn test_scratch_dir() -> PathBuf {
+    short_session_base_dir()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir)
+}
+
 fn short_session_base_dir() -> PathBuf {
     #[cfg(unix)]
     {
@@ -547,6 +557,21 @@ fn short_session_base_dir() -> PathBuf {
     }
     #[cfg(not(unix))]
     {
+        // Keep test scratch on the same volume as the checkout's fixtures:
+        // on Windows `TEMP` is often on C: while the repository is on D:,
+        // and `ManifestPath` cannot express a cross-volume relative path.
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        if let Some(Component::Prefix(prefix)) = manifest.components().next()
+            && let Some(drive) = prefix
+                .as_os_str()
+                .to_str()
+                .and_then(|text| text.strip_suffix(':'))
+        {
+            let candidate = PathBuf::from(format!("{drive}:/tmp/fx"));
+            if std::fs::create_dir_all(&candidate).is_ok() {
+                return candidate;
+            }
+        }
         std::env::temp_dir().join("fabro-test")
     }
 }
@@ -1568,10 +1593,18 @@ impl TestContext {
         // Budget: TMPDIR (~49) + prefix + suffix (~6) + /home/fabro-data/fabro.sock
         // (27) < 104
         let label = &test_name[..test_name.len().min(16)];
-        let context_root = tempfile::Builder::new()
-            .prefix(&format!(".ft-{label}-"))
-            .tempdir()
-            .expect("failed to create temp dir");
+        let prefix = format!(".ft-{label}-");
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(&prefix);
+        #[cfg(not(unix))]
+        let context_root = match short_session_base_dir().parent() {
+            Some(parent) => builder
+                .tempdir_in(parent)
+                .expect("failed to create temp dir"),
+            None => builder.tempdir().expect("failed to create temp dir"),
+        };
+        #[cfg(unix)]
+        let context_root = builder.tempdir().expect("failed to create temp dir");
         let root_path = context_root.path().to_path_buf();
         let (_, test_run_id, session_paths) = session_paths();
         NEXTEST_REAPED.get_or_init(|| reap_stale_session_roots(SessionMode::Nextest));
@@ -3189,6 +3222,18 @@ mod tests {
         assert_eq!(try_with_stale_session_lock(&session, || 2), Some(2));
     }
 
+    #[cfg(not(unix))]
+    #[test]
+    fn session_base_shares_the_checkout_volume() {
+        let base = short_session_base_dir();
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert_eq!(
+            base.components().next(),
+            manifest.components().next(),
+            "test scratch must share the checkout volume so fixtures and cwd have a portable manifest path"
+        );
+    }
+
     #[test]
     fn session_paths_share_nextest_storage_dir() {
         let (_, run_id, paths) = session_paths_for_run_id(Some("nextest-run-123"));
@@ -3196,7 +3241,7 @@ mod tests {
         #[cfg(unix)]
         let expected_base = PathBuf::from("/tmp/fx");
         #[cfg(not(unix))]
-        let expected_base = std::env::temp_dir().join("fabro-test");
+        let expected_base = short_session_base_dir();
         assert_eq!(paths.root, expected_base.join("n-nextestrun12"));
         assert_eq!(paths.server.storage_dir, paths.root.join("storage"));
         assert_eq!(paths.server.socket_path, paths.root.join("fabro.sock"));
@@ -3209,7 +3254,7 @@ mod tests {
         #[cfg(unix)]
         let expected_base = PathBuf::from("/tmp/fx");
         #[cfg(not(unix))]
-        let expected_base = std::env::temp_dir().join("fabro-test");
+        let expected_base = short_session_base_dir();
         assert_eq!(paths.root, expected_base.join(format!("p-{}", current_pid())));
         assert_eq!(paths.server.storage_dir, paths.root.join("storage"));
         assert_eq!(paths.server.socket_path, paths.root.join("fabro.sock"));

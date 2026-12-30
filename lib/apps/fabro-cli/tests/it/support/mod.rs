@@ -136,7 +136,9 @@ pub(crate) struct LightweightCli {
 impl LightweightCli {
     pub(crate) fn new() -> Self {
         Self {
-            home_dir: tempfile::tempdir().expect("temp home dir should exist"),
+            home_dir: tempfile::Builder::new()
+                .tempdir_in(fabro_test::test_scratch_dir())
+                .expect("temp home dir should exist"),
         }
     }
 

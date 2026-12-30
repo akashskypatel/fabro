@@ -834,8 +834,13 @@ fn normalize_absolute_path(base_dir: &Path, reference: &str) -> Option<PathBuf> 
 }
 
 fn manifest_path_from_absolute(path: &Path, cwd: &Path) -> Result<ManifestPath> {
-    ManifestPath::from_absolute(path, cwd)
-        .ok_or_else(|| anyhow!("Failed to compute manifest path for {}", path.display()))
+    ManifestPath::from_absolute(path, cwd).ok_or_else(|| {
+        anyhow!(
+            "Failed to compute manifest path for {} relative to {}",
+            path.display(),
+            cwd.display()
+        )
+    })
 }
 
 pub fn manifest_args_is_empty(args: &types::ManifestArgs) -> bool {
