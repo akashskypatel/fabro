@@ -1,0 +1,63 @@
+From a89323b710f84a36b248aecec39ec64607e0e1bf Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Wed, 30 Dec 2026 02:14:24 -0800
+Subject: [PATCH] Report Bash background services as unavailable on native
+ Windows Host
+
+---
+ crates/sandbox-driver-host/src/lib.rs    | 12 +++++++-----
+ crates/sandbox-driver-host/tests/host.rs | 11 +++++++++++
+ 2 files changed, 18 insertions(+), 5 deletions(-)
+
+diff --git a/crates/sandbox-driver-host/src/lib.rs b/crates/sandbox-driver-host/src/lib.rs
+index 6016413..096470f 100644
+--- a/crates/sandbox-driver-host/src/lib.rs
++++ b/crates/sandbox-driver-host/src/lib.rs
+@@ -16,10 +16,10 @@
+ //! `workspace_ownership: Managed` transfers ownership of a named directory;
+ //! without it, a named directory remains designated.
+ //!
+-//! The Host provider advertises normalized Search, Git, and
+-//! background-services facets. The host environment must therefore provide
+-//! the commands documented by [`sandbox_driver::Search`] (except on Windows) and
+-//! [`sandbox_driver::Services`], plus `git`, on `PATH`.
++//! Host provides Search and Git. Windows uses native search and does not
++//! offer Bash-based background services. Other platforms require the tools
++//! documented by [`sandbox_driver::Search`] and [`sandbox_driver::Services`].
++//! Git requires `git` on `PATH`.
+ //!
+ //! # Runtime behavior
+ //!
+@@ -492,7 +492,9 @@ fn host_capabilities() -> Capabilities {
+     caps.search.supported = true;
+     caps.search.native = cfg!(windows);
+     caps.git.supported = true;
+-    caps.services.supported = true;
++    // The Services contract accepts Bash source. The native Windows Host
++    // refuses implicit POSIX shells and cannot run that service backend.
++    caps.services.supported = !cfg!(windows);
+     // A port inside a host sandbox is a port on this machine.
+     caps.access.preview_urls = true;
+     caps
+diff --git a/crates/sandbox-driver-host/tests/host.rs b/crates/sandbox-driver-host/tests/host.rs
+index a23820b..d192a54 100644
+--- a/crates/sandbox-driver-host/tests/host.rs
++++ b/crates/sandbox-driver-host/tests/host.rs
+@@ -1492,3 +1492,14 @@ async fn a_failed_persist_leaves_admission_with_the_live_state() {
+     sandbox.delete().await.expect("delete");
+     tokio_fs::remove_dir_all(root).await.expect("cleanup");
+ }
++
++#[cfg(windows)]
++#[tokio::test]
++async fn native_host_does_not_offer_bash_services() {
++    let provider = HostProvider::new();
++    assert!(!provider.capabilities().supports(Capability::Services));
++    let sandbox = provider.create(&host_spec(), None).await.expect("create");
++    assert!(!sandbox.capabilities().supports(Capability::Services));
++    assert!(sandbox.services().is_none());
++    sandbox.delete().await.expect("delete");
++}
+-- 
+2.56.1.windows.2
+

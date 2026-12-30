@@ -1,0 +1,526 @@
+From dbf4e11ae54c305104dc59e65b61de264a16be6d Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Wed, 30 Dec 2026 02:00:45 -0800
+Subject: [PATCH] Use native Host search and honor Windows environment
+ precedence and capabilities
+
+---
+ Cargo.lock                               |   2 +
+ crates/sandbox-driver-host/Cargo.toml    |   2 +
+ crates/sandbox-driver-host/src/exec.rs   |  17 +-
+ crates/sandbox-driver-host/src/lib.rs    |  27 ++-
+ crates/sandbox-driver-host/src/search.rs | 199 +++++++++++++++++++++++
+ crates/sandbox-driver-host/tests/host.rs | 128 +++++++++++----
+ 6 files changed, 335 insertions(+), 40 deletions(-)
+ create mode 100644 crates/sandbox-driver-host/src/search.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index ecc9769..4fb9d34 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2304,7 +2304,9 @@ dependencies = [
+  "anyhow",
+  "async-trait",
+  "fs2",
++ "globset",
+  "nix",
++ "regex",
+  "sandbox-driver",
+  "sandbox-driver-conformance",
+  "sandbox-driver-protocol",
+diff --git a/crates/sandbox-driver-host/Cargo.toml b/crates/sandbox-driver-host/Cargo.toml
+index f56625f..a77744e 100644
+--- a/crates/sandbox-driver-host/Cargo.toml
++++ b/crates/sandbox-driver-host/Cargo.toml
+@@ -30,6 +30,8 @@ nix = { workspace = true, features = ["fs", "hostname"] }
+ 
+ [target.'cfg(windows)'.dependencies]
+ fs2.workspace = true
++globset.workspace = true
++regex = "1"
+ # Direct edge (windows-sys was only transitive before). Keep 0.61 to match
+ # fabro-proc's win32 module; 0.61.2 is already in the lock, so no new version.
+ windows-sys = { version = "0.61", features = [
+diff --git a/crates/sandbox-driver-host/src/exec.rs b/crates/sandbox-driver-host/src/exec.rs
+index 10e441d..35edfe0 100644
+--- a/crates/sandbox-driver-host/src/exec.rs
++++ b/crates/sandbox-driver-host/src/exec.rs
+@@ -72,6 +72,19 @@ fn inherited_var_is_sensitive(key: &str) -> bool {
+         || lower.ends_with("_credential")
+ }
+ 
++// Remove older spellings before merging each layer. Otherwise sorting a
++// BTreeMap can make inherited Path win over a command's explicit PATH.
++fn overlay(env: &mut BTreeMap<String, String>, key: &str, value: &str) {
++    #[cfg(windows)]
++    {
++        let name: Vec<_> = key.encode_utf16().collect();
++        env.retain(|old, _| {
++            !crate::win32::compare_env_keys(&old.encode_utf16().collect::<Vec<_>>(), &name).is_eq()
++        });
++    }
++    env.insert(key.to_owned(), value.to_owned());
++}
++
+ /// The environment a host command starts from: the inherited process env
+ /// through the fail-closed secret filter, with `base_env` overlaid.
+ /// [`crate::HostSandbox::environment`] reports exactly this, so a caller
+@@ -88,7 +101,7 @@ pub(crate) fn effective_env(base_env: &BTreeMap<String, String>) -> BTreeMap<Str
+     }
+     for (key, value) in base_env {
+         if key != BASH_ENV_VAR {
+-            env.insert(key.clone(), value.clone());
++            overlay(&mut env, key, value);
+         }
+     }
+     env
+@@ -189,7 +202,7 @@ impl HostExec {
+         // the guard and the spawn see the same variables.
+         let mut child_env = effective_env(&self.base_env);
+         for (key, value) in env {
+-            child_env.insert(key.clone(), value.clone());
++            overlay(&mut child_env, key, value);
+         }
+ 
+         // Refuse silent WSL delegation before any side effect: on Windows a
+diff --git a/crates/sandbox-driver-host/src/lib.rs b/crates/sandbox-driver-host/src/lib.rs
+index 5c205f2..6016413 100644
+--- a/crates/sandbox-driver-host/src/lib.rs
++++ b/crates/sandbox-driver-host/src/lib.rs
+@@ -18,7 +18,7 @@
+ //!
+ //! The Host provider advertises normalized Search, Git, and
+ //! background-services facets. The host environment must therefore provide
+-//! the commands documented by [`sandbox_driver::Search`] and
++//! the commands documented by [`sandbox_driver::Search`] (except on Windows) and
+ //! [`sandbox_driver::Services`], plus `git`, on `PATH`.
+ //!
+ //! # Runtime behavior
+@@ -59,6 +59,8 @@ mod registry;
+ mod runtime;
+ mod shell_guard;
+ #[cfg(windows)]
++mod search;
++#[cfg(windows)]
+ mod win32;
+ 
+ use std::collections::{BTreeMap, HashMap, HashSet};
+@@ -486,8 +488,9 @@ fn host_capabilities() -> Capabilities {
+     caps.fs.native = true;
+     caps.fs.upload = true;
+     caps.fs.download = true;
+-    caps.fs.permissions = true;
++    caps.fs.permissions = cfg!(unix);
+     caps.search.supported = true;
++    caps.search.native = cfg!(windows);
+     caps.git.supported = true;
+     caps.services.supported = true;
+     // A port inside a host sandbox is a port on this machine.
+@@ -976,13 +979,18 @@ impl Sandbox for HostSandbox {
+ 
+     #[tracing::instrument(skip_all, fields(provider_kind = "host", sandbox_id = %self.record.id), err)]
+     async fn platform_info(&self) -> Result<PlatformInfo> {
++        #[cfg(windows)]
++        let query = {
++            let Some(system) = win32::system_search_dirs().next() else {
++                return Ok(PlatformInfo::new(env::consts::OS, env::consts::ARCH, ""));
++            };
++            ExecSpec::new(system.join("cmd.exe").to_string_lossy()).args(["/d", "/c", "ver"])
++        };
++        #[cfg(not(windows))]
++        let query = ExecSpec::new("uname").arg("-r");
+         let version = self
+             .exec
+-            .run(
+-                &ExecSpec::new("uname")
+-                    .arg("-r")
+-                    .timeout(Duration::from_secs(10)),
+-            )
++            .run(&query.timeout(Duration::from_secs(10)))
+             .await
+             .map(|result| result.stdout_lossy().trim().to_owned())
+             .unwrap_or_default();
+@@ -1023,6 +1031,11 @@ impl Sandbox for HostSandbox {
+         &self.fs
+     }
+ 
++    #[cfg(windows)]
++    fn provider_search(&self) -> Option<&dyn sandbox_driver::Search> {
++        Some(self)
++    }
++
+     fn preview_urls(&self) -> Option<&dyn PreviewUrls> {
+         Some(&HostPreview)
+     }
+diff --git a/crates/sandbox-driver-host/src/search.rs b/crates/sandbox-driver-host/src/search.rs
+new file mode 100644
+index 0000000..1c33fdf
+--- /dev/null
++++ b/crates/sandbox-driver-host/src/search.rs
+@@ -0,0 +1,199 @@
++//! Windows Host search without a POSIX shell. Do not descend through junctions
++//! or other reparse points, including a link in a relative traversal root.
++
++use std::fs::{self, File, Metadata};
++use std::io::{self, BufRead, BufReader};
++use std::os::windows::fs::MetadataExt;
++use std::path::{Path, PathBuf};
++
++use async_trait::async_trait;
++use globset::{GlobBuilder, GlobMatcher};
++use regex::RegexBuilder;
++use sandbox_driver::{Error, GrepMatch, GrepOptions, Result, Search, WalkOptions, WalkedFile};
++use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
++
++use crate::HostSandbox;
++
++fn matcher(pattern: &str) -> Result<GlobMatcher> {
++    GlobBuilder::new(pattern)
++        .literal_separator(true)
++        .build()
++        .map(|glob| glob.compile_matcher())
++        .map_err(|error| Error::invalid_spec("pattern", error.to_string()))
++}
++
++fn metadata(path: &Path) -> io::Result<Option<Metadata>> {
++    match fs::symlink_metadata(path) {
++        Ok(info) if info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 => Ok(None),
++        Ok(info) => Ok(Some(info)),
++        Err(e)
++            if matches!(
++                e.kind(),
++                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
++            ) =>
++        {
++            Ok(None)
++        }
++        Err(e) => Err(e),
++    }
++}
++
++fn resolve(workspace: &Path, base: &Path) -> io::Result<Option<PathBuf>> {
++    if base.is_absolute() {
++        return Ok(Some(base.to_owned()));
++    }
++    let mut root = workspace.to_owned();
++    for component in base.components() {
++        root.push(component);
++        if metadata(&root)?.is_none() {
++            return Ok(None);
++        }
++    }
++    Ok(Some(root))
++}
++
++fn portable(path: &Path) -> String {
++    path.to_string_lossy().replace('\\', "/")
++}
++
++// A false visitor result stops enumeration as soon as grep reaches its limit.
++fn visit(
++    root: &Path,
++    options: &WalkOptions,
++    mut visitor: impl FnMut(&Path, &Path, u64) -> io::Result<bool>,
++) -> io::Result<()> {
++    let mut stack = vec![(PathBuf::new(), 0)];
++    while let Some((relative, depth)) = stack.pop() {
++        if options.max_depth.is_some_and(|limit| depth >= limit) {
++            continue;
++        }
++        for item in fs::read_dir(root.join(&relative))? {
++            let entry = item?;
++            let name = entry.file_name();
++            let child = relative.join(&name);
++            let Some(info) = metadata(&entry.path())? else {
++                continue;
++            };
++            if info.is_dir() {
++                if !options
++                    .exclude_dirs
++                    .iter()
++                    .any(|excluded| name == excluded.as_str())
++                {
++                    stack.push((child, depth + 1));
++                }
++            } else if info.is_file() && !visitor(&entry.path(), &child, info.len())? {
++                return Ok(());
++            }
++        }
++    }
++    Ok(())
++}
++
++async fn blocking<T: Send + 'static>(
++    work: impl FnOnce() -> io::Result<T> + Send + 'static,
++) -> Result<T> {
++    tokio::task::spawn_blocking(work)
++        .await
++        .map_err(|e| Error::io("joining host search", io::Error::other(e)))?
++        .map_err(|e| Error::io("searching host workspace", e))
++}
++
++#[async_trait]
++impl Search for HostSandbox {
++    async fn walk(&self, base: &str, options: &WalkOptions) -> Result<Vec<WalkedFile>> {
++        let workspace = self.record.workspace.clone();
++        let base = PathBuf::from(base);
++        let options = options.clone();
++        blocking(move || {
++            let mut files = Vec::new();
++            if let Some(root) = resolve(&workspace, &base)?
++                && metadata(&root)?.is_some_and(|info| info.is_dir())
++            {
++                visit(&root, &options, |_, relative, size| {
++                    files.push(WalkedFile::new(portable(relative), Some(size)));
++                    Ok(true)
++                })?;
++            }
++            files.sort_by(|a, b| a.path.cmp(&b.path));
++            Ok(files)
++        })
++        .await
++    }
++
++    async fn glob(&self, pattern: &str, base: &str) -> Result<Vec<String>> {
++        let glob = matcher(pattern)?;
++        Ok(self
++            .walk(base, &WalkOptions::default())
++            .await?
++            .into_iter()
++            .map(|f| f.path)
++            .filter(|path| glob.is_match(path))
++            .collect())
++    }
++
++    async fn grep(
++        &self,
++        pattern: &str,
++        path: &str,
++        options: &GrepOptions,
++    ) -> Result<Vec<GrepMatch>> {
++        let regex = RegexBuilder::new(pattern)
++            .case_insensitive(options.case_insensitive)
++            .build()
++            .map_err(|e| Error::invalid_spec("pattern", e.to_string()))?;
++        let include = options.include.as_deref().map(matcher).transpose()?;
++        let limit = options.max_matches.unwrap_or(usize::MAX);
++        let workspace = self.record.workspace.clone();
++        let base = PathBuf::from(path);
++        blocking(move || {
++            let mut hits = Vec::new();
++            let Some(root) = resolve(&workspace, &base)? else {
++                return Ok(hits);
++            };
++            let Some(info) = metadata(&root)? else {
++                return Ok(hits);
++            };
++            if limit == 0 {
++                return Ok(hits);
++            }
++            let mut scan = |file: &Path, relative: &Path, _: u64| {
++                let name = relative.file_name().unwrap_or_default();
++                if include
++                    .as_ref()
++                    .is_some_and(|g| !g.is_match(relative) && !g.is_match(name))
++                {
++                    return Ok(true);
++                }
++                let display = if info.is_file() {
++                    base.clone()
++                } else {
++                    base.join(relative)
++                };
++                let start = hits.len();
++                for (index, line) in BufReader::new(File::open(file)?).split(b'\n').enumerate() {
++                    let bytes = line?;
++                    if bytes.contains(&0) {
++                        hits.truncate(start);
++                        break;
++                    }
++                    let text = String::from_utf8_lossy(bytes.strip_suffix(b"\r").unwrap_or(&bytes));
++                    if regex.is_match(&text) {
++                        hits.push(GrepMatch::new(portable(&display), index as u64 + 1, text));
++                        if hits.len() == limit {
++                            return Ok(false);
++                        }
++                    }
++                }
++                Ok(true)
++            };
++            if info.is_file() {
++                scan(&root, &base, info.len())?;
++            } else if info.is_dir() {
++                visit(&root, &WalkOptions::default(), &mut scan)?;
++            }
++            Ok(hits)
++        })
++        .await
++    }
++}
+diff --git a/crates/sandbox-driver-host/tests/host.rs b/crates/sandbox-driver-host/tests/host.rs
+index e7bb6cf..a23820b 100644
+--- a/crates/sandbox-driver-host/tests/host.rs
++++ b/crates/sandbox-driver-host/tests/host.rs
+@@ -387,35 +387,66 @@ async fn exec_never_sources_bash_env() {
+ #[tokio::test]
+ async fn exec_resolves_the_program_through_the_spec_path() {
+     let provider = HostProvider::new();
+-    let sandbox = provider.create(&host_spec(), None).await.expect("create");
++    let spec = host_spec();
++    #[cfg(windows)]
++    let spec = {
++        let mut spec = spec;
++        spec.env.insert("Path".into(), "missing-base-path".into());
++        spec
++    };
++    let sandbox = provider.create(&spec, None).await.expect("create");
+ 
+     // A bare program comes from the command's own PATH, so a spec that
+     // sets PATH chooses where its program is found.
+-    let bin = format!("{}/bin", sandbox.working_directory());
+-    sandbox
+-        .fs()
+-        .write("bin/hello", b"#!/bin/sh\nprintf from-spec-path\n")
+-        .await
+-        .expect("write");
+-    sandbox
+-        .fs()
+-        .set_permissions("bin/hello", 0o755)
+-        .await
+-        .expect("chmod");
+-    let spec = ExecSpec::new("hello")
+-        .env_var("PATH", &bin)
+-        .timeout(Duration::from_secs(10));
+-    let result = sandbox.exec().run(&spec).await.expect("exec");
+-    assert!(result.success(), "stderr: {}", result.stderr_lossy());
+-    assert_eq!(result.stdout_lossy(), "from-spec-path");
+-
+-    // An absolute program needs no PATH at all.
+-    let spec = ExecSpec::new("/bin/echo")
+-        .arg("ok")
+-        .env_var("PATH", "/nonexistent")
+-        .timeout(Duration::from_secs(10));
+-    let result = sandbox.exec().run(&spec).await.expect("exec");
+-    assert_eq!(result.stdout_lossy(), "ok\n");
++    #[cfg(windows)]
++    {
++        let bin = Path::new(sandbox.working_directory()).join("test bin");
++        tokio_fs::create_dir(&bin).await.expect("create bin");
++        let cmd = PathBuf::from(env::var_os("SystemRoot").expect("SystemRoot"))
++            .join("System32").join("cmd.exe");
++        let hello = bin.join("hello.exe");
++        tokio_fs::copy(cmd, &hello).await.expect("copy command processor");
++        for (program, path) in [("hello", bin.as_path()), (hello.to_str().expect("path"), Path::new("missing"))] {
++            let spec = ExecSpec::new(program)
++                .args(["/d", "/c", "echo from-spec-path"])
++                .env_var("PATH", path.to_string_lossy())
++                .timeout(Duration::from_secs(10));
++            let result = sandbox.exec().run(&spec).await.expect("exec");
++            assert!(result.success(), "stderr: {}", result.stderr_lossy());
++            assert_eq!(result.stdout_lossy().trim_end(), "from-spec-path");
++        }
++        let platform = sandbox.platform_info().await.expect("platform");
++        assert_eq!(platform.os, "windows");
++        assert!(!platform.version.is_empty());
++    }
++    #[cfg(not(windows))]
++    {
++        let bin = format!("{}/bin", sandbox.working_directory());
++        sandbox
++            .fs()
++            .write("bin/hello", b"#!/bin/sh\nprintf from-spec-path\n")
++            .await
++            .expect("write");
++        sandbox
++            .fs()
++            .set_permissions("bin/hello", 0o755)
++            .await
++            .expect("chmod");
++        let spec = ExecSpec::new("hello")
++            .env_var("PATH", &bin)
++            .timeout(Duration::from_secs(10));
++        let result = sandbox.exec().run(&spec).await.expect("exec");
++        assert!(result.success(), "stderr: {}", result.stderr_lossy());
++        assert_eq!(result.stdout_lossy(), "from-spec-path");
++
++        // An absolute program needs no PATH at all.
++        let spec = ExecSpec::new("/bin/echo")
++            .arg("ok")
++            .env_var("PATH", "/nonexistent")
++            .timeout(Duration::from_secs(10));
++        let result = sandbox.exec().run(&spec).await.expect("exec");
++        assert_eq!(result.stdout_lossy(), "ok\n");
++    }
+ 
+     sandbox.delete().await.expect("delete");
+ }
+@@ -699,11 +730,21 @@ async fn filesystem_round_trips() {
+     let metadata = fs.metadata("nested/dir/file.txt").await.expect("metadata");
+     assert_eq!(metadata.size, 7);
+ 
+-    fs.set_permissions("nested/dir/file.txt", 0o600)
+-        .await
+-        .expect("chmod");
++    assert_eq!(sandbox.capabilities().fs.permissions, cfg!(unix));
++    let chmod = fs.set_permissions("nested/dir/file.txt", 0o600).await;
+     let metadata = fs.metadata("nested/dir/file.txt").await.expect("metadata");
+-    assert_eq!(metadata.mode, Some(0o600));
++    #[cfg(unix)]
++    {
++        chmod.expect("chmod");
++        assert_eq!(metadata.mode, Some(0o600));
++    }
++    #[cfg(not(unix))]
++    {
++        assert!(matches!(chmod, Err(Error::Unsupported {
++            capability: Capability::FsPermissions, ..
++        })));
++        assert_eq!(metadata.mode, None);
++    }
+ 
+     let entries = fs.list_dir(".", 3).await.expect("list");
+     assert!(entries.iter().any(|entry| entry.path.ends_with("file.txt")));
+@@ -734,7 +775,7 @@ async fn normalized_search_works_over_host_exec() {
+         .expect("write");
+ 
+     assert!(sandbox.capabilities().supports(Capability::Search));
+-    assert!(!sandbox.capabilities().search.native);
++    assert_eq!(sandbox.capabilities().search.native, cfg!(windows));
+     let search = sandbox.search().expect("search facet");
+     let matches = search
+         .grep("needle", ".", &GrepOptions::default())
+@@ -779,6 +820,31 @@ async fn normalized_search_works_over_host_exec() {
+         "files: {files:?}"
+     );
+ 
++    #[cfg(windows)]
++    {
++        let mut grep = GrepOptions::default();
++        grep.include = Some("*.rs".into());
++        grep.case_insensitive = true;
++        grep.max_matches = Some(1);
++        let hits = search.grep("NEE[D]LE", ".", &grep).await.expect("filtered grep");
++        assert_eq!(hits.len(), 1);
++        assert!(hits[0].path.ends_with("src/main.rs"));
++        assert_eq!(hits[0].line_number, 1);
++        assert_eq!(hits[0].line, "fn main() { needle(); }");
++        grep.max_matches = Some(0);
++        assert!(search.grep("needle", ".", &grep).await.expect("zero").is_empty());
++        assert!(search.grep("[", ".", &grep).await.is_err());
++        let one = search.grep("needle", "README.md", &GrepOptions::default()).await.expect("file grep");
++        assert_eq!(one.len(), 1);
++        assert_eq!(one[0].path, "README.md");
++        let mut options = options;
++        options.max_depth = Some(1);
++        assert_eq!(search.walk(".", &options).await.expect("depth").len(), 2);
++        options.max_depth = None;
++        options.exclude_dirs.push("src".into());
++        assert_eq!(search.walk(".", &options).await.expect("exclude").len(), 2);
++    }
++
+     sandbox.delete().await.expect("delete");
+ }
+ 
+-- 
+2.56.1.windows.2
+

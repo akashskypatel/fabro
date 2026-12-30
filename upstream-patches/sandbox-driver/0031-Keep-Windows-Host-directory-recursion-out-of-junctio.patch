@@ -1,0 +1,265 @@
+From 420140b50c5095c802df3269b440645292f979a0 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Wed, 30 Dec 2026 02:07:58 -0800
+Subject: [PATCH 31/32] Keep Windows Host directory recursion out of junctions
+
+---
+ crates/sandbox-driver-host/src/fs.rs   |  22 +++
+ crates/sandbox-driver-host/tests/fs.rs | 204 +++++++++++++++++++++++++
+ 2 files changed, 226 insertions(+)
+
+diff --git a/crates/sandbox-driver-host/src/fs.rs b/crates/sandbox-driver-host/src/fs.rs
+index a0fea0b..ac26ccb 100644
+--- a/crates/sandbox-driver-host/src/fs.rs
++++ b/crates/sandbox-driver-host/src/fs.rs
+@@ -45,6 +45,18 @@ pub(crate) fn kind_of(file_type: FileType) -> FileKind {
+     }
+ }
+ 
++/// NTFS directory junctions and mount points carry the reparse-point
++/// attribute even when `FileType::is_symlink()` reports them as directories.
++/// Inspect the entry without following it so recursive listings report links
++/// as links and never descend through them.
++#[cfg(windows)]
++fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
++    use std::os::windows::fs::MetadataExt as _;
++    metadata.file_attributes()
++        & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
++        != 0
++}
++
+ fn io_error(context: impl Into<String>) -> impl FnOnce(io::Error) -> Error {
+     let context = context.into();
+     move |error| Error::io(context, error)
+@@ -264,6 +276,16 @@ impl Filesystem for HostFs {
+                     .strip_prefix(&root)
+                     .map_or_else(|_| entry.path(), Path::to_path_buf);
+                 let kind = kind_of(file_type);
++                #[cfg(windows)]
++                let kind = if is_reparse_point(
++                    &fs::symlink_metadata(entry.path())
++                        .await
++                        .map_err(io_error(format!("inspecting {}", entry.path().display())))?,
++                ) {
++                    FileKind::Symlink
++                } else {
++                    kind
++                };
+                 let mut dir_entry = DirEntry::new(relative.to_string_lossy(), kind);
+                 if kind == FileKind::File {
+                     dir_entry.size = entry.metadata().await.ok().map(|m| m.len());
+diff --git a/crates/sandbox-driver-host/tests/fs.rs b/crates/sandbox-driver-host/tests/fs.rs
+index b540da5..599d2dd 100644
+--- a/crates/sandbox-driver-host/tests/fs.rs
++++ b/crates/sandbox-driver-host/tests/fs.rs
+@@ -137,3 +137,207 @@ impl AsyncWrite for FailingIo {
+         Poll::Ready(Ok(()))
+     }
+ }
++
++#[cfg(windows)]
++mod windows_junctions {
++    use std::env;
++    use std::io;
++    use std::path::{Path, PathBuf};
++    use std::process;
++    use std::time::{SystemTime, UNIX_EPOCH};
++
++    use sandbox_driver::{
++        FileKind, Filesystem, SandboxProvider, SandboxSource, SandboxSpec, Search, WalkOptions,
++    };
++    use sandbox_driver_host::{HostFs, HostProvider};
++    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
++    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
++
++    struct TempRoot(PathBuf);
++
++    impl TempRoot {
++        fn new(label: &str) -> io::Result<Self> {
++            let nanos = SystemTime::now()
++                .duration_since(UNIX_EPOCH)
++                .map_err(io::Error::other)?
++                .as_nanos();
++            let path = env::temp_dir().join(format!(
++                "host-fs-junction-{label}-{}-{nanos}",
++                process::id()
++            ));
++            std::fs::create_dir(&path)?;
++            Ok(Self(path))
++        }
++
++        fn path(&self) -> &Path {
++            &self.0
++        }
++    }
++
++    /// Removes a tree without ever following a symlink or directory junction.
++    fn remove_tree(path: &Path) {
++        let Ok(entries) = std::fs::read_dir(path) else {
++            return;
++        };
++        for entry in entries.flatten() {
++            let child = entry.path();
++            // symlink_metadata inspects the entry itself, never its target.
++            let Ok(metadata) = std::fs::symlink_metadata(&child) else {
++                continue;
++            };
++            use std::os::windows::fs::MetadataExt as _;
++            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
++                let _ = std::fs::remove_dir(&child).or_else(|_| std::fs::remove_file(&child));
++            } else if metadata.is_dir() {
++                remove_tree(&child);
++                let _ = std::fs::remove_dir(&child);
++            } else {
++                let mut permissions = metadata.permissions();
++                permissions.set_readonly(false);
++                let _ = std::fs::set_permissions(&child, permissions);
++                let _ = std::fs::remove_file(&child);
++            }
++        }
++    }
++
++    impl Drop for TempRoot {
++        fn drop(&mut self) {
++            remove_tree(&self.0);
++            let _ = std::fs::remove_dir(&self.0);
++        }
++    }
++
++    fn create_junction(link: &Path, target: &Path) -> io::Result<()> {
++        let system_root =
++            env::var_os("SystemRoot").ok_or_else(|| io::Error::other("missing SystemRoot"))?;
++        let cmd = PathBuf::from(system_root).join("System32").join("cmd.exe");
++        let script = format!(
++            "/d /c mklink /J \"{}\" \"{}\"",
++            link.display(),
++            target.display()
++        );
++        use std::os::windows::process::CommandExt as _;
++        let output = process::Command::new(cmd)
++            .raw_arg(script)
++            .creation_flags(CREATE_NO_WINDOW)
++            .output()?;
++        if !output.status.success() {
++            return Err(io::Error::other(format!(
++                "mklink /J failed: {}",
++                String::from_utf8_lossy(&output.stderr)
++            )));
++        }
++        Ok(())
++    }
++
++    fn portable(path: &str) -> String {
++        path.replace('\\', "/")
++    }
++
++    #[tokio::test]
++    async fn list_dir_and_native_search_never_follow_directory_junctions() -> io::Result<()> {
++        let outside = TempRoot::new("outside")?;
++        let sentinel = outside.path().join("sentinel.txt");
++        std::fs::write(&sentinel, b"keep-me")?;
++
++        let workspace_root = TempRoot::new("workspace")?;
++        let workspace = workspace_root.path().join("ws");
++        let mid = workspace.join("outer").join("mid");
++        std::fs::create_dir_all(&mid)?;
++        std::fs::write(mid.join("real.txt"), b"inside\n")?;
++
++        // Nested reparse points: one to an outside tree holding the sentinel,
++        // one looping back to the workspace root.
++        let outside_link = mid.join("link-to-outside");
++        let loop_link = workspace.join("outer").join("loop-back");
++        create_junction(&outside_link, outside.path())?;
++        create_junction(&loop_link, &workspace)?;
++        assert!(
++            outside_link.join("sentinel.txt").is_file(),
++            "the junction resolves before listing"
++        );
++
++        let entries = HostFs::new(workspace.clone())
++            .list_dir(".", 6)
++            .await
++            .map_err(|error| io::Error::other(error.to_string()))?;
++        let paths: Vec<String> = entries.iter().map(|entry| portable(&entry.path)).collect();
++        assert!(
++            paths.contains(&"outer/mid/real.txt".to_owned()),
++            "real nested files are listed: {paths:?}"
++        );
++        let outside_entry = entries
++            .iter()
++            .find(|entry| portable(&entry.path) == "outer/mid/link-to-outside")
++            .expect("the junction is listed");
++        assert_eq!(
++            outside_entry.kind,
++            FileKind::Symlink,
++            "link metadata is preserved"
++        );
++        let loop_entry = entries
++            .iter()
++            .find(|entry| portable(&entry.path) == "outer/loop-back")
++            .expect("the loop junction is listed");
++        assert_eq!(loop_entry.kind, FileKind::Symlink);
++        assert!(
++            !paths.iter().any(|path| {
++                path.contains("sentinel.txt")
++                    || path.starts_with("outer/mid/link-to-outside/")
++                    || path.starts_with("outer/loop-back/")
++            }),
++            "recursive listing followed a junction: {paths:?}"
++        );
++
++        let provider = HostProvider::new();
++        let sandbox = provider
++            .create(
++                &SandboxSpec::new(SandboxSource::HostDirectory)
++                    .working_directory(workspace.to_string_lossy().into_owned()),
++                None,
++            )
++            .await
++            .map_err(|error| io::Error::other(error.to_string()))?;
++        let search = sandbox.search().expect("native host search");
++
++        let from_root = search
++            .walk(".", &WalkOptions::default())
++            .await
++            .map_err(|error| io::Error::other(error.to_string()))?;
++        let root_paths: Vec<String> = from_root.iter().map(|file| portable(&file.path)).collect();
++        assert!(
++            root_paths.contains(&"outer/mid/real.txt".to_owned()),
++            "workspace walk lists real files: {root_paths:?}"
++        );
++        assert!(
++            !root_paths.iter().any(|path| {
++                path.contains("sentinel.txt")
++                    || path.contains("link-to-outside")
++                    || path.contains("loop-back")
++            }),
++            "workspace walk followed a junction: {root_paths:?}"
++        );
++
++        let from_link = search
++            .walk("outer/mid/link-to-outside", &WalkOptions::default())
++            .await
++            .map_err(|error| io::Error::other(error.to_string()))?;
++        assert!(
++            from_link.is_empty(),
++            "junction as a relative traversal base must not surface the sentinel: {from_link:?}"
++        );
++
++        let from_abs_link = search
++            .walk(&outside_link.to_string_lossy(), &WalkOptions::default())
++            .await
++            .map_err(|error| io::Error::other(error.to_string()))?;
++        assert!(
++            from_abs_link.is_empty(),
++            "junction as an absolute traversal base must not surface the sentinel: {from_abs_link:?}"
++        );
++
++        assert_eq!(std::fs::read(&sentinel)?, b"keep-me");
++        assert!(outside.path().is_dir());
++        Ok(())
++    }
++}
+-- 
+2.56.1.windows.2
+

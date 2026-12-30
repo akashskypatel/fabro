@@ -1,0 +1,500 @@
+From ceb10dc30ece22b40f8ef00edd264fa2dc3da325 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Wed, 30 Dec 2026 02:07:58 -0800
+Subject: [PATCH 32/32] Exercise Windows Host process and preview contracts
+ with native commands
+
+---
+ crates/sandbox-driver-conformance/src/exec.rs | 78 ++++++++++++++-----
+ .../src/exec_stop.rs                          | 21 +++--
+ .../src/exec_streaming.rs                     | 16 ++--
+ .../sandbox-driver-conformance/src/facets.rs  | 47 ++++++++---
+ crates/sandbox-driver-conformance/src/lib.rs  | 23 ++++++
+ .../src/lifecycle.rs                          |  4 +-
+ .../sandbox-driver-host/tests/conformance.rs  |  4 +
+ 7 files changed, 147 insertions(+), 46 deletions(-)
+
+diff --git a/crates/sandbox-driver-conformance/src/exec.rs b/crates/sandbox-driver-conformance/src/exec.rs
+index 00e58ca..7efefa9 100644
+--- a/crates/sandbox-driver-conformance/src/exec.rs
++++ b/crates/sandbox-driver-conformance/src/exec.rs
+@@ -15,25 +15,27 @@ pub(super) async fn relative_working_dir_resolves(ctx: &Conformance) -> CheckOut
+         run_ok(
+             sandbox.as_ref(),
+             "mkdir",
+-            &ExecSpec::new("mkdir")
+-                .args(["-p", "cwd-probe"])
++            &ctx.specs.command(ExecSpec::new("mkdir")
++                .args(["-p", "cwd-probe"]), "[IO.Directory]::CreateDirectory('cwd-probe') | Out-Null")
+                 .timeout(COMMAND_TIMEOUT),
+         )
+         .await?;
+         let result = sandbox
+             .exec()
+             .run(
+-                &ExecSpec::new("pwd")
++                &ctx.specs.pwd()
+                     .working_dir("cwd-probe")
+                     .timeout(COMMAND_TIMEOUT),
+             )
+             .await
+             .map_err(|error| format!("exec failed: {error}"))?;
+         let pwd = result.stdout_lossy().trim().to_owned();
+-        let expected = format!(
+-            "{}/cwd-probe",
+-            sandbox.working_directory().trim_end_matches('/')
+-        );
++        let expected = if ctx.specs.windows_commands {
++            std::path::Path::new(sandbox.working_directory()).join("cwd-probe")
++                .to_string_lossy().into_owned()
++        } else {
++            format!("{}/cwd-probe", sandbox.working_directory().trim_end_matches('/'))
++        };
+         if pwd != expected {
+             return fail(format!("pwd is {pwd:?}, expected {expected:?}"));
+         }
+@@ -46,7 +48,7 @@ pub(super) async fn exec_reports_exit_codes(ctx: &Conformance) -> CheckOutcome {
+     ctx.with_ready(|sandbox| async move {
+         let result = sandbox
+             .exec()
+-            .run(&ExecSpec::bash("exit 7").timeout(COMMAND_TIMEOUT))
++            .run(&ctx.specs.command(ExecSpec::bash("exit 7"), "exit 7").timeout(COMMAND_TIMEOUT))
+             .await
+             .map_err(|error| format!("exec failed: {error}"))?;
+         if result.exit_code != Some(7) {
+@@ -62,7 +64,7 @@ pub(super) async fn exec_reports_exit_codes(ctx: &Conformance) -> CheckOutcome {
+ 
+ pub(super) async fn exec_env_vars_apply(ctx: &Conformance) -> CheckOutcome {
+     ctx.with_ready(|sandbox| async move {
+-        let spec = ExecSpec::bash("printf '%s' \"$CONFORMANCE_VALUE\"")
++        let spec = ctx.specs.command(ExecSpec::bash("printf '%s' \"$CONFORMANCE_VALUE\""), "[Console]::Write($env:CONFORMANCE_VALUE)")
+             .env_var("CONFORMANCE_VALUE", "expected-value")
+             .timeout(COMMAND_TIMEOUT);
+         let result = sandbox
+@@ -80,8 +82,8 @@ pub(super) async fn exec_env_vars_apply(ctx: &Conformance) -> CheckOutcome {
+         // too (GitHub Actions passes `INPUT_INCLUDE-HIDDEN-FILES`); a
+         // provider that routes env through a POSIX shell's own
+         // environment drops it.
+-        let spec = ExecSpec::new("printenv")
+-            .arg("CONFORMANCE-DASHED")
++        let spec = ctx.specs.command(ExecSpec::new("printenv")
++            .arg("CONFORMANCE-DASHED"), "[Environment]::GetEnvironmentVariable('CONFORMANCE-DASHED')")
+             .env_var("CONFORMANCE-DASHED", "dashed-value")
+             .timeout(COMMAND_TIMEOUT);
+         let result = sandbox
+@@ -117,6 +119,21 @@ pub(super) async fn bash_helper_ignores_a_caller_bash_env(ctx: &Conformance) ->
+         let spec = ExecSpec::bash("echo ran")
+             .env_var("BASH_ENV", format!("{root}/conformance-startup.sh"))
+             .timeout(COMMAND_TIMEOUT);
++        let spec = if ctx.specs.windows_commands {
++            // The Windows Host rejects implicit Bash before launch. Check
++            // that refusal, then exercise the same startup file with a native child.
++            match sandbox.exec().run(&spec).await {
++                Err(sandbox_driver::Error::InvalidSpec { field, reason, .. })
++                    if field == "program" && reason.contains("refusing") => {}
++                Err(error) => return fail(format!("unexpected shell error: {error}")),
++                Ok(_) => return fail("Windows Host launched unconfigured Bash"),
++            }
++            ctx.specs.command(spec, "Write-Output ran")
++                .env_var("BASH_ENV", format!("{root}/conformance-startup.sh"))
++                .timeout(COMMAND_TIMEOUT)
++        } else {
++            spec
++        };
+         let result = sandbox
+             .exec()
+             .run(&spec)
+@@ -142,8 +159,18 @@ pub(super) async fn bash_helper_ignores_a_caller_bash_env(ctx: &Conformance) ->
+ pub(super) async fn exec_argv_is_literal(ctx: &Conformance) -> CheckOutcome {
+     ctx.with_ready(|sandbox| async move {
+         let hostile = "$CONFORMANCE_VALUE `id` $(id) * ; it's \"quoted\"";
+-        let spec = ExecSpec::new("printf")
+-            .args(["%s|%s", hostile, "second arg"])
++        let printer = if ctx.specs.windows_commands {
++            // Inspect the two literal process arguments, without asking the
++            // PowerShell parser to evaluate them as part of the command.
++            ExecSpec::new("powershell.exe").args([
++                "-NoProfile", "-NonInteractive", "-Command",
++                "$argv = [Environment]::GetCommandLineArgs(); [Console]::Write($argv[-2] + '|' + $argv[-1]); #",
++            ])
++        } else {
++            ExecSpec::new("printf").arg("%s|%s")
++        };
++        let spec = printer
++            .args([hostile, "second arg"])
+             .env_var("CONFORMANCE_VALUE", "expanded")
+             .timeout(COMMAND_TIMEOUT);
+         let result = sandbox
+@@ -175,7 +202,7 @@ pub(super) async fn exec_output_is_binary_safe(ctx: &Conformance) -> CheckOutcom
+         }
+         let command = format!("for i in {{1..8}}; do printf '{octal}'; done; printf '\\0\\0x'");
+         let expected: Vec<u8> = (0..=255).cycle().take(2048).chain([0, 0, b'x']).collect();
+-        let spec = ExecSpec::bash(command).timeout(COMMAND_TIMEOUT);
++        let spec = ctx.specs.command(ExecSpec::bash(command), "[Console]::OpenStandardOutput().Write([byte[]](((0..255)*8)+@(0,0,120)),0,2051)").timeout(COMMAND_TIMEOUT);
+         let result = sandbox
+             .exec()
+             .run(&spec)
+@@ -195,7 +222,7 @@ pub(super) async fn exec_output_sanitization_is_consistent(ctx: &Conformance) ->
+ 
+         let raw = sandbox
+             .exec()
+-            .run(&ExecSpec::bash(command))
++            .run(&ctx.specs.command(ExecSpec::bash(command), "[Console]::Write([string][char]27 + '[31mred' + [char]27 + '[0m' + [char]7 + [char]1 + [char]10)"))
+             .await
+             .map_err(|error| format!("raw exec failed: {error}"))?;
+         if raw.stdout != b"\x1b[31mred\x1b[0m\x07\x01\n" {
+@@ -204,7 +231,7 @@ pub(super) async fn exec_output_sanitization_is_consistent(ctx: &Conformance) ->
+ 
+         let ansi = sandbox
+             .exec()
+-            .run(&ExecSpec::bash(command).output_sanitization(OutputSanitization::StripAnsi))
++            .run(&ctx.specs.command(ExecSpec::bash(command), "[Console]::Write([string][char]27 + '[31mred' + [char]27 + '[0m' + [char]7 + [char]1 + [char]10)").output_sanitization(OutputSanitization::StripAnsi))
+             .await
+             .map_err(|error| format!("StripAnsi exec failed: {error}"))?;
+         if ansi.stdout != b"red\x07\x01\n" {
+@@ -220,7 +247,7 @@ pub(super) async fn exec_output_sanitization_is_consistent(ctx: &Conformance) ->
+             ..ExecControls::buffered()
+         };
+         let spec =
+-            ExecSpec::bash("printf '\\033'; sleep 0.05; printf '[31mred\\033[0m\\007\\001\\n'")
++            ctx.specs.command(ExecSpec::bash("printf '\\033'; sleep 0.05; printf '[31mred\\033[0m\\007\\001\\n'"), "[Console]::Write([char]27); Start-Sleep -Milliseconds 50; [Console]::Write('[31mred' + [char]27 + '[0m' + [char]7 + [char]1 + [char]10)")
+                 .output_sanitization(OutputSanitization::StripAll)
+                 .timeout(COMMAND_TIMEOUT);
+         let all = sandbox
+@@ -258,7 +285,7 @@ pub(super) async fn exec_output_sanitization_is_consistent(ctx: &Conformance) ->
+ pub(super) async fn exec_stdin_round_trips(ctx: &Conformance) -> CheckOutcome {
+     ctx.require(Capability::ExecStdin)?;
+     ctx.with_ready(|sandbox| async move {
+-        let spec = ExecSpec::new("cat")
++        let spec = ctx.specs.command(ExecSpec::new("cat"), "[Console]::OpenStandardInput().CopyTo([Console]::OpenStandardOutput())")
+             .stdin(b"stdin-payload".to_vec())
+             .timeout(COMMAND_TIMEOUT);
+         let result = sandbox
+@@ -278,13 +305,24 @@ pub(super) async fn exec_reports_a_foreign_signal(ctx: &Conformance) -> CheckOut
+     ctx.with_ready(|sandbox| async move {
+         // The command signals its own process; the provider reports the
+         // signal number even though the shell only sees `128 + N`.
+-        let spec = ExecSpec::bash("kill -TERM $$; sleep 5").timeout(COMMAND_TIMEOUT);
++        let spec = ctx.specs.command(
++            ExecSpec::bash("kill -TERM $$; sleep 5"),
++            "[Diagnostics.Process]::GetCurrentProcess().Kill()",
++        ).timeout(COMMAND_TIMEOUT);
+         let result = sandbox
+             .exec()
+             .run(&spec)
+             .await
+             .map_err(|error| format!("exec failed: {error}"))?;
+-        if result.signal != Some(15) {
++        if ctx.specs.windows_commands {
++            // Windows TerminateProcess supplies an exit code, not a POSIX signal.
++            if result.termination != Termination::Exited || result.signal.is_some()
++                || result.exit_code != Some(-1)
++            {
++                return fail(format!("unexpected native self-termination: {:?}, {:?}, {:?}",
++                    result.termination, result.signal, result.exit_code));
++            }
++        } else if result.signal != Some(15) {
+             return fail(format!(
+                 "expected signal 15, got signal {:?} (code {:?}, {:?})",
+                 result.signal, result.exit_code, result.termination
+diff --git a/crates/sandbox-driver-conformance/src/exec_stop.rs b/crates/sandbox-driver-conformance/src/exec_stop.rs
+index ebf88ae..5cc07d7 100644
+--- a/crates/sandbox-driver-conformance/src/exec_stop.rs
++++ b/crates/sandbox-driver-conformance/src/exec_stop.rs
+@@ -13,8 +13,8 @@ use crate::check::{CheckOutcome, PASS, SIGKILL, SIGTERM, fail};
+ pub(super) async fn exec_timeout_terminates(ctx: &Conformance) -> CheckOutcome {
+     ctx.with_ready(|sandbox| async move {
+         let started = Instant::now();
+-        let spec = ExecSpec::new("sleep")
+-            .arg("300")
++        let spec = ctx.specs.command(ExecSpec::new("sleep")
++            .arg("300"), "Start-Sleep -Seconds 300")
+             .timeout(Duration::from_secs(2));
+         let result = sandbox
+             .exec()
+@@ -99,7 +99,10 @@ pub(super) async fn exec_term_does_not_escalate(ctx: &Conformance) -> CheckOutco
+         let streaming = sandbox
+             .exec()
+             .run_streaming(
+-                &ExecSpec::bash("trap '' TERM; sleep 300").timeout(Duration::from_secs(60)),
++                &ctx.specs.command(
++                    ExecSpec::bash("trap '' TERM; sleep 300"),
++                    "Start-Sleep -Seconds 300",
++                ).timeout(Duration::from_secs(60)),
+                 controls,
+             )
+             .await
+@@ -142,7 +145,10 @@ pub(super) async fn exec_stop_grace_escalates_a_timeout(ctx: &Conformance) -> Ch
+     ctx.require(Capability::ExecStop)?;
+     ctx.with_ready(|sandbox| async move {
+         let started = Instant::now();
+-        let spec = ExecSpec::bash("trap '' TERM; sleep 300")
++        let spec = ctx.specs.command(
++                    ExecSpec::bash("trap '' TERM; sleep 300"),
++                    "Start-Sleep -Seconds 300",
++                )
+             .timeout(Duration::from_secs(2))
+             .stop_grace(Duration::from_secs(3));
+         let result = sandbox
+@@ -203,7 +209,10 @@ pub(super) async fn exec_stop_grace_escalates_a_term(ctx: &Conformance) -> Check
+         let streaming = sandbox
+             .exec()
+             .run_streaming(
+-                &ExecSpec::bash("trap '' TERM; sleep 300")
++                &ctx.specs.command(
++                    ExecSpec::bash("trap '' TERM; sleep 300"),
++                    "Start-Sleep -Seconds 300",
++                )
+                     .timeout(Duration::from_secs(60))
+                     .stop_grace(Duration::from_secs(2)),
+                 controls,
+@@ -259,7 +268,7 @@ async fn exec_stop_terminates(
+         });
+         let streaming = sandbox
+             .exec()
+-            .run_streaming(&ExecSpec::new("sleep").arg("300"), build(token))
++            .run_streaming(&ctx.specs.command(ExecSpec::new("sleep").arg("300"), "Start-Sleep -Seconds 300"), build(token))
+             .await
+             .map_err(|error| format!("exec failed: {error}"))?;
+         if streaming.result.termination != accepted {
+diff --git a/crates/sandbox-driver-conformance/src/exec_streaming.rs b/crates/sandbox-driver-conformance/src/exec_streaming.rs
+index 292091a..defdcf7 100644
+--- a/crates/sandbox-driver-conformance/src/exec_streaming.rs
++++ b/crates/sandbox-driver-conformance/src/exec_streaming.rs
+@@ -23,7 +23,7 @@ pub(super) async fn exec_streams_stdin(ctx: &Conformance) -> CheckOutcome {
+             stdin: Some(source),
+             ..ExecControls::buffered()
+         };
+-        let spec = ExecSpec::new("cat").timeout(COMMAND_TIMEOUT);
++        let spec = ctx.specs.command(ExecSpec::new("cat"), "[Console]::OpenStandardInput().CopyTo([Console]::OpenStandardOutput())").timeout(COMMAND_TIMEOUT);
+         let streaming = sandbox
+             .exec()
+             .run_streaming(&spec, controls)
+@@ -47,7 +47,7 @@ pub(super) async fn exec_streaming_is_honest(ctx: &Conformance) -> CheckOutcome
+             sink: Some(recorded.sink(Duration::ZERO)),
+             ..ExecControls::buffered()
+         };
+-        let spec = ExecSpec::bash("echo to-stdout; echo to-stderr >&2").timeout(COMMAND_TIMEOUT);
++        let spec = ctx.specs.command(ExecSpec::bash("echo to-stdout; echo to-stderr >&2"), "[Console]::WriteLine('to-stdout'); [Console]::Error.WriteLine('to-stderr')").timeout(COMMAND_TIMEOUT);
+         let streaming = sandbox
+             .exec()
+             .run_streaming(&spec, controls)
+@@ -99,7 +99,7 @@ pub(super) async fn exec_streams_large_output_in_order(ctx: &Conformance) -> Che
+             retained_output_limit: Some(0),
+             ..ExecControls::buffered()
+         };
+-        let spec = ExecSpec::bash(format!("seq 1 {LINES}")).timeout(Duration::from_secs(300));
++        let spec = ctx.specs.command(ExecSpec::bash(format!("seq 1 {LINES}")), "[Console]::Write(((1..20000) -join [char]10) + [char]10)").timeout(Duration::from_secs(300));
+         let streaming = sandbox
+             .exec()
+             .run_streaming(&spec, controls)
+@@ -133,7 +133,7 @@ pub(super) async fn exec_streams_large_output_in_order(ctx: &Conformance) -> Che
+ /// exactly as written, buffered and streamed alike.
+ pub(super) async fn exec_output_keeps_a_partial_last_line(ctx: &Conformance) -> CheckOutcome {
+     ctx.with_ready(|sandbox| async move {
+-        let spec = ExecSpec::bash("printf 'a\\nb'").timeout(COMMAND_TIMEOUT);
++        let spec = ctx.specs.command(ExecSpec::bash("printf 'a\\nb'"), "[Console]::Write('a' + [char]10 + 'b')").timeout(COMMAND_TIMEOUT);
+         let buffered = sandbox
+             .exec()
+             .run(&spec)
+@@ -182,7 +182,7 @@ pub(super) async fn exec_retention_accounting_is_consistent(ctx: &Conformance) -
+             retained_output_limit: Some(512),
+             ..ExecControls::buffered()
+         };
+-        let spec = ExecSpec::bash("for i in $(seq 1 500); do echo payload-line-$i; done")
++        let spec = ctx.specs.command(ExecSpec::bash("for i in $(seq 1 500); do echo payload-line-$i; done"), "1..500 | ForEach-Object { [Console]::Write('payload-line-' + $_ + [char]10) }")
+             .timeout(Duration::from_secs(60));
+         let streaming = sandbox
+             .exec()
+@@ -222,7 +222,7 @@ pub(super) async fn concurrent_streams_do_not_starve_each_other(ctx: &Conformanc
+             sink: Some(slow_recorded.sink(Duration::from_millis(600))),
+             ..ExecControls::buffered()
+         };
+-        let slow_spec = ExecSpec::bash("for i in $(seq 1 20); do echo slow-$i; sleep 0.05; done")
++        let slow_spec = ctx.specs.command(ExecSpec::bash("for i in $(seq 1 20); do echo slow-$i; sleep 0.05; done"), "1..20 | ForEach-Object { [Console]::Write('slow-' + $_ + [char]10); Start-Sleep -Milliseconds 50 }")
+             .timeout(Duration::from_secs(60));
+         let slow_exec = sandbox.exec();
+         let mut slow_task = std::pin::pin!(slow_exec.run_streaming(&slow_spec, slow_controls));
+@@ -245,8 +245,8 @@ pub(super) async fn concurrent_streams_do_not_starve_each_other(ctx: &Conformanc
+             sink: Some(fast_recorded.sink(Duration::ZERO)),
+             ..ExecControls::buffered()
+         };
+-        let fast_spec = ExecSpec::new("echo")
+-            .arg("fast-done")
++        let fast_spec = ctx.specs.command(ExecSpec::new("echo")
++            .arg("fast-done"), "[Console]::WriteLine('fast-done')")
+             .timeout(COMMAND_TIMEOUT);
+         let race_started = Instant::now();
+         let mut fast_and_describe = std::pin::pin!(async {
+diff --git a/crates/sandbox-driver-conformance/src/facets.rs b/crates/sandbox-driver-conformance/src/facets.rs
+index 13a108a..208da17 100644
+--- a/crates/sandbox-driver-conformance/src/facets.rs
++++ b/crates/sandbox-driver-conformance/src/facets.rs
+@@ -52,17 +52,36 @@ pub(super) async fn preview_url_reaches_a_listening_port(ctx: &Conformance) -> C
+         let Some(preview) = sandbox.preview_urls() else {
+             return fail("access.preview_urls is declared but the facet is absent");
+         };
+-        let can_listen = sandbox
+-            .exec()
+-            .run(&ExecSpec::bash("command -v perl || command -v nc").timeout(COMMAND_TIMEOUT))
+-            .await
+-            .map_err(|error| format!("probe failed: {error}"))?;
+-        if !can_listen.success() {
+-            return skip("the sandbox has neither perl nor nc to listen with");
++        if !ctx.specs.windows_commands {
++            let can_listen = sandbox
++                .exec()
++                .run(&ExecSpec::bash("command -v perl || command -v nc").timeout(COMMAND_TIMEOUT))
++                .await
++                .map_err(|error| format!("probe failed: {error}"))?;
++            if !can_listen.success() {
++                return skip("the sandbox has neither perl nor nc to listen with");
++            }
+         }
+         let port = scratch_port();
+         let body = "preview-ok";
+-        let script = one_request_server(port, body);
++        let listener = ctx.specs.command(
++            ExecSpec::bash(one_request_server(port, body)),
++            &format!(
++                r"$listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, {port})
++$listener.Start()
++try {{
++    $client = $listener.AcceptTcpClient()
++    $stream = $client.GetStream()
++    $request = New-Object byte[] 1024
++    $null = $stream.Read($request, 0, $request.Length)
++    $crlf = [string][char]13 + [char]10
++    $bytes = [Text.Encoding]::ASCII.GetBytes('HTTP/1.0 200 OK' + $crlf + 'Content-Length: {len}' + $crlf + $crlf + '{body}')
++    $stream.Write($bytes, 0, $bytes.Length)
++    $client.Dispose()
++}} finally {{ $listener.Stop() }}",
++                len = body.len(),
++            ),
++        );
+         let server_sandbox = Arc::clone(&sandbox);
+         let kill = CancellationToken::new();
+         let server_kill = kill.clone();
+@@ -70,7 +89,7 @@ pub(super) async fn preview_url_reaches_a_listening_port(ctx: &Conformance) -> C
+             server_sandbox
+                 .exec()
+                 .run_streaming(
+-                    &ExecSpec::bash(script).timeout(Duration::from_secs(120)),
++                    &listener.timeout(Duration::from_secs(120)),
+                     ExecControls {
+                         kill: Some(server_kill),
+                         ..ExecControls::buffered()
+@@ -154,9 +173,17 @@ pub(super) async fn stdio_process_round_trips(ctx: &Conformance) -> CheckOutcome
+         if !sandbox.capabilities().exec.stdio_process {
+             return skip("exec.stdio_process masked for this sandbox");
+         }
++        let echo = if ctx.specs.windows_commands {
++            SpawnSpec::new("powershell.exe").args([
++                "-NoProfile", "-NonInteractive", "-Command",
++                "[Console]::OpenStandardInput().CopyTo([Console]::OpenStandardOutput())",
++            ])
++        } else {
++            SpawnSpec::new("cat")
++        };
+         let mut process = sandbox
+             .exec()
+-            .spawn_stdio(&SpawnSpec::new("cat"))
++            .spawn_stdio(&echo)
+             .await
+             .map_err(|error| format!("spawn failed: {error}"))?;
+         process
+diff --git a/crates/sandbox-driver-conformance/src/lib.rs b/crates/sandbox-driver-conformance/src/lib.rs
+index 3accc65..ccec3d3 100644
+--- a/crates/sandbox-driver-conformance/src/lib.rs
++++ b/crates/sandbox-driver-conformance/src/lib.rs
+@@ -43,6 +43,7 @@ mod volumes;
+ 
+ /// Produces a provider-appropriate creation spec for each check.
+ pub struct SpecFactory {
++    windows_commands: bool,
+     make:                 Box<dyn Fn() -> SandboxSpec + Send + Sync>,
+     make_entrypoint_logs: Option<Box<dyn Fn() -> SandboxSpec + Send + Sync>>,
+     git_clone_url:        Option<String>,
+@@ -52,6 +53,7 @@ pub struct SpecFactory {
+ impl SpecFactory {
+     pub fn new(make: impl Fn() -> SandboxSpec + Send + Sync + 'static) -> Self {
+         Self {
++            windows_commands: false,
+             make:                 Box::new(make),
+             make_entrypoint_logs: None,
+             git_clone_url:        None,
+@@ -59,6 +61,27 @@ impl SpecFactory {
+         }
+     }
+ 
++    /// Use Windows commands on a native Host. Remote Linux providers
++    /// continue to use POSIX fixtures even when the client runs on Windows.
++    #[must_use]
++    pub fn with_windows_commands(mut self) -> Self {
++        self.windows_commands = true;
++        self
++    }
++
++    fn command(&self, posix: sandbox_driver::ExecSpec, script: &str) -> sandbox_driver::ExecSpec {
++        if self.windows_commands {
++            sandbox_driver::ExecSpec::new("powershell.exe")
++                .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script])
++        } else {
++            posix
++        }
++    }
++
++    fn pwd(&self) -> sandbox_driver::ExecSpec {
++        self.command(sandbox_driver::ExecSpec::new("pwd"), "[Environment]::CurrentDirectory")
++    }
++
+     /// A registry image with `sh`, `cat`, `printf`, and `sleep`, for the
+     /// one-shot container check. Providers that declare
+     /// [`sandbox_driver::OneShot`] must configure one.
+diff --git a/crates/sandbox-driver-conformance/src/lifecycle.rs b/crates/sandbox-driver-conformance/src/lifecycle.rs
+index 37d5dd3..c8fe584 100644
+--- a/crates/sandbox-driver-conformance/src/lifecycle.rs
++++ b/crates/sandbox-driver-conformance/src/lifecycle.rs
+@@ -236,7 +236,7 @@ pub(super) async fn working_directory_is_effective(ctx: &Conformance) -> CheckOu
+         }
+         let result = sandbox
+             .exec()
+-            .run(&ExecSpec::new("pwd").timeout(COMMAND_TIMEOUT))
++            .run(&ctx.specs.pwd().timeout(COMMAND_TIMEOUT))
+             .await
+             .map_err(|error| format!("exec failed: {error}"))?;
+         let pwd = result.stdout_lossy().trim().to_owned();
+@@ -257,7 +257,7 @@ pub(super) async fn working_directory_is_effective(ctx: &Conformance) -> CheckOu
+         }
+         let attached_result = attached
+             .exec()
+-            .run(&ExecSpec::new("pwd").timeout(COMMAND_TIMEOUT))
++            .run(&ctx.specs.pwd().timeout(COMMAND_TIMEOUT))
+             .await
+             .map_err(|error| format!("attached exec failed: {error}"))?;
+         let attached_pwd = attached_result.stdout_lossy().trim().to_owned();
+diff --git a/crates/sandbox-driver-host/tests/conformance.rs b/crates/sandbox-driver-host/tests/conformance.rs
+index a7af91c..76cf13d 100644
+--- a/crates/sandbox-driver-host/tests/conformance.rs
++++ b/crates/sandbox-driver-host/tests/conformance.rs
+@@ -13,6 +13,8 @@ use sandbox_driver_host::HostProvider;
+ async fn host_provider_passes_conformance() {
+     let provider = Arc::new(HostProvider::new());
+     let specs = SpecFactory::new(|| SandboxSpec::new(SandboxSource::HostDirectory));
++    #[cfg(windows)]
++    let specs = specs.with_windows_commands();
+     let report = Conformance::new(provider, specs).run().await;
+     report.assert_pass();
+ }
+@@ -63,6 +65,8 @@ async fn conformance_respects_optional_facets_narrowed_by_the_sandbox() {
+     let provider = Arc::new(BroaderProvider { host, caps });
+     // No one-shot image: this sandbox has no one-shot facet to exercise.
+     let specs = SpecFactory::new(|| SandboxSpec::new(SandboxSource::HostDirectory));
++    #[cfg(windows)]
++    let specs = specs.with_windows_commands();
+     let report = Conformance::new(provider, specs)
+         .run_matching(|name| {
+             matches!(
+-- 
+2.56.1.windows.2
+
