@@ -6,23 +6,24 @@
 use fabro_test::TestContext;
 
 use super::{
-    completed_nodes, dump_export, find_run_dir, fixture, read_conclusion, run_id_for,
+    completed_nodes, dump_export, find_run_dir, command_fixture, read_conclusion, run_id_for,
     sandbox_tests, stage_dump_dir, timeout_for,
 };
 
 sandbox_tests!(command_pipeline);
 
 fn scenario_command_pipeline(context: &TestContext, sandbox: &str) {
+    let workflow = command_fixture(context, sandbox, "command_pipeline.fabro");
     context
         .validate()
-        .arg(fixture("command_pipeline.fabro"))
+        .arg(&workflow)
         .assert()
         .success();
 
     context
         .run_cmd()
         .args(["--auto-approve", "--environment", sandbox])
-        .arg(fixture("command_pipeline.fabro"))
+        .arg(&workflow)
         .timeout(timeout_for(sandbox))
         .assert()
         .success();

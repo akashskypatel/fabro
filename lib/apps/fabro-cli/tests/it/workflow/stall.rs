@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use super::{find_run_dir, fixture, read_conclusion, run_stream_items};
+use super::{find_run_dir, command_fixture, read_conclusion, run_stream_items};
 
 #[fabro_macros::e2e_test()]
 fn local_quiet_workflow_stalls_through_the_worker_and_api() {
@@ -10,7 +10,7 @@ fn local_quiet_workflow_stalls_through_the_worker_and_api() {
     context
         .run_cmd()
         .args(["--auto-approve", "--environment", "local"])
-        .arg(fixture("stall.fabro"))
+        .arg(command_fixture(&context, "local", "stall.fabro"))
         .timeout(Duration::from_secs(30))
         .assert()
         .failure();

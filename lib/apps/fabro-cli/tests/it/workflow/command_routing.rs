@@ -1,11 +1,11 @@
 use fabro_test::TestContext;
 
-use super::{completed_nodes, find_run_dir, fixture, read_conclusion, sandbox_tests, timeout_for};
+use super::{completed_nodes, find_run_dir, command_fixture, read_conclusion, sandbox_tests, timeout_for};
 
 sandbox_tests!(command_routing);
 
 fn scenario_command_routing(context: &TestContext, sandbox: &str) {
-    let workflow = fixture("command_routing.fabro");
+    let workflow = command_fixture(context, sandbox, "command_routing.fabro");
 
     context.validate().arg(&workflow).assert().success();
 

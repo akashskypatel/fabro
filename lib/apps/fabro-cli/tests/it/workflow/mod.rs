@@ -31,6 +31,18 @@ pub(super) fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// Only local Windows stages use PowerShell. Remote providers still run the
+/// checked-in shell scripts in their own environments.
+pub(super) fn command_fixture(context: &TestContext, sandbox: &str, name: &str) -> PathBuf {
+    let source = fixture(name);
+    if cfg!(windows) && sandbox == "local" {
+        let dot = std::fs::read_to_string(&source).expect("read command workflow fixture");
+        context.write_temp(name, fabro_test::native_shell::native_dot(&dot));
+        return context.temp_dir.join(name);
+    }
+    source
+}
+
 pub(super) fn read_conclusion(run_dir: &Path) -> Value {
     serde_json::to_value(
         run_state(run_dir)

@@ -1,6 +1,6 @@
 use fabro_test::TestContext;
 
-use super::{completed_nodes, find_run_dir, fixture, read_conclusion, sandbox_tests, timeout_for};
+use super::{completed_nodes, find_run_dir, command_fixture, read_conclusion, sandbox_tests, timeout_for};
 
 sandbox_tests!(conditional_branching);
 
@@ -8,7 +8,7 @@ fn scenario_conditional_branching(context: &TestContext, sandbox: &str) {
     context
         .run_cmd()
         .args(["--auto-approve", "--environment", sandbox])
-        .arg(fixture("conditional_branching.fabro"))
+        .arg(command_fixture(context, sandbox, "conditional_branching.fabro"))
         .timeout(timeout_for(sandbox))
         .assert()
         .success();

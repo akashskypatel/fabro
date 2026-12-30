@@ -10,7 +10,8 @@
 use fabro_test::{fabro_json_snapshot, test_context};
 use serde_json::Value;
 
-use super::{fixture, run_state, timeout_for};
+use super::{run_state, timeout_for};
+use crate::workflow::command_fixture;
 use crate::cmd::support::created_run_id;
 
 #[fabro_macros::e2e_test()]
@@ -32,7 +33,7 @@ fn local_run_lifecycle() {
             "--auto-approve",
             "--environment",
             "local",
-            fixture("command_pipeline.fabro").to_str().unwrap(),
+            command_fixture(&context, "local", "command_pipeline.fabro").to_str().unwrap(),
         ])
         .timeout(timeout_for("local"))
         .assert()
@@ -75,17 +76,16 @@ fn local_run_lifecycle() {
         items[0]["conclusion"].is_object(),
         "inspect should include conclusion"
     );
-    // 4. events <run_id> — non-empty, first line is valid JSONL with event field
+    // 4. The first stream item is the platform's creation record for this run.
     let events_out = cmd(&["events", &run_id]).success();
     let events_stdout = String::from_utf8(events_out.get_output().stdout.clone()).unwrap();
     assert!(!events_stdout.is_empty(), "events should not be empty");
     let first_line = events_stdout.lines().next().unwrap();
     let log_entry: Value =
         serde_json::from_str(first_line).expect("first event line should be valid JSON");
-    assert!(
-        log_entry["event"].is_string(),
-        "first log line should have an event field"
-    );
+    assert_eq!(log_entry["run_id"], run_id);
+    assert_eq!(log_entry["kind"], "platform");
+    assert_eq!(log_entry["item"]["record"]["kind"], "run.created");
 
     // 5. artifact list — no assets yet, should succeed with empty message
     let artifact_list_out = cmd(&["artifact", "list", &run_id]).success();
