@@ -1,0 +1,276 @@
+From 9711b8f84088a203cb371a72437ebd90640d7d86 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Wed, 30 Dec 2026 05:34:53 -0800
+Subject: [PATCH 37/39] Exercise protocol streams, file transfers and
+ conformance with native Windows fixtures
+
+---
+ .../tests/conformance.rs                      |  2 +
+ .../tests/output_load.rs                      |  6 ++
+ .../tests/roundtrip.rs                        | 69 ++++++++++++-------
+ 3 files changed, 52 insertions(+), 25 deletions(-)
+
+diff --git a/crates/sandbox-driver-protocol/tests/conformance.rs b/crates/sandbox-driver-protocol/tests/conformance.rs
+index 652c145..972b160 100644
+--- a/crates/sandbox-driver-protocol/tests/conformance.rs
++++ b/crates/sandbox-driver-protocol/tests/conformance.rs
+@@ -29,6 +29,8 @@ async fn host_provider_passes_conformance_over_the_wire() {
+         .expect("handshake succeeds");
+ 
+     let specs = SpecFactory::new(|| SandboxSpec::new(SandboxSource::HostDirectory));
++    #[cfg(windows)]
++    let specs = specs.with_windows_commands();
+     let report = Conformance::new(Arc::new(provider), specs).run().await;
+     eprintln!("{report}");
+     report.assert_pass();
+diff --git a/crates/sandbox-driver-protocol/tests/output_load.rs b/crates/sandbox-driver-protocol/tests/output_load.rs
+index 5f49f9a..1e0a644 100644
+--- a/crates/sandbox-driver-protocol/tests/output_load.rs
++++ b/crates/sandbox-driver-protocol/tests/output_load.rs
+@@ -128,6 +128,12 @@ async fn stream_lines(sandbox: &Arc<dyn sandbox_driver::Sandbox>) -> (Vec<u8>, b
+         retained_output_limit: Some(0),
+         ..ExecControls::buffered()
+     };
++    #[cfg(windows)]
++    let spec = ExecSpec::new("powershell.exe")
++        .args(["-NoProfile", "-NonInteractive", "-Command",
++            &format!("[Console]::Write(((1..{LINES}) -join [char]10) + [char]10)")])
++        .timeout(Duration::from_secs(120));
++    #[cfg(not(windows))]
+     let spec = ExecSpec::new("seq")
+         .args(["1", &LINES.to_string()])
+         .timeout(Duration::from_secs(120));
+diff --git a/crates/sandbox-driver-protocol/tests/roundtrip.rs b/crates/sandbox-driver-protocol/tests/roundtrip.rs
+index 81c1c2b..5699b90 100644
+--- a/crates/sandbox-driver-protocol/tests/roundtrip.rs
++++ b/crates/sandbox-driver-protocol/tests/roundtrip.rs
+@@ -29,6 +29,25 @@ use tokio::sync::Notify;
+ use tokio::{fs, task, time};
+ use tokio_util::sync::CancellationToken;
+ 
++fn host_spec_command(posix: ExecSpec, windows: &str) -> ExecSpec {
++    if cfg!(windows) {
++        ExecSpec::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", windows])
++    } else {
++        posix
++    }
++}
++
++fn stdio_echo() -> SpawnSpec {
++    if cfg!(windows) {
++        SpawnSpec::new("powershell.exe").args([
++            "-NoProfile", "-NonInteractive", "-Command",
++            "[Console]::OpenStandardInput().CopyTo([Console]::OpenStandardOutput())",
++        ])
++    } else {
++        SpawnSpec::new("cat")
++    }
++}
++
+ type SeenChunks = Arc<Mutex<Vec<(OutputStream, Vec<u8>)>>>;
+ 
+ #[derive(Default)]
+@@ -91,7 +110,7 @@ async fn shutdown_cancels_an_active_exec_before_the_server_returns() {
+         sandbox
+             .exec()
+             .run_streaming(
+-                &ExecSpec::bash("echo ready; exec sleep 300").no_timeout(),
++                &host_spec_command(ExecSpec::bash("echo ready; exec sleep 300"), "[Console]::WriteLine('ready'); Start-Sleep -Seconds 300").no_timeout(),
+                 ExecControls {
+                     sink: Some(Arc::new(move |_, _| {
+                         ready.notify_one();
+@@ -156,7 +175,7 @@ async fn shutdown_cancels_an_exec_queued_before_registration() {
+             sandbox_id: sandbox.id().as_str().to_owned(),
+             exec_id: "queued-exec".to_owned(),
+             channel,
+-            spec: m::ExecSpecDto::from_spec(&ExecSpec::new("sleep").arg("300").no_timeout()),
++            spec: m::ExecSpecDto::from_spec(&host_spec_command(ExecSpec::new("sleep").arg("300"), "Start-Sleep -Seconds 300").no_timeout()),
+             stdin: false,
+             retained_output_limit: Some(0),
+         })
+@@ -215,7 +234,7 @@ async fn create_exec_fs_delete_round_trip() {
+         .expect("probe over the wire");
+ 
+     // Buffered exec with stdin and binary-safe output.
+-    let spec = ExecSpec::bash("printf 'wire\\0bytes'; cat >&2")
++    let spec = host_spec_command(ExecSpec::bash("printf 'wire\\0bytes'; cat >&2"), "[Console]::Write('wire' + [char]0 + 'bytes'); [Console]::OpenStandardInput().CopyTo([Console]::OpenStandardError())")
+         .stdin(b"stderr-payload".to_vec())
+         .timeout(Duration::from_secs(10));
+     let result = sandbox.exec().run(&spec).await.expect("exec");
+@@ -998,7 +1017,7 @@ async fn streaming_exec_delivers_output_notifications_and_stops() {
+         })),
+         ..ExecControls::buffered()
+     };
+-    let spec = ExecSpec::bash("echo one; echo two >&2").timeout(Duration::from_secs(10));
++    let spec = host_spec_command(ExecSpec::bash("echo one; echo two >&2"), "[Console]::Write('one' + [char]10); [Console]::Error.Write('two' + [char]10)").timeout(Duration::from_secs(10));
+     let streaming = sandbox
+         .exec()
+         .run_streaming(&spec, controls)
+@@ -1028,7 +1047,7 @@ async fn streaming_exec_delivers_output_notifications_and_stops() {
+     let started = Instant::now();
+     let streaming = sandbox
+         .exec()
+-        .run_streaming(&ExecSpec::new("sleep").arg("30"), controls)
++        .run_streaming(&host_spec_command(ExecSpec::new("sleep").arg("30"), "Start-Sleep -Seconds 30"), controls)
+         .await
+         .expect("stream resolves");
+     assert_eq!(streaming.result.termination, Termination::Cancelled);
+@@ -1079,8 +1098,8 @@ async fn exec_output_is_byte_exact_without_a_trailing_newline() {
+         retained_output_limit: Some(64),
+         ..ExecControls::buffered()
+     };
+-    let spec = ExecSpec::new("printf")
+-        .args(["a\\nb"])
++    let spec = host_spec_command(ExecSpec::new("printf")
++        .args(["a\\nb"]), "[Console]::Write('a' + [char]10 + 'b')")
+         .timeout(Duration::from_secs(10));
+     let streaming = sandbox
+         .exec()
+@@ -1099,7 +1118,7 @@ async fn exec_output_is_byte_exact_without_a_trailing_newline() {
+     assert_eq!(streaming.result.stdout, b"a\nb");
+     let buffered = sandbox
+         .exec()
+-        .run(&ExecSpec::new("printf").args(["a\\nb"]))
++        .run(&host_spec_command(ExecSpec::new("printf").args(["a\\nb"]), "[Console]::Write('a' + [char]10 + 'b')"))
+         .await
+         .expect("buffered run");
+     assert_eq!(buffered.stdout, b"a\nb");
+@@ -1113,9 +1132,9 @@ async fn slow_calls_do_not_block_fast_calls() {
+     let sandbox = provider.create(&host_spec(), None).await.expect("create");
+ 
+     let slow_exec = sandbox.exec();
+-    let slow = ExecSpec::bash("sleep 2; echo slow").timeout(Duration::from_secs(30));
+-    let fast = ExecSpec::new("echo")
+-        .arg("fast")
++    let slow = host_spec_command(ExecSpec::bash("sleep 2; echo slow"), "Start-Sleep -Seconds 2; Write-Output slow").timeout(Duration::from_secs(30));
++    let fast = host_spec_command(ExecSpec::new("echo")
++        .arg("fast"), "Write-Output fast")
+         .timeout(Duration::from_secs(30));
+ 
+     let started = Instant::now();
+@@ -1317,7 +1336,7 @@ async fn cancellation_before_exec_registration_is_delivered_after_channel_accept
+             Duration::from_secs(5),
+             sandbox
+                 .exec()
+-                .run_streaming(&ExecSpec::new("sleep").arg("30").no_timeout(), controls),
++                .run_streaming(&host_spec_command(ExecSpec::new("sleep").arg("30"), "Start-Sleep -Seconds 30").no_timeout(), controls),
+         )
+         .await;
+         sandbox
+@@ -1377,7 +1396,7 @@ async fn streaming_defaults_to_no_copy_and_buffered_files_enforce_the_limit() {
+     let sandbox = provider.create(&host_spec(), None).await.expect("sandbox");
+     let result = sandbox
+         .exec()
+-        .run_streaming(&ExecSpec::bash("printf hello"), ExecControls::default())
++        .run_streaming(&host_spec_command(ExecSpec::bash("printf hello"), "[Console]::Write('hello')"), ExecControls::default())
+         .await
+         .expect("stream");
+     assert!(result.result.stdout.is_empty());
+@@ -1429,7 +1448,7 @@ async fn assert_io_overload(client_limited: bool) {
+         active
+             .exec()
+             .run_streaming(
+-                &ExecSpec::bash("echo ready; exec sleep 300"),
++                &host_spec_command(ExecSpec::bash("echo ready; exec sleep 300"), "[Console]::WriteLine('ready'); Start-Sleep -Seconds 300"),
+                 ExecControls {
+                     kill: Some(token),
+                     sink: Some(Arc::new(move |_, _| {
+@@ -1447,7 +1466,7 @@ async fn assert_io_overload(client_limited: bool) {
+     for _ in 0..10_000 {
+         let error = sandbox
+             .exec()
+-            .run(&ExecSpec::bash("touch should-not-exist"))
++            .run(&host_spec_command(ExecSpec::bash("touch should-not-exist"), "[IO.File]::WriteAllText('should-not-exist', 'unexpected')"))
+             .await
+             .expect_err("rejected");
+         assert!(matches!(error, Error::Overloaded { limit } if limit == "active_io"));
+@@ -1467,7 +1486,7 @@ async fn assert_io_overload(client_limited: bool) {
+     assert!(
+         sandbox
+             .exec()
+-            .run(&ExecSpec::new("true"))
++            .run(&host_spec_command(ExecSpec::new("true"), "exit 0"))
+             .await
+             .expect("resumed")
+             .success()
+@@ -1520,14 +1539,14 @@ async fn blocked_output_cancels_but_a_quiet_command_has_no_progress_deadline() {
+     let sandbox = provider.create(&host_spec(), None).await.expect("sandbox");
+     let quiet = sandbox
+         .exec()
+-        .run(&ExecSpec::bash("sleep 0.2"))
++        .run(&host_spec_command(ExecSpec::bash("sleep 0.2"), "Start-Sleep -Milliseconds 200"))
+         .await
+         .expect("quiet command");
+     assert!(quiet.success());
+     let outcome = time::timeout(
+         Duration::from_secs(2),
+         sandbox.exec().run_streaming(
+-            &ExecSpec::bash("echo ready; exec sleep 300"),
++            &host_spec_command(ExecSpec::bash("echo ready; exec sleep 300"), "[Console]::WriteLine('ready'); Start-Sleep -Seconds 300"),
+             ExecControls {
+                 sink: Some(Arc::new(|_, _| Box::pin(future::pending()))),
+                 ..ExecControls::default()
+@@ -1543,7 +1562,7 @@ async fn blocked_output_cancels_but_a_quiet_command_has_no_progress_deadline() {
+     assert!(
+         sandbox
+             .exec()
+-            .run(&ExecSpec::new("true"))
++            .run(&host_spec_command(ExecSpec::new("true"), "exit 0"))
+             .await
+             .expect("unrelated channel")
+             .success()
+@@ -1571,7 +1590,7 @@ async fn failed_input_cannot_be_reported_as_complete() {
+         Duration::from_secs(5),
+         sandbox
+             .exec()
+-            .run_streaming(&ExecSpec::bash("cat >/dev/null"), ExecControls {
++            .run_streaming(&host_spec_command(ExecSpec::bash("cat >/dev/null"), "[Console]::OpenStandardInput().CopyTo([IO.Stream]::Null)"), ExecControls {
+                 stdin: Some(StdinSource::new(FailedInput)),
+                 ..ExecControls::default()
+             }),
+@@ -1698,7 +1717,7 @@ async fn stdio_wait_and_dropped_handles_return_admission_and_owned_tasks() {
+     for _ in 0..50 {
+         let mut process = sandbox
+             .exec()
+-            .spawn_stdio(&SpawnSpec::new("cat"))
++            .spawn_stdio(&stdio_echo())
+             .await
+             .expect("stdio");
+         process.stdin.write_all(b"hello\n").await.expect("input");
+@@ -1719,13 +1738,13 @@ async fn stdio_wait_and_dropped_handles_return_admission_and_owned_tasks() {
+         // Keep the completed handle alive while reusing its released admission.
+         sandbox
+             .exec()
+-            .run(&ExecSpec::new("true"))
++            .run(&host_spec_command(ExecSpec::new("true"), "exit 0"))
+             .await
+             .expect("admission after wait");
+         drop(process);
+         let process = sandbox
+             .exec()
+-            .spawn_stdio(&SpawnSpec::new("cat"))
++            .spawn_stdio(&stdio_echo())
+             .await
+             .expect("second stdio");
+         drop(process);
+@@ -1767,7 +1786,7 @@ async fn cancellation_during_streamed_input_drops_the_source_and_preserves_other
+             .run_streaming(
+                 // Readiness can arrive while the shell is still spawning cat.
+                 // Cancellation must also kill children created during the stop.
+-                &ExecSpec::bash("echo ready; cat >/dev/null"),
++                &host_spec_command(ExecSpec::bash("echo ready; cat >/dev/null"), "[Console]::WriteLine('ready'); [Console]::OpenStandardInput().CopyTo([IO.Stream]::Null)"),
+                 ExecControls {
+                     stdin: Some(StdinSource::new(stdin)),
+                     kill: Some(token),
+@@ -1804,7 +1823,7 @@ async fn cancellation_during_streamed_input_drops_the_source_and_preserves_other
+     assert!(
+         sandbox
+             .exec()
+-            .run(&ExecSpec::new("true"))
++            .run(&host_spec_command(ExecSpec::new("true"), "exit 0"))
+             .await
+             .expect("unrelated operation")
+             .success()
+-- 
+2.56.1.windows.2
+

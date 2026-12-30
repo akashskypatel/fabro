@@ -1,0 +1,357 @@
+From c71025cf13d8ab454ebff4b89246c76a5c4bbaae Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Wed, 30 Dec 2026 05:45:09 -0800
+Subject: [PATCH 39/39] Discover Windows executables and keep metadata probes
+ in kill-on-close jobs
+
+---
+ Cargo.lock                                    |   1 +
+ crates/sandbox-driver-host/src/main.rs        |  15 ++-
+ crates/sandbox-driver-host/tests/discovery.rs |  21 ++++
+ crates/sandbox-driver-protocol/Cargo.toml     |   9 ++
+ .../sandbox-driver-protocol/src/discovery.rs  |  29 ++++-
+ .../sandbox-driver-protocol/src/metadata.rs   |  20 ++--
+ .../src/metadata/windows.rs                   | 108 ++++++++++++++++++
+ docs/protocol.md                              |  10 +-
+ 8 files changed, 200 insertions(+), 13 deletions(-)
+ create mode 100644 crates/sandbox-driver-protocol/src/metadata/windows.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 4fb9d34..10ee629 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2338,6 +2338,7 @@ dependencies = [
+  "tokio-util",
+  "tracing",
+  "tracing-subscriber",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+diff --git a/crates/sandbox-driver-host/src/main.rs b/crates/sandbox-driver-host/src/main.rs
+index 1d152a3..f161008 100644
+--- a/crates/sandbox-driver-host/src/main.rs
++++ b/crates/sandbox-driver-host/src/main.rs
+@@ -17,8 +17,21 @@ use tracing_subscriber::filter::LevelFilter;
+ use tracing_subscriber::prelude::*;
+ use tracing_subscriber::{EnvFilter, fmt};
+ 
++fn main() -> anyhow::Result<()> {
++    let mut args = env::args_os().skip(1);
++    if args.next().as_deref() == Some(std::ffi::OsStr::new("--describe-schema")) {
++        anyhow::ensure!(args.next().is_none(), "unexpected metadata probe arguments");
++        return sandbox_driver_protocol::metadata::write_schema(
++            std::io::stdout().lock(),
++            &sandbox_driver_host::schemas(),
++        )
++        .context("writing host plugin schema");
++    }
++    serve()
++}
++
+ #[tokio::main]
+-async fn main() -> anyhow::Result<()> {
++async fn serve() -> anyhow::Result<()> {
+     let filter = EnvFilter::builder()
+         .with_default_directive(LevelFilter::INFO.into())
+         .from_env_lossy();
+diff --git a/crates/sandbox-driver-host/tests/discovery.rs b/crates/sandbox-driver-host/tests/discovery.rs
+index fe92943..d092f04 100644
+--- a/crates/sandbox-driver-host/tests/discovery.rs
++++ b/crates/sandbox-driver-host/tests/discovery.rs
+@@ -114,3 +114,24 @@ async fn missing_binary_is_not_found() {
+     };
+     assert!(matches!(error, Error::NotFound { .. }), "{error}");
+ }
++
++/// Exercise the actual executable, with the metadata process lifetime and
++/// environment rules that also apply to third-party plugins.
++#[tokio::test]
++async fn pinned_host_executable_describes_its_schema_without_a_runtime() {
++    use sandbox_driver::contract::{PluginLocation, PluginTrust, ProviderName};
++    use sandbox_driver_protocol::metadata::SchemaDiscovery;
++
++    let digest = file_sha256(Path::new(binary())).await.expect("hash");
++    let location = PluginLocation {
++        entry: ProviderName::try_new("local-host").expect("entry"),
++        kind: ProviderKind::try_new("host").expect("kind"),
++        path: Some(binary().to_owned()),
++        trust: Some(PluginTrust::Sha256 { digest: digest.try_into().expect("digest") }),
++    };
++    let cache = SchemaDiscovery::default();
++    let plugin = cache.discover(&location).await.expect("metadata discovery");
++    assert!(plugin.verified());
++    assert_eq!(plugin.schemas(), &sandbox_driver_host::schemas());
++    plugin.verify_unchanged(&location.entry).await.expect("stable executable");
++}
+diff --git a/crates/sandbox-driver-protocol/Cargo.toml b/crates/sandbox-driver-protocol/Cargo.toml
+index dbbb738..a4b62a2 100644
+--- a/crates/sandbox-driver-protocol/Cargo.toml
++++ b/crates/sandbox-driver-protocol/Cargo.toml
+@@ -21,6 +21,15 @@ tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "ne
+ tokio-util = { workspace = true, features = ["rt"] }
+ tracing.workspace = true
+ 
++[target.'cfg(windows)'.dependencies]
++windows-sys = { version = "0.61", features = [
++    "Win32_Foundation",
++    "Win32_Security",
++    "Win32_System_Diagnostics_ToolHelp",
++    "Win32_System_JobObjects",
++    "Win32_System_Threading",
++] }
++
+ [target.'cfg(unix)'.dependencies]
+ nix.workspace = true
+ 
+diff --git a/crates/sandbox-driver-protocol/src/discovery.rs b/crates/sandbox-driver-protocol/src/discovery.rs
+index 1cd3283..b50f105 100644
+--- a/crates/sandbox-driver-protocol/src/discovery.rs
++++ b/crates/sandbox-driver-protocol/src/discovery.rs
+@@ -133,8 +133,15 @@ pub fn resolve_plugin_binary(prefix: &str, config: &PluginConfig) -> Result<Path
+ }
+ 
+ fn resolve_on_search_path(name: &str, search: &OsStr) -> Option<PathBuf> {
+-    env::split_paths(search)
+-        .map(|dir| dir.join(name))
++    // The checksum and the launch must name the same file. Resolve the
++    // native executable suffix here, without consulting shell extensions.
++    #[cfg(windows)]
++    let name = format!("{name}.exe");
++    let directories = env::split_paths(search);
++    #[cfg(windows)]
++    let directories = directories.filter(|dir| !dir.as_os_str().is_empty());
++    directories
++        .map(|dir| dir.join(&name))
+         .find(|candidate| is_executable_file(candidate))
+ }
+ 
+@@ -261,6 +268,9 @@ mod tests {
+     fn resolves_by_naming_convention_on_the_search_path() {
+         let dir = env::temp_dir().join(format!("sd-discovery-{}", process::id()));
+         fs::create_dir_all(&dir).expect("mkdir");
++        #[cfg(windows)]
++        let binary = dir.join("testpfx-somekind.exe");
++        #[cfg(not(windows))]
+         let binary = dir.join("testpfx-somekind");
+         fs::write(&binary, b"#!/bin/sh\n").expect("write");
+         #[cfg(unix)]
+@@ -271,6 +281,21 @@ mod tests {
+ 
+         let found = resolve_on_search_path("testpfx-somekind", dir.as_os_str());
+         assert_eq!(found, Some(binary.clone()));
++        #[cfg(windows)]
++        {
++            let other = dir.join("other directory");
++            fs::create_dir(&other).expect("second search directory");
++            let search = env::join_paths([&dir, &other]).expect("search path");
++            let second = other.join("testpfx-somekind.exe");
++            fs::copy(&binary, &second).expect("second candidate");
++            assert_eq!(resolve_on_search_path("testpfx-somekind", &search), Some(binary.clone()));
++            fs::remove_file(&binary).expect("remove first candidate");
++            fs::create_dir(&binary).expect("a directory is not executable");
++            fs::write(dir.join("testpfx-somekind"), b"extensionless").expect("decoy");
++            fs::write(dir.join("testpfx-somekind.cmd"), b"batch").expect("decoy");
++            assert_eq!(resolve_on_search_path("testpfx-somekind", &search), Some(second));
++            assert_eq!(resolve_on_search_path("testpfx-somekind", dir.as_os_str()), None);
++        }
+         // A non-executable file is not a candidate.
+         #[cfg(unix)]
+         {
+diff --git a/crates/sandbox-driver-protocol/src/metadata.rs b/crates/sandbox-driver-protocol/src/metadata.rs
+index bc83d39..2588257 100644
+--- a/crates/sandbox-driver-protocol/src/metadata.rs
++++ b/crates/sandbox-driver-protocol/src/metadata.rs
+@@ -6,6 +6,9 @@
+ //! replacement: the executable is hashed, then executed by path. The digest
+ //! covers the executable, not an interpreter or its dependencies.
+ 
++#[cfg(windows)]
++mod windows;
++
+ use std::collections::VecDeque;
+ use std::io::{self, Write};
+ use std::path::{Path, PathBuf};
+@@ -292,8 +295,12 @@ async fn probe(
+         .current_dir("/")
+         .process_group(0);
+     #[cfg(windows)]
+-    if let Some(root) = std::env::var_os("SystemRoot") {
+-        command.env("SystemRoot", root);
++    {
++        use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
++        command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
++        if let Some(root) = std::env::var_os("SystemRoot") {
++            command.env("SystemRoot", root);
++        }
+     }
+     command
+         .stdin(Stdio::null())
+@@ -305,8 +312,9 @@ async fn probe(
+         .map_err(|_| unavailable(entry, "cannot start plugin metadata probe"))?;
+     // Descendants may hold the pipes after the probe itself exits. Dropping
+     // the guard (on return, timeout or cancellation) kills the whole group.
+-    // Windows has no safe group-kill (job objects need unsafe FFI); the
+-    // probe child itself is still killed by kill_on_drop above.
++    #[cfg(windows)]
++    let _job = windows::contain_and_resume(&child)
++        .map_err(|_| unavailable(entry, "cannot contain plugin metadata probe"))?;
+     #[cfg(unix)]
+     let _group = child.id().map(ProcessGroup);
+     let stdout = child.stdout.take().expect("stdout was piped");
+@@ -346,9 +354,7 @@ async fn probe(
+ }
+ 
+ /// Kills a probe's process group, including descendants that outlive it.
+-/// Unix-only: Windows has no safe group-kill equivalent (job objects need
+-/// unsafe FFI), so the guard does not exist there; the probe child itself
+-/// is killed by `kill_on_drop`.
++/// Windows holds a kill-on-close job instead.
+ #[cfg(unix)]
+ struct ProcessGroup(u32);
+ 
+diff --git a/crates/sandbox-driver-protocol/src/metadata/windows.rs b/crates/sandbox-driver-protocol/src/metadata/windows.rs
+new file mode 100644
+index 0000000..9205b3c
+--- /dev/null
++++ b/crates/sandbox-driver-protocol/src/metadata/windows.rs
+@@ -0,0 +1,108 @@
++//! Keep a trusted metadata probe and its descendants in one unnamed job.
++//! The primary thread stays suspended until job assignment succeeds.
++
++#![allow(unsafe_code, reason = "Win32 job and suspended thread handles")]
++
++use std::io;
++use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
++use std::ptr;
++
++use tokio::process::Child;
++use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
++use windows_sys::Win32::System::Diagnostics::ToolHelp::{
++    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
++};
++use windows_sys::Win32::System::JobObjects::{
++    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
++    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
++    SetInformationJobObject,
++};
++use windows_sys::Win32::System::Threading::{
++    GetProcessIdOfThread, OpenThread, ResumeThread, THREAD_QUERY_LIMITED_INFORMATION,
++    THREAD_SUSPEND_RESUME,
++};
++
++pub(super) fn contain_and_resume(child: &Child) -> io::Result<OwnedHandle> {
++    let process = child
++        .raw_handle()
++        .ok_or_else(|| io::Error::other("probe exited"))?;
++    let pid = child
++        .id()
++        .ok_or_else(|| io::Error::other("missing probe id"))?;
++    // SAFETY: null arguments create an unnamed, non-inheritable job.
++    let raw = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
++    if raw.is_null() {
++        return Err(io::Error::last_os_error());
++    }
++    // SAFETY: ownership transfers exactly once after successful creation.
++    let job = unsafe { OwnedHandle::from_raw_handle(raw) };
++    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
++    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
++    // SAFETY: both handles remain live and the input buffer matches the
++    // requested information class. Failure leaves the child suspended.
++    unsafe {
++        if SetInformationJobObject(
++            job.as_raw_handle(),
++            JobObjectExtendedLimitInformation,
++            (&raw const limits).cast(),
++            size_of_val(&limits) as u32,
++        ) == 0
++            || AssignProcessToJobObject(job.as_raw_handle(), process) == 0
++        {
++            return Err(io::Error::last_os_error());
++        }
++    }
++    resume_primary(pid)?;
++    Ok(job)
++}
++
++// Tokio retains the process handle but drops the primary thread handle.
++// A newly created suspended probe must have exactly one thread. Verify
++// ownership again on the opened handle before resuming it.
++fn resume_primary(pid: u32) -> io::Result<()> {
++    // SAFETY: a thread enumeration takes no input buffer.
++    let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
++    if raw == INVALID_HANDLE_VALUE {
++        return Err(io::Error::last_os_error());
++    }
++    // SAFETY: the snapshot handle is owned by this function.
++    let snapshot = unsafe { OwnedHandle::from_raw_handle(raw) };
++    let mut entry = THREADENTRY32 {
++        dwSize: size_of::<THREADENTRY32>() as u32,
++        ..Default::default()
++    };
++    // SAFETY: the snapshot is live and the output entry is initialized.
++    let mut valid = unsafe { Thread32First(snapshot.as_raw_handle(), &raw mut entry) };
++    let mut tid = None;
++    while valid != 0 {
++        if entry.th32OwnerProcessID == pid && tid.replace(entry.th32ThreadID).is_some() {
++            return Err(io::Error::other("ambiguous probe thread"));
++        }
++        entry.dwSize = size_of::<THREADENTRY32>() as u32;
++        // SAFETY: same snapshot and writable entry as Thread32First.
++        valid = unsafe { Thread32Next(snapshot.as_raw_handle(), &raw mut entry) };
++    }
++    let id = tid.ok_or_else(|| io::Error::other("missing probe thread"))?;
++    // SAFETY: the operating system validates the snapshot id.
++    let raw = unsafe {
++        OpenThread(
++            THREAD_QUERY_LIMITED_INFORMATION | THREAD_SUSPEND_RESUME,
++            0,
++            id,
++        )
++    };
++    if raw.is_null() {
++        return Err(io::Error::last_os_error());
++    }
++    // SAFETY: the owned thread handle stays live across both calls. The
++    // caller keeps the original probe process handle open, pinning its id.
++    let thread = unsafe { OwnedHandle::from_raw_handle(raw) };
++    if unsafe { GetProcessIdOfThread(thread.as_raw_handle()) } != pid {
++        return Err(io::Error::other("probe thread owner changed"));
++    }
++    // SAFETY: this is the verified thread of our suspended probe.
++    if unsafe { ResumeThread(thread.as_raw_handle()) } != 1 {
++        return Err(io::Error::other("unexpected probe thread suspend count"));
++    }
++    Ok(())
++}
+diff --git a/docs/protocol.md b/docs/protocol.md
+index 534e7c1..9a9964a 100644
+--- a/docs/protocol.md
++++ b/docs/protocol.md
+@@ -1036,7 +1036,8 @@ These bind hosts that launch plugins from configuration; the reference
+ implementation is `sandbox_driver_protocol::discovery`.
+ 
+ - **Naming convention.** A plugin binary is found either at an
+-  explicitly configured path or as `<prefix>-<kind>` on `PATH`, where
++  explicitly configured path or as `<prefix>-<kind>` on `PATH` (with the
++  `.exe` suffix on Windows), where
+   `<prefix>` is chosen by the embedder. The reference plugins ship under
+   the `sandbox-driver` prefix: `sandbox-driver-host`,
+   `sandbox-driver-docker`, and `sandbox-driver-daytona`, one archive and
+@@ -1114,8 +1115,11 @@ environment. On Unix its working directory is `/` and its PATH is
+ is forwarded. The executable **must** write one `ProviderSchemas` JSON object
+ to stdout and exit successfully, without constructing its provider or loading
+ runtime settings; diagnostics belong on stderr. The host bounds the probe's
+-duration and output and, on Unix, kills its process group when the probe ends,
+-so it **must not** leave work behind in descendants.
++duration and output. On Unix the host kills the probe process group when
++the probe ends. On Windows the host assigns the suspended process to a
++kill-on-close job before resuming it. Success, failure, timeout and caller
++cancellation all close the job. A probe **must not** leave work behind in
++descendants.
+ 
+ The host-side budgets, cache and errors are described under
+ [plugin metadata discovery](shared-contract.md#plugin-metadata-discovery).
+-- 
+2.56.1.windows.2
+

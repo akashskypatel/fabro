@@ -1,0 +1,129 @@
+From f6b6228ec455af64492ddbe88bc4cdc8cdaf4354 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Wed, 30 Dec 2026 05:45:09 -0800
+Subject: [PATCH 38/39] Honor the selected Windows Docker endpoint and test a
+ private loopback pipe
+
+---
+ crates/sandbox-driver-docker/src/provider.rs | 98 +++++++++++++++++++-
+ 1 file changed, 94 insertions(+), 4 deletions(-)
+
+diff --git a/crates/sandbox-driver-docker/src/provider.rs b/crates/sandbox-driver-docker/src/provider.rs
+index c4ecaf6..c1d300d 100644
+--- a/crates/sandbox-driver-docker/src/provider.rs
++++ b/crates/sandbox-driver-docker/src/provider.rs
+@@ -54,13 +54,21 @@ impl DockerProvider {
+         Ok(provider)
+     }
+ 
+-    /// Connects to the local Docker daemon (`DOCKER_HOST` and its TLS
+-    /// companions honoured) without checking that it answers, so a plugin
+-    /// can start and report an unreachable daemon through
+-    /// [`SandboxProvider::health`] instead of failing to launch.
++    /// Build the client without pinging the daemon. Windows honors the
++    /// requested named pipe or HTTP endpoint and refuses unsupported TLS
++    /// settings before opening any connection.
+     pub fn connect_unverified() -> Result<Self> {
++        #[cfg(not(windows))]
+         let docker = Docker::connect_with_local_defaults()
+             .map_err(|error| docker_error("connecting to the docker daemon", error))?;
++        #[cfg(windows)]
++        let docker = {
++            let host = std::env::var_os("DOCKER_HOST");
++            let endpoint = host.as_deref().map(|value| value.to_str()
++                .ok_or_else(|| Error::invalid_spec("DOCKER_HOST", "expected a Unicode endpoint")))
++                .transpose()?;
++            windows_client(endpoint, std::env::var_os("DOCKER_TLS_VERIFY").is_some())?
++        };
+         Ok(Self::from_client(docker))
+     }
+ 
+@@ -383,3 +391,85 @@ impl SandboxProvider for DockerProvider {
+         Ok(statuses)
+     }
+ }
++
++#[cfg(windows)]
++fn windows_client(endpoint: Option<&str>, tls_verify: bool) -> Result<Docker> {
++    use bollard::API_DEFAULT_VERSION;
++
++    const TIMEOUT: u64 = 120;
++    let client = match endpoint {
++        None => Docker::connect_with_named_pipe_defaults(),
++        Some(host) if host.starts_with("npipe://") => {
++            Docker::connect_with_named_pipe(host, TIMEOUT, API_DEFAULT_VERSION)
++        }
++        Some(host) if host.starts_with("tcp://") || host.starts_with("http://") => {
++            if tls_verify {
++                return Err(Error::invalid_spec(
++                    "DOCKER_TLS_VERIFY",
++                    "this Windows Docker client cannot verify TLS",
++                ));
++            }
++            Docker::connect_with_http(host, TIMEOUT, API_DEFAULT_VERSION)
++        }
++        Some(_) => return Err(Error::invalid_spec(
++            "DOCKER_HOST",
++            "expected a Windows npipe://, tcp:// or http:// endpoint",
++        )),
++    };
++    client.map_err(|error| docker_error("configuring the Windows Docker client", error))
++}
++
++#[cfg(all(test, windows))]
++mod windows_tests {
++    use super::*;
++
++    #[tokio::test]
++    async fn windows_docker_endpoint_reaches_only_the_selected_pipe() {
++        use std::time::Duration;
++        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
++        use tokio::net::windows::named_pipe::ServerOptions;
++
++        let name = format!("fabro-health-test-{}", std::process::id());
++        let mut pipe = ServerOptions::new()
++            .first_pipe_instance(true)
++            .reject_remote_clients(true)
++            .create(format!(r"\\.\pipe\{name}"))
++            .expect("exclusive test pipe");
++        let endpoint = format!("npipe:////./pipe/{name}");
++        let client = windows_client(Some(&endpoint), false).expect("named pipe client");
++        let serve = async {
++            pipe.connect().await.expect("health request");
++            let mut reader = BufReader::new(&mut pipe);
++            let mut line = String::new();
++            reader.read_line(&mut line).await.expect("request line");
++            assert!(line.starts_with("GET ") && line.contains("/_ping"), "{line}");
++            loop {
++                line.clear();
++                assert!(reader.read_line(&mut line).await.expect("header") > 0);
++                if line == "\r\n" {
++                    break;
++                }
++            }
++            pipe.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nfixture")
++                .await.expect("test response");
++        };
++        let ((), reply) = time::timeout(Duration::from_secs(5), async {
++            tokio::join!(serve, client.ping())
++        }).await.expect("bounded local request");
++        assert_eq!(reply.expect("ping"), "fixture");
++    }
++
++    #[test]
++    fn windows_docker_endpoint_selection_never_falls_back_on_invalid_input() {
++        for endpoint in ["", "unix:///tmp/docker.sock", "https://example.invalid"] {
++            assert!(matches!(windows_client(Some(endpoint), false), Err(Error::InvalidSpec { .. })));
++        }
++        assert!(matches!(
++            windows_client(Some("tcp://127.0.0.1:1"), true),
++            Err(Error::InvalidSpec { .. })
++        ));
++        for endpoint in ["npipe:////./pipe/fabro-test-unused", "tcp://127.0.0.1:1", "http://127.0.0.1:1"] {
++            assert!(windows_client(Some(endpoint), false).is_ok());
++        }
++    }
++}
+-- 
+2.56.1.windows.2
+
