@@ -757,7 +757,7 @@ async fn a_steer_reaches_the_agent_stage_on_the_twin() {
     ]);
 
     wait_for_status(&server, &run_id, &["running"]).await;
-    wait_until_gate_is_polled(&gate);
+    wait_for_tool_gate(&gate).await;
     eprintln!("run {run_id}: the agent's tool is waiting on the gate");
     // A stage that is not running: refused in the response, and on the
     // stream as a notice under the same code.
@@ -915,8 +915,8 @@ async fn two_live_agent_stages_are_steered_apart_by_their_labels() {
     ]);
 
     wait_for_status(&server, &run_id, &["running"]).await;
-    wait_until_gate_is_polled(&gate_a);
-    wait_until_gate_is_polled(&gate_b);
+    wait_for_tool_gate(&gate_a).await;
+    wait_for_tool_gate(&gate_b).await;
     eprintln!("run {run_id}: both agents' tools are waiting on their gates");
 
     // Unnamed, the steer has two candidates and is refused with both
@@ -1048,7 +1048,7 @@ async fn an_interrupt_ends_the_turn_and_its_text_is_the_next_input() {
     ]);
 
     wait_for_status(&server, &run_id, &["running"]).await;
-    wait_until_gate_is_polled(&gate);
+    wait_for_tool_gate(&gate).await;
     eprintln!("run {run_id}: the agent's tool is waiting on the gate; interrupting");
     interrupt_by_cli(&context, &server, &run_id, INTERRUPT_STEER);
     wait_for_stream_count(&server, &run_id, "control.requested", 1).await;
@@ -1378,12 +1378,38 @@ async fn a_run_paused_before_a_crash_resumes_paused() {
     server.shutdown();
 }
 
+// On Windows a full CIM process scan can outlast a short tool call.
+// Require the specific PowerShell child to report its PID from inside the
+// polling loop, and check that it is still running before sending controls.
+async fn wait_for_tool_gate(gate: &Path) {
+    #[cfg(not(windows))]
+    wait_until_gate_is_polled(gate);
+    #[cfg(windows)]
+    {
+        let ready = gate.with_extension("ready");
+        let deadline = Instant::now() + RUN_TIMEOUT;
+        loop {
+            if let Ok(value) = tokio::fs::read_to_string(&ready).await
+                && let Ok(pid) = value.parse::<u32>()
+            {
+                assert!(fabro_proc::process_exists(pid), "gate worker {pid} exited");
+                return;
+            }
+            assert!(Instant::now() < deadline, "tool never polled {}", gate.display());
+            tokio::time::sleep(POLL).await;
+        }
+    }
+}
+
 fn gate_command(gate: &Path) -> String {
     #[cfg(windows)]
     {
         use base64::Engine as _;
         let script = format!(
-            "while (-not (Test-Path -LiteralPath '{}')) {{ Start-Sleep -Milliseconds 50 }}",
+            "$gate = '{}'; $ready = [IO.Path]::ChangeExtension($gate, 'ready'); \
+             while (-not (Test-Path -LiteralPath $gate)) {{ \
+             if ($ready) {{ [IO.File]::WriteAllText($ready, [string]$PID); $ready = $null }}; \
+             Start-Sleep -Milliseconds 50 }}",
             gate.display().to_string().replace('\'', "''")
         );
         let bytes = script.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();

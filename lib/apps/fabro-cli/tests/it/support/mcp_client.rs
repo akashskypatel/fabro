@@ -117,12 +117,15 @@ impl McpStdioTestClient {
     /// Every tool the server exposes, as `(name, description, input_schema)`.
     pub(crate) async fn list_tools(&self) -> Result<Vec<(String, String, serde_json::Value)>> {
         let service = self.service().await?;
-        let tools = service.list_all_tools().await.map_err(|error| {
-            anyhow!(
-                "failed to list tools from MCP server '{}': {error}",
-                self.server_name
-            )
-        })?;
+        let tools = time::timeout(Duration::from_secs(30), service.list_all_tools())
+            .await
+            .with_context(|| format!("timed out listing tools on MCP server '{}'", self.server_name))?
+            .map_err(|error| {
+                anyhow!(
+                    "failed to list tools from MCP server '{}': {error}",
+                    self.server_name
+                )
+            })?;
         Ok(tools
             .into_iter()
             .map(|tool| {
