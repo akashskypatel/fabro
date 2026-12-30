@@ -277,7 +277,7 @@ fn verify_membership(process: &OwnedHandle, capture: &Job, repository: &Job) -> 
     Ok(())
 }
 
-fn terminate_suspended(handle: &OwnedHandle) {
+pub(crate) fn terminate_suspended(handle: &OwnedHandle) {
     // SAFETY: The owned handle identifies only the newly created process.
     if unsafe { TerminateProcess(handle.as_raw_handle(), 1) } == 0 {
         let error = io::Error::last_os_error();
@@ -285,7 +285,7 @@ fn terminate_suspended(handle: &OwnedHandle) {
     }
 }
 
-fn job_contains(job: &Job, process: &OwnedHandle) -> io::Result<bool> {
+pub(crate) fn job_contains(job: &Job, process: &OwnedHandle) -> io::Result<bool> {
     let mut member = 0;
     // SAFETY: Both handles are live and member is a writable BOOL.
     if unsafe { IsProcessInJob(process.as_raw_handle(), job.handle, &raw mut member) } == 0 {
@@ -294,13 +294,13 @@ fn job_contains(job: &Job, process: &OwnedHandle) -> io::Result<bool> {
     Ok(member != 0)
 }
 
-struct HandleRepository {
-    job: Job,
+pub(crate) struct HandleRepository {
+    pub(crate) job: Job,
     process: OwnedHandle,
 }
 
 impl HandleRepository {
-    fn new() -> io::Result<Self> {
+    pub(crate) fn new() -> io::Result<Self> {
         let job = Job::new()?;
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags =
@@ -361,7 +361,11 @@ impl HandleRepository {
         Ok(Self { job, process })
     }
 
-    fn copy_streams(&self, sources: [HANDLE; 3]) -> io::Result<[HANDLE; 3]> {
+    pub(crate) fn process_handle(&self) -> HANDLE {
+        self.process.as_raw_handle()
+    }
+
+    pub(crate) fn copy_streams(&self, sources: [HANDLE; 3]) -> io::Result<[HANDLE; 3]> {
         let mut inherited = [null_mut(); 3];
         for (source, target) in sources.into_iter().zip(&mut inherited) {
             duplicate_inheritable(source, self.process.as_raw_handle(), target)?;
@@ -398,10 +402,10 @@ fn duplicate_inheritable(
     Ok(())
 }
 
-struct Attributes(Vec<usize>);
+pub(crate) struct Attributes(Vec<usize>);
 
 impl Attributes {
-    fn new(count: u32) -> io::Result<Self> {
+    pub(crate) fn new(count: u32) -> io::Result<Self> {
         let mut bytes = 0;
         // SAFETY: Null queries the required size and bytes is writable.
         unsafe { InitializeProcThreadAttributeList(null_mut(), count, 0, &raw mut bytes) };
@@ -423,7 +427,7 @@ impl Attributes {
         self.0.as_mut_ptr().cast()
     }
 
-    fn startup_info(&mut self) -> STARTUPINFOEXW {
+    pub(crate) fn startup_info(&mut self) -> STARTUPINFOEXW {
         let mut startup = STARTUPINFOEXW::default();
         startup.StartupInfo.cb = u32::try_from(size_of::<STARTUPINFOEXW>())
             .expect("Windows extended startup structure size");
@@ -431,7 +435,7 @@ impl Attributes {
         startup
     }
 
-    fn set(&mut self, attribute: u32, handles: &[HANDLE]) -> io::Result<()> {
+    pub(crate) fn set(&mut self, attribute: u32, handles: &[HANDLE]) -> io::Result<()> {
         // SAFETY: The caller reserved a slot for this handle attribute and
         // keeps the backing slice alive until the list is deleted.
         if unsafe {
@@ -464,7 +468,7 @@ impl Drop for Attributes {
     clippy::disallowed_methods,
     reason = "Read the Windows system directory for executable lookup"
 )]
-fn resolve_program(command: &Command, environment: &Environment) -> io::Result<PathBuf> {
+pub(crate) fn resolve_program(command: &Command, environment: &Environment) -> io::Result<PathBuf> {
     let mut name = PathBuf::from(command.get_program());
     if name.as_os_str().is_empty() {
         return Err(io::Error::new(
@@ -519,8 +523,8 @@ fn resolve_program(command: &Command, environment: &Environment) -> io::Result<P
     ))
 }
 
-struct Environment {
-    block: Vec<u16>,
+pub(crate) struct Environment {
+    pub(crate) block: Vec<u16>,
     path: Option<OsString>,
     path_is_explicit: bool,
 }
@@ -569,7 +573,7 @@ fn compare_key(a: &[u16], b: &[u16]) -> Ordering {
     }
 }
 
-fn environment_block(command: &Command) -> io::Result<Environment> {
+pub(crate) fn environment_block(command: &Command) -> io::Result<Environment> {
     const EQUALS: u16 = b'=' as u16;
     const PATH: &[u16] = &[b'P' as u16, b'A' as u16, b'T' as u16, b'H' as u16];
     // SAFETY: This API returns a private snapshot of the current environment.
@@ -642,13 +646,13 @@ fn wide(value: &OsStr) -> io::Result<Vec<u16>> {
     Ok(units)
 }
 
-fn terminated_wide(value: &OsStr) -> io::Result<Vec<u16>> {
+pub(crate) fn terminated_wide(value: &OsStr) -> io::Result<Vec<u16>> {
     let mut units = wide(value)?;
     units.push(0);
     Ok(units)
 }
 
-fn push_argument(line: &mut Vec<u16>, arg: &OsStr) -> io::Result<()> {
+pub(crate) fn push_argument(line: &mut Vec<u16>, arg: &OsStr) -> io::Result<()> {
     const QUOTE: u16 = b'"' as u16;
     const SLASH: u16 = b'\\' as u16;
     // Quote each CRT argument, doubling preceding backslashes when the next

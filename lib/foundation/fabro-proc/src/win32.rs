@@ -54,6 +54,7 @@
 
 pub(crate) mod capture;
 mod daemon_stop;
+pub mod detached;
 mod listener;
 pub use daemon_stop::{ServerShutdown, terminate_process_with_identity};
 pub use listener::process_owns_ipv4_listener;

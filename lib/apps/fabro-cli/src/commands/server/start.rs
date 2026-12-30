@@ -20,6 +20,7 @@ use fabro_types::settings::{LogDestination, ServerAuthMethod};
 use fabro_util::printer::Printer;
 use fabro_util::terminal::Styles;
 use fabro_vault::SecretStore;
+#[cfg(not(windows))]
 use tokio::process::Command as TokioCommand;
 use tokio::task::spawn_blocking;
 use tokio::time;
@@ -340,7 +341,7 @@ async fn execute_daemon(
         .with_context(|| format!("cloning server log file handle for {}", log_path.display()))?;
     let exe = std::env::current_exe().context("resolving current fabro executable path")?;
 
-    let mut cmd = TokioCommand::new(&exe);
+    let mut cmd = std::process::Command::new(&exe);
     cmd.args(["server", "__serve"])
         .arg("--bind")
         .arg(bind.to_string());
@@ -374,18 +375,11 @@ async fn execute_daemon(
     cmd.arg("--storage-dir").arg(storage_dir);
 
     cmd.env_remove(EnvVars::FABRO_JSON);
-    cmd.stdout(stdout_log)
-        .stderr(log_file)
-        .stdin(std::process::Stdio::null());
 
-    #[cfg(unix)]
-    fabro_proc::pre_exec_setsid(cmd.as_std_mut());
-
-    let mut child = cmd
-        .spawn()
+    let mut child = spawn_server_child(cmd, &stdout_log, &log_file)
         .with_context(|| format!("spawning fabro server subprocess {}", exe.display()))?;
 
-    if let Ok(Some(status)) = child.try_wait() {
+    if let Ok(Some(status)) = child_try_wait(&mut child) {
         #[cfg(not(windows))]
         ServerDaemon::remove(&runtime_directory);
         let tail = read_log_tail(&log_path, 20);
@@ -405,20 +399,19 @@ async fn execute_daemon(
             Err(err) => {
                 #[cfg(not(windows))]
                 ServerDaemon::remove(&runtime_directory);
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                stop_server_child(&mut child).await;
                 return Err(err);
             }
         };
         #[cfg(windows)]
         let daemon = daemon.filter(|daemon| {
-            Some(daemon.pid) == child.id() && bind_matches_request(&daemon.bind, bind)
+            Some(daemon.pid) == child_id(&child) && bind_matches_request(&daemon.bind, bind)
         });
         if let Some(daemon) = daemon
             && try_health(&daemon.bind).await
         {
             if announce {
-                let pid = child.id().unwrap_or_default();
+                let pid = child_id(&child).unwrap_or_default();
                 maybe_warn_host_port_fallback(bind, &daemon.bind, printer);
                 fabro_util::printerr!(printer, "Server started (pid {}) on {}", pid, daemon.bind);
                 if let Some(url) = super::bind_to_browser_url(&daemon.bind) {
@@ -433,7 +426,7 @@ async fn execute_daemon(
             return Ok(());
         }
 
-        if let Ok(Some(status)) = child.try_wait() {
+        if let Ok(Some(status)) = child_try_wait(&mut child) {
             #[cfg(not(windows))]
             ServerDaemon::remove(&runtime_directory);
             let tail = read_log_tail(&log_path, 20);
@@ -452,13 +445,76 @@ async fn execute_daemon(
 
     #[cfg(not(windows))]
     ServerDaemon::remove(&runtime_directory);
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+    stop_server_child(&mut child).await;
     let tail = read_log_tail(&log_path, 20);
     if !tail.is_empty() {
         fabro_util::printerr!(printer, "{tail}");
     }
     bail!("Server did not become ready within {timeout:?}");
+}
+
+#[cfg(windows)]
+type ServerChild = fabro_proc::win32::detached::DetachedChild;
+#[cfg(not(windows))]
+type ServerChild = tokio::process::Child;
+
+#[cfg(windows)]
+fn spawn_server_child(
+    command: std::process::Command,
+    stdout: &std::fs::File,
+    stderr: &std::fs::File,
+) -> std::io::Result<ServerChild> {
+    fabro_proc::win32::detached::spawn_detached(&command, stdout, stderr)
+}
+
+#[cfg(not(windows))]
+fn spawn_server_child(
+    mut command: std::process::Command,
+    stdout: &std::fs::File,
+    stderr: &std::fs::File,
+) -> std::io::Result<ServerChild> {
+    #[cfg(unix)]
+    fabro_proc::pre_exec_setsid(&mut command);
+    let mut command = TokioCommand::from_std(command)?;
+    command
+        .stdout(stdout.try_clone()?)
+        .stderr(stderr.try_clone()?)
+        .stdin(std::process::Stdio::null());
+    command.spawn()
+}
+
+#[cfg(windows)]
+fn child_id(child: &ServerChild) -> Option<u32> {
+    Some(child.id())
+}
+
+#[cfg(not(windows))]
+fn child_id(child: &ServerChild) -> Option<u32> {
+    child.id()
+}
+
+#[cfg(windows)]
+fn child_try_wait(child: &mut ServerChild) -> std::io::Result<Option<std::process::ExitStatus>> {
+    child.try_wait()
+}
+
+#[cfg(not(windows))]
+fn child_try_wait(child: &mut ServerChild) -> std::io::Result<Option<std::process::ExitStatus>> {
+    child.try_wait()
+}
+
+#[cfg(windows)]
+async fn stop_server_child(child: &mut ServerChild) {
+    let _ = child.kill();
+    while child.try_wait().ok().flatten().is_none() {
+        time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[cfg(not(windows))]
+async fn stop_server_child(child: &mut ServerChild) {
+    let _ = child.kill().await;
+    let _ = child.wait().await;
 }
 
 fn print_auth_methods(printer: Printer, serve_args: &ServeArgs) {
