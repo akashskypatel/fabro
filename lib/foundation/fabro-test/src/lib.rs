@@ -785,8 +785,25 @@ fn write_marker(root: &Path) {
     *slot = Some((marker_path, file));
 }
 
-fn toml_path(path: &Path) -> TomlValue {
-    TomlValue::String(path.to_str().expect("UTF-8 test path").to_owned())
+fn toml_path(path: &Path) -> String {
+    let value = path.to_str().expect("UTF-8 test path");
+    let mut literal = String::with_capacity(value.len() + 2);
+    literal.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => literal.push_str("\\\\"),
+            '"' => literal.push_str("\\\""),
+            '\n' => literal.push_str("\\n"),
+            '\r' => literal.push_str("\\r"),
+            '\t' => literal.push_str("\\t"),
+            c if c < '\u{20}' || c == '\u{7f}' => {
+                literal.push_str(&format!("\\u{:04X}", u32::from(c)));
+            }
+            c => literal.push(c),
+        }
+    }
+    literal.push('"');
+    literal
 }
 
 fn managed_storage_settings(storage_dir: &Path, rest: &str) -> String {

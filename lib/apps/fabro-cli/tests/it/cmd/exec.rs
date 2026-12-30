@@ -23,6 +23,22 @@ use serde_json::json;
 
 use crate::support::fatal_error_line;
 
+/// Clear inherited credentials without stripping the Windows process baseline
+/// (`SystemRoot` for Winsock, `TMP`/`TEMP` for a writable host sandbox registry).
+fn isolate_exec_env(cmd: &mut assert_cmd::Command, context: &fabro_test::TestContext) {
+    cmd.env_clear();
+    preserve_coverage_env!(cmd);
+    cmd.env("HOME", &context.home_dir);
+    #[cfg(windows)]
+    {
+        if let Some(system_root) = std::env::var_os("SystemRoot") {
+            cmd.env("SystemRoot", system_root);
+        }
+        cmd.env("TMP", &context.home_dir)
+            .env("TEMP", &context.home_dir);
+    }
+}
+
 async fn run_success_output(mut cmd: assert_cmd::Command) -> Output {
     tokio::task::spawn_blocking(move || cmd.assert().success().get_output().clone())
         .await
@@ -312,9 +328,7 @@ fn exec_uses_user_config_defaults() {
 
     let mut cmd = context.exec_cmd();
     cmd.arg("test prompt");
-    cmd.env_clear();
-    preserve_coverage_env!(cmd);
-    cmd.env("HOME", &context.home_dir);
+    isolate_exec_env(&mut cmd, &context);
     cmd.env("FABRO_STORAGE_DIR", &context.storage_dir);
     cmd.env("FABRO_NO_UPGRADE_CHECK", "true")
         .env("FABRO_HTTP_PROXY_POLICY", "disabled");
@@ -338,9 +352,7 @@ fn exec_accepts_configured_custom_provider_from_settings() {
 
     let mut cmd = context.exec_cmd();
     cmd.arg("test prompt");
-    cmd.env_clear();
-    preserve_coverage_env!(cmd);
-    cmd.env("HOME", &context.home_dir);
+    isolate_exec_env(&mut cmd, &context);
     cmd.env("FABRO_STORAGE_DIR", &context.storage_dir);
     cmd.env("FABRO_NO_UPGRADE_CHECK", "true")
         .env("FABRO_HTTP_PROXY_POLICY", "disabled");
@@ -366,9 +378,7 @@ fn exec_server_target_uses_remote_transport_instead_of_local_api_key_resolution(
     });
 
     let mut cmd = context.exec_cmd();
-    cmd.env_clear();
-    preserve_coverage_env!(cmd);
-    cmd.env("HOME", &context.home_dir);
+    isolate_exec_env(&mut cmd, &context);
     cmd.env("FABRO_NO_UPGRADE_CHECK", "true")
         .env("FABRO_HTTP_PROXY_POLICY", "disabled");
     cmd.args([
@@ -407,9 +417,7 @@ fn exec_server_target_accepts_configured_custom_provider_from_settings() {
     });
 
     let mut cmd = context.exec_cmd();
-    cmd.env_clear();
-    preserve_coverage_env!(cmd);
-    cmd.env("HOME", &context.home_dir);
+    isolate_exec_env(&mut cmd, &context);
     cmd.env("FABRO_NO_UPGRADE_CHECK", "true")
         .env("FABRO_HTTP_PROXY_POLICY", "disabled");
     cmd.args([
@@ -441,9 +449,7 @@ fn exec_configured_server_target_alone_does_not_reroute_exec() {
     context.set_http_target(&server.base_url());
 
     let mut cmd = context.exec_cmd();
-    cmd.env_clear();
-    preserve_coverage_env!(cmd);
-    cmd.env("HOME", &context.home_dir);
+    isolate_exec_env(&mut cmd, &context);
     cmd.env("FABRO_NO_UPGRADE_CHECK", "true")
         .env("FABRO_HTTP_PROXY_POLICY", "disabled");
     cmd.args([
@@ -484,9 +490,7 @@ fn exec_cli_server_target_overrides_configured_server_target() {
     context.set_http_target(&config_server.base_url());
 
     let mut cmd = context.exec_cmd();
-    cmd.env_clear();
-    preserve_coverage_env!(cmd);
-    cmd.env("HOME", &context.home_dir);
+    isolate_exec_env(&mut cmd, &context);
     cmd.env("FABRO_NO_UPGRADE_CHECK", "true")
         .env("FABRO_HTTP_PROXY_POLICY", "disabled");
     cmd.args([
@@ -529,9 +533,7 @@ fn exec_server_target_uses_saved_cli_auth_without_local_api_key_resolution() {
     );
 
     let mut cmd = context.exec_cmd();
-    cmd.env_clear();
-    preserve_coverage_env!(cmd);
-    cmd.env("HOME", &context.home_dir);
+    isolate_exec_env(&mut cmd, &context);
     cmd.env("FABRO_NO_UPGRADE_CHECK", "true")
         .env("FABRO_HTTP_PROXY_POLICY", "disabled");
     cmd.args([
@@ -575,9 +577,7 @@ fn exec_server_target_auth_failure_exits_with_4() {
     });
 
     let mut cmd = context.exec_cmd();
-    cmd.env_clear();
-    preserve_coverage_env!(cmd);
-    cmd.env("HOME", &context.home_dir);
+    isolate_exec_env(&mut cmd, &context);
     cmd.env("FABRO_NO_UPGRADE_CHECK", "true")
         .env("FABRO_HTTP_PROXY_POLICY", "disabled");
     cmd.args([
@@ -632,9 +632,7 @@ fn exec_direct_provider_auth_failure_stays_exit_1() {
     );
 
     let mut cmd = context.exec_cmd();
-    cmd.env_clear();
-    preserve_coverage_env!(cmd);
-    cmd.env("HOME", &context.home_dir);
+    isolate_exec_env(&mut cmd, &context);
     cmd.env("FABRO_NO_UPGRADE_CHECK", "true")
         .env("FABRO_HTTP_PROXY_POLICY", "disabled")
         .env("ANTHROPIC_API_KEY", "test-key");
@@ -667,9 +665,7 @@ fn exec_retries_retryable_mid_stream_body_decode_error() {
     );
 
     let mut cmd = context.exec_cmd();
-    cmd.env_clear();
-    preserve_coverage_env!(cmd);
-    cmd.env("HOME", &context.home_dir);
+    isolate_exec_env(&mut cmd, &context);
     cmd.env("FABRO_STORAGE_DIR", &context.storage_dir);
     cmd.env("FABRO_NO_UPGRADE_CHECK", "true")
         .env("FABRO_HTTP_PROXY_POLICY", "disabled")
