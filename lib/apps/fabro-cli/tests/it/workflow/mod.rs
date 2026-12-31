@@ -43,6 +43,18 @@ pub(super) fn command_fixture(context: &TestContext, sandbox: &str, name: &str) 
     source
 }
 
+pub(super) fn agent_fixture(context: &TestContext, sandbox: &str, name: &str) -> PathBuf {
+    if cfg!(windows) && sandbox == "local" && fabro_test::custom_anthropic() {
+        // The native Host shares a workspace with the agent. Keep shell
+        // stages and prompt paths in that same workspace instead of /tmp.
+        let dot = std::fs::read_to_string(fixture(name)).expect("read agent fixture");
+        let dot = dot.replace("/tmp/scenario_", "scenario_");
+        context.write_temp(name, fabro_test::native_shell::native_dot(&dot));
+        return context.temp_dir.join(name);
+    }
+    fixture(name)
+}
+
 pub(super) fn read_conclusion(run_dir: &Path) -> Value {
     serde_json::to_value(
         run_state(run_dir)
@@ -207,7 +219,11 @@ macro_rules! sandbox_tests {
 
             #[fabro_macros::e2e_test(live("DAYTONA_API_KEY") $(, live($key))*)]
             fn [<daytona_ $name>]() {
-                [<scenario_ $name>](&fabro_test::test_context!(), "daytona");
+                let context = fabro_test::test_context!();
+                if fabro_test::custom_anthropic() {
+                    $crate::workflow::docker::create_environment(&context.storage_dir, "daytona", None);
+                }
+                [<scenario_ $name>](&context, "daytona");
             }
 
             #[fabro_macros::e2e_test($(live($key)),*)]

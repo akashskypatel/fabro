@@ -12,6 +12,9 @@ doctest = false
 [lints]
 workspace = true
 
+[features]
+anthropic-test-routing = ["dep:fabro-vault"]
+
 [dependencies]
 anyhow.workspace = true
 assert_cmd = "2"
@@ -22,6 +25,7 @@ fabro-proc = { path = "../fabro-proc" }
 fabro-static.workspace = true
 fabro-types = { path = "../fabro-types" }
 fabro-util = { path = "../fabro-util" }
+fabro-vault = { path = "../fabro-vault", optional = true }
 fabro-http.workspace = true
 insta = { workspace = true, features = ["filters"] }
 regex = { workspace = true }

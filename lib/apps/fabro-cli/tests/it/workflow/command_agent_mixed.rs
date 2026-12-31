@@ -6,7 +6,7 @@
 use fabro_test::TestContext;
 
 use super::{
-    completed_nodes, dump_export, find_run_dir, fixture, read_conclusion, run_id_for,
+    completed_nodes, dump_export, find_run_dir, agent_fixture, read_conclusion, run_id_for,
     sandbox_tests, stage_dump_dir, timeout_for,
 };
 
@@ -22,7 +22,7 @@ fn scenario_command_agent_mixed(context: &TestContext, sandbox: &str) {
             "--model",
             "claude-haiku-4-5",
         ])
-        .arg(fixture("command_agent_mixed.fabro"))
+        .arg(agent_fixture(context, sandbox, "command_agent_mixed.fabro"))
         .timeout(timeout_for(sandbox))
         .assert()
         .success();

@@ -40,6 +40,10 @@ pub fn build_catalog(
             )]),
         )])
     });
+    // The test runner owns a loopback relay. Apply this last, including
+    // when login or install asks for the default catalog with no env lookup.
+    #[cfg(feature = "anthropic-test-routing")]
+    let test_route = crate::test_support::anthropic_route();
     let build_base = || {
         let mut builder = Catalog::builder().with_builtin();
         if !overlay.is_empty() {
@@ -47,6 +51,10 @@ pub fn build_catalog(
         }
         if let Some(overlay) = &base_url_overlay {
             builder = add_catalog_layer(builder, "OPENAI_BASE_URL", overlay)?;
+        }
+        #[cfg(feature = "anthropic-test-routing")]
+        if let Some(route) = &test_route {
+            builder = add_catalog_layer(builder, "test Anthropic endpoint", route)?;
         }
         Ok::<_, CatalogError>(builder)
     };

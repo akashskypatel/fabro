@@ -2824,6 +2824,7 @@ dependencies = [
  "fabro-static",
  "fabro-types",
  "fabro-util",
+ "fabro-vault",
  "insta",
  "regex",
  "serde",

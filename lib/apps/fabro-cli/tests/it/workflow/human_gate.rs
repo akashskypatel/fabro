@@ -1,6 +1,6 @@
 use fabro_test::TestContext;
 
-use super::{completed_nodes, find_run_dir, fixture, read_conclusion, sandbox_tests, timeout_for};
+use super::{completed_nodes, find_run_dir, agent_fixture, read_conclusion, sandbox_tests, timeout_for};
 
 sandbox_tests!(human_gate, keys = ["ANTHROPIC_API_KEY"]);
 
@@ -14,7 +14,7 @@ fn scenario_human_gate(context: &TestContext, sandbox: &str) {
             "--model",
             "claude-haiku-4-5",
         ])
-        .arg(fixture("human_gate.fabro"))
+        .arg(agent_fixture(context, sandbox, "human_gate.fabro"))
         .timeout(timeout_for(sandbox))
         .assert()
         .success();

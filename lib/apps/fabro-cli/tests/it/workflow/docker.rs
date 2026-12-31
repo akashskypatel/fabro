@@ -45,7 +45,7 @@ methods = ["dev-token"]
     );
     context.write_home(".fabro/settings.toml", settings);
     context.isolated_server();
-    create_environment(&context.storage_dir);
+    create_environment(&context.storage_dir, ENVIRONMENT, Some(DOCKER_IMAGE));
     Some(ENVIRONMENT)
 }
 
@@ -53,11 +53,11 @@ fn toml_path(path: &Path) -> String {
     toml::Value::String(path.display().to_string().replace('\\', "/")).to_string()
 }
 
-fn create_environment(storage_dir: &Path) {
+pub(super) fn create_environment(storage_dir: &Path, provider: &str, image: Option<&str>) {
     let body = json!({
-        "id": ENVIRONMENT,
-        "provider": "docker",
-        "image": { "docker": DOCKER_IMAGE, "dockerfile": null },
+        "id": provider,
+        "provider": provider,
+        "image": { "docker": image, "dockerfile": null },
         "resources": { "cpu": null, "memory": null, "disk": null },
         "network": { "mode": "allow_all", "allow": [] },
         "lifecycle": { "preserve": false, "stop_on_terminal": true, "auto_stop": null },

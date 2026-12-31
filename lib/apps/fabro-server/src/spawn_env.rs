@@ -28,6 +28,8 @@ const WORKER_ENV_ALLOWLIST: &[&str] = &[
     EnvVars::FABRO_PUSH_CRED_REFRESH_INTERVAL_SECONDS,
     #[cfg(feature = "test-support")]
     "FABRO_TEST_ASSUME_LLM_READY",
+    #[cfg(feature = "anthropic-test-routing")]
+    "FABRO_TEST_ANTHROPIC_PORT",
     EnvVars::TERM,
     EnvVars::NO_COLOR,
     EnvVars::CLICOLOR,

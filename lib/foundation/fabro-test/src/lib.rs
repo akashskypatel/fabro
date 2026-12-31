@@ -214,6 +214,26 @@ fn sandbox_backend_available(available: bool, missing: &str) -> bool {
     available
 }
 
+/// Only the explicit custom runner supplies a relay port.
+#[must_use]
+pub fn custom_anthropic() -> bool {
+    #[cfg(feature = "anthropic-test-routing")]
+    return anthropic_route().is_some();
+    #[cfg(not(feature = "anthropic-test-routing"))]
+    false
+}
+
+#[cfg(feature = "anthropic-test-routing")]
+#[expect(clippy::disallowed_methods, reason = "test runner routing only")]
+fn anthropic_route() -> Option<(String, String)> {
+    let port = std::env::var_os("FABRO_TEST_ANTHROPIC_PORT")?;
+    let port = port.into_string().ok().and_then(|p| p.parse::<u16>().ok())
+        .filter(|p| *p != 0).expect("expected a test relay port");
+    let key = std::env::var("ANTHROPIC_API_KEY").expect("missing relay credential");
+    assert!(key.starts_with("fabro-relay-"), "expected a disposable relay credential");
+    Some((port.to_string(), key))
+}
+
 /// Apply baseline environment isolation to a `Command` that spawns the
 /// `fabro` binary (or a helper that will act like it).
 ///
@@ -227,6 +247,11 @@ fn sandbox_backend_available(available: bool, missing: &str) -> bool {
 /// subsequent `.env(...)` call, which survives the clear.
 pub fn apply_test_isolation(cmd: &mut std::process::Command, home_dir: &Path) {
     apply_test_isolation_with_lookup(cmd, home_dir, |name| std::env::var_os(name));
+    #[cfg(feature = "anthropic-test-routing")]
+    if let Some((port, key)) = anthropic_route() {
+        cmd.env("FABRO_TEST_ANTHROPIC_PORT", port)
+            .env("ANTHROPIC_API_KEY", key);
+    }
 }
 
 #[must_use]
@@ -1248,6 +1273,19 @@ fn ensure_server_running(fabro_bin: &Path, server: &ServerPaths, config_path: &P
     std::fs::create_dir_all(&server.storage_dir)
         .unwrap_or_else(|err| panic!("failed to create {}: {err}", server.storage_dir.display()));
     seed_storage_environments(&server.storage_dir);
+    #[cfg(feature = "anthropic-test-routing")]
+    if let Some((_, key)) = anthropic_route() {
+        // Server and worker requests use the isolated vault, never a
+        // developer's ambient provider credentials.
+        let path = Storage::new(&server.storage_dir).secrets_path();
+        let mut vault = fabro_vault::Vault::load(path).expect("open test vault");
+        vault.set("ANTHROPIC_API_KEY", &key, fabro_vault::SecretType::Token, None)
+            .expect("store test relay credential");
+        if let Ok(daytona) = std::env::var("DAYTONA_API_KEY") {
+            vault.set("DAYTONA_API_KEY", &daytona, fabro_vault::SecretType::Token, None)
+                .expect("store test sandbox credential");
+        }
+    }
     write_test_server_dev_token(&server.storage_dir);
     #[cfg(not(windows))]
     {

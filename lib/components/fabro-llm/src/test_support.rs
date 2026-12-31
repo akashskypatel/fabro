@@ -251,3 +251,18 @@ pub fn with_finish_reason(mut response: Response, finish_reason: FinishReason) -
     response.finish_reason = finish_reason;
     response
 }
+
+#[cfg(feature = "anthropic-test-routing")]
+#[expect(clippy::disallowed_methods, reason = "test-only loopback routing")]
+pub(crate) fn anthropic_route() -> Option<LlmLayer> {
+    let port = std::env::var_os("FABRO_TEST_ANTHROPIC_PORT")?;
+    let port = port.to_str().and_then(|p| p.parse::<u16>().ok())
+        .filter(|port| *port != 0).expect("invalid Anthropic test relay port");
+    Some(LlmLayer::from_providers([(
+        "anthropic".into(),
+        toml::Table::from_iter([(
+            "base_url".into(),
+            toml::Value::String(format!("http://127.0.0.1:{port}")),
+        )]),
+    )]))
+}

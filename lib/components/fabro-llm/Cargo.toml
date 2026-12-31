@@ -10,6 +10,7 @@ description = "Fabro's integration layer over the lithos-llm catalog and client"
 doctest = false
 
 [features]
+anthropic-test-routing = ["test-support"]
 default = []
 test-support = ["fabro-auth/test-support"]
 

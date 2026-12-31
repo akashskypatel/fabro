@@ -6,7 +6,7 @@
 use fabro_test::TestContext;
 
 use super::{
-    completed_nodes, dump_export, find_run_dir, fixture, has_event, read_conclusion, read_run_spec,
+    completed_nodes, dump_export, find_run_dir, agent_fixture, has_event, read_conclusion, read_run_spec,
     run_id_for, sandbox_tests, stage_dump_dir, timeout_for,
 };
 
@@ -22,7 +22,7 @@ fn scenario_full_stack(context: &TestContext, sandbox: &str) {
             "--model",
             "claude-haiku-4-5",
         ])
-        .arg(fixture("full_stack.fabro"))
+        .arg(agent_fixture(context, sandbox, "full_stack.fabro"))
         .timeout(timeout_for(sandbox))
         .assert()
         .success();

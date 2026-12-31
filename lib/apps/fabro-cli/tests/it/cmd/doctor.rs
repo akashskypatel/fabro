@@ -133,6 +133,13 @@ fn live_doctor() {
     let api_key = require_env("ANTHROPIC_API_KEY")
         .expect("e2e_test live guard should require ANTHROPIC_API_KEY");
     let storage_dir = context.temp_dir.join("doctor-live-server-storage");
+    // Use the twin doctor's GitHub configuration for the custom endpoint
+    // run, which is isolated from the operator's GitHub credentials.
+    let github = if fabro_test::custom_anthropic() {
+        "[server.integrations.github]\nstrategy = \"app\"\n"
+    } else {
+        ""
+    };
     context.write_home(
         ".fabro/settings.toml",
         format!(
@@ -142,7 +149,7 @@ root = {}
 [server.auth]
 methods = ["dev-token"]
 
-[server.sandbox.providers.docker]
+{github}[server.sandbox.providers.docker]
 enabled = false
 "#,
             toml_path(&storage_dir)

@@ -10,6 +10,7 @@ description = "HTTP server for Fabro pipelines"
 doctest = false
 
 [features]
+anthropic-test-routing = ["fabro-llm/anthropic-test-routing"]
 test-support = ["fabro-store/test-support", "fabro-llm/test-support", "fabro-auth/test-support"]
 
 [[test]]

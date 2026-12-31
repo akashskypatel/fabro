@@ -11,6 +11,7 @@ name = "fabro"
 path = "src/main.rs"
 
 [features]
+anthropic-test-routing = ["fabro-server/anthropic-test-routing", "fabro-test/anthropic-test-routing"]
 default = []
 sleep_inhibitor = ["dep:core-foundation"]
 
