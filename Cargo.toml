@@ -210,6 +210,11 @@ opt-level = 2
 [patch."https://github.com/lithoscomputer/lithos-llm"]
   lithos-llm = { path = "upstream-forks/lithos-llm" }
 
+[patch."https://github.com/lithoscomputer/pebble"]
+pebble-agent = { path = "upstream-forks/pebble/crates/pebble-agent" }
+pebble-cli-core = { path = "upstream-forks/pebble/crates/pebble-cli-core" }
+pebble-coding-agent = { path = "upstream-forks/pebble/crates/pebble-coding-agent" }
+
 [patch."https://github.com/lithoscomputer/petri.git"]
   petri-attractor-steps = { path = "upstream-forks/petri/crates/attractor/steps" }
   petri-driver = { path = "upstream-forks/petri/crates/core/driver" }

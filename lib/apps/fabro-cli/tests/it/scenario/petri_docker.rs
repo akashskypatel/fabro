@@ -35,8 +35,12 @@ use tokio::net::windows::named_pipe::{
 
 use super::petri::{
     RUN_TIMEOUT, RunningServer, crash, run_detached_in, run_json, wait_for_status,
-    wait_for_success, wait_for_worker, write_petri_workflow,
+    wait_for_success, wait_for_worker,
 };
+#[cfg(not(windows))]
+use super::petri::write_petri_workflow;
+#[cfg(windows)]
+use super::petri::write_workflow_bundle as write_petri_workflow;
 use crate::support::TEST_DEV_TOKEN;
 
 /// The server-side environment the runs select.
@@ -347,6 +351,19 @@ async fn an_ask_fabro_turn_reads_a_file_inside_the_runs_container() {
         container_of(&run_id).is_some(),
         "the container is retained after the run"
     );
+
+    #[cfg(windows)]
+    {
+        let container = container_of(&run_id).expect("retained container");
+        let destination = context.temp_dir.join("before-ask.txt");
+        let status = Command::new("docker")
+            .args(["cp", &format!("{container}:/workspace/hello.txt")])
+            .arg(&destination)
+            .status()
+            .expect("inspect the file before Ask Fabro");
+        assert!(status.success());
+        assert_eq!(std::fs::read_to_string(destination).unwrap().trim(), CONTENT);
+    }
 
     let client = fabro_test::test_http_client();
     let response = client
@@ -1161,6 +1178,8 @@ async fn worker_crash_honors_the_docker_stop_policy_and_retains_files() {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         let container = container_of(&run_id).expect("the gated run has a container");
+        #[cfg(windows)]
+        assert_eq!(docker_exec(&container, "cat retained.txt"), "retained");
         let worker = wait_for_worker(&run_id);
         fabro_proc::sigkill(worker);
         wait_for_status(&server, &run_id, &["failed"]).await;

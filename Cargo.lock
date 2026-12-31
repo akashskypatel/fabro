@@ -5105,7 +5105,6 @@ checksum = "df94ce210e5bc13cb6651479fa48d14f601d9858cfe0467f43ae157023b938d3"
 [[package]]
 name = "pebble-agent"
 version = "0.1.0"
-source = "git+https://github.com/lithoscomputer/pebble?branch=main#5dadb09069ad391cd75c654384c4c24d0af8bf5e"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -5122,7 +5121,6 @@ dependencies = [
 [[package]]
 name = "pebble-cli-core"
 version = "0.1.0"
-source = "git+https://github.com/lithoscomputer/pebble?branch=main#5dadb09069ad391cd75c654384c4c24d0af8bf5e"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5151,7 +5149,6 @@ dependencies = [
 [[package]]
 name = "pebble-coding-agent"
 version = "0.1.0"
-source = "git+https://github.com/lithoscomputer/pebble?branch=main#5dadb09069ad391cd75c654384c4c24d0af8bf5e"
 dependencies = [
  "async-trait",
  "futures-util",

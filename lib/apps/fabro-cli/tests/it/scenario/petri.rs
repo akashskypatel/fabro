@@ -488,9 +488,13 @@ fn write_petri_workspace(context: &fabro_test::TestContext, script: &str) -> Pat
 /// A workspace holding the given workflow with a `workflow.toml` that names
 /// Petri.
 pub(super) fn write_petri_workflow(context: &fabro_test::TestContext, dot: &str) -> PathBuf {
+    write_workflow_bundle(context, &super::native_shell::native_dot(dot))
+}
+
+/// Container commands target Linux even when the test driver runs on Windows.
+pub(super) fn write_workflow_bundle(context: &fabro_test::TestContext, dot: &str) -> PathBuf {
     let workspace = context.temp_dir.join("petri-workspace");
     std::fs::create_dir_all(&workspace).expect("the workspace creates");
-    let dot = super::native_shell::native_dot(dot);
     std::fs::write(workspace.join("workflow.fabro"), dot).expect("the workflow writes");
     std::fs::write(
         workspace.join("workflow.toml"),

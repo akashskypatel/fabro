@@ -1,0 +1,51 @@
+From 046c91f07d32895a07a679d9bf86e074f01aced6 Mon Sep 17 00:00:00 2001
+From: akashskypatel <akashskypatel@gmail.com>
+Date: Wed, 30 Dec 2026 17:51:16 -0800
+Subject: [PATCH] Resolve Unix sandbox paths on Windows without duplicating the
+ working directory
+
+---
+ .../src/sandbox_driver/path.rs                | 20 +++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/crates/pebble-coding-agent/src/sandbox_driver/path.rs b/crates/pebble-coding-agent/src/sandbox_driver/path.rs
+index ef645d0..928a35f 100644
+--- a/crates/pebble-coding-agent/src/sandbox_driver/path.rs
++++ b/crates/pebble-coding-agent/src/sandbox_driver/path.rs
+@@ -8,6 +8,16 @@ use std::path::Path;
+ /// `working_dir`.
+ #[must_use]
+ pub fn resolve_path(path: &str, working_dir: &str) -> String {
++    // A Unix-rooted sandbox path has POSIX semantics even on a Windows
++    // client. Preserve native drive and UNC resolution for Host sessions.
++    #[cfg(windows)]
++    if working_dir.starts_with('/') && !working_dir.starts_with("//") {
++        return if path.starts_with('/') {
++            path.to_owned()
++        } else {
++            join_sandbox_path(working_dir, path)
++        };
++    }
+     if Path::new(path).is_absolute() {
+         path.to_string()
+     } else {
+@@ -42,6 +52,16 @@ mod tests {
+         assert_eq!(resolve_path("", "/work"), "/work");
+     }
+ 
++    #[cfg(windows)]
++    #[test]
++    fn windows_client_distinguishes_host_and_container_paths() {
++        assert_eq!(resolve_path("/workspace/hello.txt", "/workspace"), "/workspace/hello.txt");
++        assert_eq!(resolve_path("hello.txt", "/workspace/"), "/workspace/hello.txt");
++        assert_eq!(resolve_path(r"C:\data\x", r"D:\work"), r"C:\data\x");
++        assert_eq!(resolve_path(r"\\server\share\x", r"D:\work"), r"\\server\share\x");
++        assert_eq!(resolve_path("C:/file", "/work"), "/work/C:/file");
++    }
++
+     #[test]
+     fn joins_keep_one_separator() {
+         assert_eq!(join_sandbox_path("/work/", "a"), "/work/a");
+-- 
+2.56.1.windows.2
+

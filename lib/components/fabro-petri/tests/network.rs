@@ -207,14 +207,19 @@ fn probe_request(
     } else {
         allowed_probe.to_string()
     };
+    #[cfg(windows)]
+    let gate = "goal_gate=true, ";
+    #[cfg(not(windows))]
+    let gate = "";
     let workflow = format!(
         r#"digraph Network {{
             start [shape=Mdiamond]
-            probe [shape=parallelogram, script="{script}"]
+            probe [shape=parallelogram, {gate}script="{script}"]
             exit [shape=Msquare]
             start -> probe -> exit
         }}"#
     );
+    #[cfg(not(windows))]
     let graphs = support::admit(
         &[
             ("workflow.toml", support::SETTINGS),
@@ -222,6 +227,16 @@ fn probe_request(
         ],
         Launch::default(),
         &runtime,
+    );
+    #[cfg(windows)]
+    let graphs = support::admit_for(
+        &[
+            ("workflow.toml", support::SETTINGS),
+            ("workflow.fabro", &workflow),
+        ],
+        Launch::default(),
+        &runtime,
+        &provider,
     );
     let mut request = support::run_request(
         run_id,

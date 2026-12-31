@@ -36,11 +36,15 @@ pub(crate) fn hello_bundle() -> PathBuf {
 pub(crate) const SETTINGS: &str = "_version = 1\n\n[workflow]\ngraph = \"workflow.fabro\"\n";
 
 pub(crate) fn bundle(files: &[(&str, &str)]) -> Bundle {
+    bundle_for(files, &SandboxProviderKind::LOCAL)
+}
+
+fn bundle_for(files: &[(&str, &str)], provider: &SandboxProviderKind) -> Bundle {
     Bundle {
         files:        files
             .iter()
             .map(|(path, text)| {
-                let content = if *path == "workflow.fabro" {
+                let content = if *path == "workflow.fabro" && *provider == SandboxProviderKind::LOCAL {
                     fabro_test::native_shell::native_dot(text)
                 } else {
                     (*text).to_string()
@@ -59,8 +63,18 @@ pub(crate) fn admit(
     launch: Launch,
     runtime: &RuntimeSpec,
 ) -> AdmittedGraphs {
+    admit_for(files, launch, runtime, &SandboxProviderKind::LOCAL)
+}
+
+/// Only Host fixtures need translation to the test machine's shell.
+pub(crate) fn admit_for(
+    files: &[(&str, &str)],
+    launch: Launch,
+    runtime: &RuntimeSpec,
+    provider: &SandboxProviderKind,
+) -> AdmittedGraphs {
     let request = CheckRequest {
-        bundle: bundle(files),
+        bundle: bundle_for(files, provider),
         inputs: BTreeMap::new(),
         vars: BTreeMap::new(),
         launch,

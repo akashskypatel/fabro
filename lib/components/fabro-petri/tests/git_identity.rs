@@ -133,10 +133,18 @@ GIT_CONFIG_NOSYSTEM = "1"
         model_client: Some(client),
         ..RuntimeSpec::default()
     };
+    #[cfg(not(windows))]
     let graphs = support::admit(
         &[("workflow.fabro", &workflow), ("workflow.toml", &settings)],
         Launch::default(),
         &runtime,
+    );
+    #[cfg(windows)]
+    let graphs = support::admit_for(
+        &[("workflow.fabro", &workflow), ("workflow.toml", &settings)],
+        Launch::default(),
+        &runtime,
+        &provider,
     );
     let root = tempfile::tempdir().expect("isolated run");
     let run_id = RunId::new().to_string();
