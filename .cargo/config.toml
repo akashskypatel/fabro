@@ -1,4 +1,5 @@
 [alias]
+test-local-anthropic = "test --locked --offline -p fabro-llm --lib probe::local_anthropic::"
 dev = "run --package fabro-dev --features dev --"
 t = "test -- --format terse"
 

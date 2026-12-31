@@ -2395,6 +2395,7 @@ name = "fabro-llm"
 version = "0.463.0-nightly.0"
 dependencies = [
  "async-trait",
+ "axum",
  "bytes",
  "fabro-auth",
  "fabro-config",
@@ -2407,6 +2408,8 @@ dependencies = [
  "futures",
  "httpmock",
  "lithos-llm",
+ "rand 0.9.4",
+ "reqwest 0.13.4",
  "serde",
  "serde_json",
  "strum 0.28.0",

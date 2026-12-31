@@ -51,7 +51,11 @@ pub async fn run_basic_probe(
     let report = client
         .probe(selector, ProbeOptions::new().timeout(timeout))
         .await;
-    match report.outcome {
+    project_outcome(report.outcome)
+}
+
+fn project_outcome(outcome: ProbeOutcome) -> ModelTestOutcome {
+    match outcome {
         ProbeOutcome::Passed => ModelTestOutcome::ok(),
         ProbeOutcome::Failed(data) => ModelTestOutcome::error(data.message),
         ProbeOutcome::Incorrect { detail } => ModelTestOutcome::error(detail),
@@ -84,6 +88,34 @@ pub async fn probe_provider_with_api_key(
     api_key: String,
     timeout: Duration,
 ) -> Result<ModelTestOutcome, ApiKeyProbeError> {
+    let outcome = probe_with_options(
+        catalog,
+        provider,
+        api_key,
+        timeout,
+        ClientOptions::standard(),
+    )
+    .await?;
+    Ok(match outcome {
+        KeyProbe::Response(outcome) => project_outcome(outcome),
+        KeyProbe::CredentialIssue(message) => ModelTestOutcome::error(message),
+    })
+}
+
+enum KeyProbe {
+    Response(ProbeOutcome),
+    CredentialIssue(String),
+}
+
+// Keep the typed failure through the HTTP exchange. Only the public health
+// projection discards the distinction between transport and authentication.
+async fn probe_with_options(
+    catalog: Catalog,
+    provider: &ProviderId,
+    api_key: String,
+    timeout: Duration,
+    options: ClientOptions,
+) -> Result<KeyProbe, ApiKeyProbeError> {
     let catalog_provider = catalog
         .enabled_provider(provider.as_str())
         .ok_or_else(|| ApiKeyProbeError::UnknownProvider(provider.to_string()))?;
@@ -96,13 +128,22 @@ pub async fn probe_provider_with_api_key(
         .ok_or_else(|| ApiKeyProbeError::NoProbeModel(provider_id.clone()))?;
     let selector = format!("{provider_id}/{}", model.model.id());
     let source = Arc::new(ApiKeyCredentialSource::new(provider_id.clone(), api_key));
-    let built = build_client(catalog, source, ClientOptions::standard()).await?;
+    let built = build_client(catalog, source, options).await?;
     if let Some((_, issue)) = built
         .auth_issues
         .iter()
         .find(|(candidate, _)| candidate == &provider_id)
     {
-        return Ok(ModelTestOutcome::error(issue.to_string()));
+        return Ok(KeyProbe::CredentialIssue(issue.to_string()));
     }
-    Ok(run_basic_probe(&built.client, &selector, timeout).await)
+    Ok(KeyProbe::Response(
+        built
+            .client
+            .probe(&selector, ProbeOptions::new().timeout(timeout))
+            .await
+            .outcome,
+    ))
 }
+
+#[cfg(test)]
+mod local_anthropic;

@@ -34,6 +34,9 @@ tokio.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
+rand.workspace = true
+reqwest.workspace = true
 fabro-auth = { path = "../../foundation/fabro-auth", features = ["test-support"] }
 fabro-llm = { path = ".", features = ["test-support"] }
 fabro-macros = { path = "../../foundation/fabro-macros" }
